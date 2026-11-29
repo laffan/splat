@@ -1,0 +1,28 @@
+name: iPadOS build
+
+on:
+  push:
+    branches: [natural-pencil-and-ink]
+    paths:
+      - 'Splat/**'
+      - 'Splat.xcodeproj/**'
+      - '.github/workflows/ipados-build.yml'
+  pull_request:
+    paths:
+      - 'Splat/**'
+      - 'Splat.xcodeproj/**'
+      - '.github/workflows/ipados-build.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile the app and its Metal library for iPad
+        run: |
+          xcodebuild -project Splat.xcodeproj -scheme Splat -configuration Release \
+            -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
