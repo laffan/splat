@@ -14,8 +14,10 @@ public class NSLayoutXAxisAnchor: NSLayoutAnchor<NSLayoutXAxisAnchor> {}
 public class NSLayoutYAxisAnchor: NSLayoutAnchor<NSLayoutYAxisAnchor> {}
 public class NSLayoutDimension: NSLayoutAnchor<NSLayoutDimension> {
   public func constraint(equalToConstant c: CGFloat) -> NSLayoutConstraint { NSLayoutConstraint() }
+  public func constraint(greaterThanOrEqualToConstant c: CGFloat) -> NSLayoutConstraint { NSLayoutConstraint() }
   public func constraint(lessThanOrEqualTo a: NSLayoutDimension, multiplier: CGFloat) -> NSLayoutConstraint { NSLayoutConstraint() } }
-public class NSLayoutConstraint { public var isActive = false; public class func activate(_ c: [NSLayoutConstraint]) {} }
+public struct UILayoutPriority { public static let defaultHigh = UILayoutPriority(); public static let required = UILayoutPriority() }
+public class NSLayoutConstraint { public var isActive = false; public var priority = UILayoutPriority.required; public class func activate(_ c: [NSLayoutConstraint]) {} }
 public class UILayoutGuide { public var topAnchor = NSLayoutYAxisAnchor(); public var leadingAnchor = NSLayoutXAxisAnchor(); public var trailingAnchor = NSLayoutXAxisAnchor() }
 public class UIColor { public init(red: CGFloat, green: CGFloat, blue: CGFloat, alpha: CGFloat) {}; public init(white: CGFloat, alpha: CGFloat) {}
   public static var darkGray: UIColor { UIColor(white: 0.3, alpha: 1) }; public static var systemRed: UIColor { UIColor(white: 0, alpha: 1) }

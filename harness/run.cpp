@@ -67,7 +67,7 @@ int main(int argc, char** argv)
         float time = r.f32(); (void)time;
         int32_t flags = r.i32();
         int32_t tool = r.i32();
-        float radius = r.f32(), load = r.f32();
+        float radius = r.f32(), load = r.f32(), water = r.f32();
         float cr = r.f32(), cg = r.f32(), cb = r.f32();
         int32_t snap = r.i32();
         int32_t count = r.i32();
@@ -85,6 +85,7 @@ int main(int argc, char** argv)
         e.U.tool.kind = tool;
         e.U.tool.radius = radius;
         e.U.tool.load = load;
+        e.U.tool.water = water;
         e.U.tool.color = simd_float4{cr, cg, cb, 1.0f};
         e.U.tool.bristles = std::max(16.0f, std::min(radius * 0.5f, 80.0f));
 

@@ -15,12 +15,12 @@ final class DabWriter {
     func f32(_ v: Float) { var x = v.bitPattern.littleEndian; withUnsafeBytes(of: &x) { data.append(contentsOf: $0) } }
     func header(width: Int, height: Int) {
         data.append(contentsOf: Array("SPLD".utf8))
-        i32(1); i32(Int32(width)); i32(Int32(height))
+        i32(2); i32(Int32(width)); i32(Int32(height))
     }
-    func frame(time: Float, flags: Int32, tool: BrushConfig, color: SIMD3<Float>, snapshot: Int32, dabs: [Dab]) {
+    func frame(time: Float, flags: Int32, tool: BrushConfig, water: Float, color: SIMD3<Float>, snapshot: Int32, dabs: [Dab]) {
         i32(0x454D_5246) // "FRME"
         f32(time); i32(flags); i32(Int32(tool.kind.rawValue))
-        f32(tool.radius); f32(tool.load)
+        f32(tool.radius); f32(tool.load); f32(water)
         f32(color.x); f32(color.y); f32(color.z)
         i32(snapshot); i32(Int32(dabs.count))
         for d in dabs {
@@ -46,6 +46,7 @@ struct StrokeSpec {
     var tool: ToolKind
     var radius: Float
     var load: Float = 1
+    var water: Float = 0
     var color: SIMD3<Float> = SIMD3(0, 0, 0)
     var duration: Double
     var path: (Float) -> SIMD2<Float>
@@ -71,6 +72,7 @@ final class Simulator {
     let sampleDt = 1.0 / 240.0
     var lastTool = BrushConfig(kind: .pencil, radius: 4, load: 1)
     var lastColor = SIMD3<Float>(0, 0, 0)
+    var lastWater: Float = 0
     var pendingFlags: Int32 = 0
     var pendingSnap: Int32 = -1
 
@@ -79,7 +81,7 @@ final class Simulator {
     func emitFrame() {
         engine.tick(now: time)
         let dabs = engine.drainDabs()
-        w.frame(time: Float(time - 1000), flags: pendingFlags, tool: lastTool, color: lastColor,
+        w.frame(time: Float(time - 1000), flags: pendingFlags, tool: lastTool, water: lastWater, color: lastColor,
                 snapshot: pendingSnap, dabs: dabs)
         pendingFlags = 0
         pendingSnap = -1
@@ -113,6 +115,7 @@ final class Simulator {
             case .stroke(let s):
                 lastTool = BrushConfig(kind: s.tool, radius: s.radius, load: s.load)
                 lastColor = s.color
+                lastWater = s.water
                 // Timeline of samples: path time plus an optional pause.
                 let pauseDur = s.pause?.1 ?? 0
                 let total = s.duration + pauseDur
@@ -331,6 +334,35 @@ func paperTestScenario() -> [Action] {
     return a
 }
 
+/// Dilution test: water 0 / 0.25 / 0.5 / 0.75 / 1, with a pause (pool) in
+/// each ultramarine stroke, a wet-in-wet crossing, then the drying recorded.
+func washScenario() -> [Action] {
+    var a: [Action] = []
+    let levels: [Float] = [0, 0.25, 0.5, 0.75, 1.0]
+    for (i, wv) in levels.enumerated() {
+        let x = 60 + Float(i) * 270
+        a.append(.stroke(StrokeSpec(tool: .ink, radius: 18, water: wv, color: sepia, duration: 0.7,
+                                    path: line(SIMD2(x, 80), SIMD2(x + 200, 110)), pressure: bell(0.4, 0.85))))
+        a.append(.stroke(StrokeSpec(tool: .ink, radius: 14, water: wv, color: ultramarine, duration: 0.8,
+                                    path: line(SIMD2(x, 260), SIMD2(x + 200, 260)), pressure: { _ in 0.6 },
+                                    pause: (0.5, 0.6))))
+    }
+    // wet-in-wet: a pale sepia wash, then ultramarine dropped across it
+    a.append(.stroke(StrokeSpec(tool: .ink, radius: 30, water: 0.8, color: sepia, duration: 1.2,
+                                path: wave(SIMD2(100, 520), SIMD2(1300, 540), amp: 30, cycles: 1), pressure: bell(0.5, 0.9))))
+    a.append(.stroke(StrokeSpec(tool: .ink, radius: 14, water: 0.5, color: ultramarine, duration: 0.6,
+                                path: line(SIMD2(500, 420), SIMD2(560, 650)), pressure: bell(0.5, 0.9))))
+    a.append(.stroke(StrokeSpec(tool: .ink, radius: 14, water: 0.5, color: ultramarine, duration: 0.6,
+                                path: line(SIMD2(900, 420), SIMD2(960, 650)), pressure: bell(0.5, 0.9))))
+    // time-lapse of the drying
+    a.append(.snapshot(0))
+    a.append(.wait(1.0)); a.append(.snapshot(1))
+    a.append(.wait(3.0)); a.append(.snapshot(2))
+    a.append(.wait(6.0)); a.append(.snapshot(3))
+    a.append(.wait(15.0)); a.append(.snapshot(4))
+    return a
+}
+
 // MARK: - main
 
 let args = CommandLine.arguments
@@ -345,6 +377,7 @@ case "pencil": sim.run(pencilScenario())
 case "oil": sim.run(oilScenario())
 case "mixed": sim.run(mixedScenario())
 case "papertest": sim.run(paperTestScenario())
+case "wash": sim.run(washScenario())
 default: print("unknown scenario"); exit(1)
 }
 try sim.w.data.write(to: URL(fileURLWithPath: args[2]))

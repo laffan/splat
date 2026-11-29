@@ -4,7 +4,7 @@ An iPad painting engine (Swift + Metal) aiming for the tactile realism of Art Se
 
 * **Tools:** ink brush, graphite pencil (soft 4B), oil / heavy-body acrylic
 * **Surfaces:** flat white (smooth bristol), graph paper (uncoated, ¼" rule), cold-press watercolor paper
-* **Controls:** size slider, ink/paint load slider, the standard iOS colour picker (UIColorWell, which has an RGB sliders tab), seven quick swatches, undo (2 levels), dry, clear
+* **Controls:** size slider, ink/paint load slider, ink **water** slider (dilution), the standard iOS colour picker (UIColorWell, which has an RGB sliders tab), seven quick swatches, undo (2 levels), dry, clear
 * **Input:** drawing is Apple Pencil only, read at 240 Hz via coalesced touches. Fingers are ignored.
 
 Target device: iPad Pro with M1 (2021), iPadOS 17 or later.
@@ -52,6 +52,7 @@ When paint is laid over ink or graphite, those are folded into the base and the 
 * **Deposit:** a pointed brush, from a hairline at a touch to a full belly when pressed. Ink flows out of the brush per unit time, so slow strokes and pauses lay down more ink and pool, while fast strokes lay down less. The brush carries a finite load: long or fast strokes run dry, and the hairs then separate into dry-brush streaks that only catch the paper's peaks.
 * **Flow:** the ink is a thin water film flowing over the paper's relief: a conservative, thin-film (porous-medium-like) flux. It only advances onto dry paper once the head exceeds a surface-tension threshold, which is what keeps edges crisp and makes beads and pools instead of a spreading blur. Wet strokes that touch merge, and their pigments mix.
 * **Drying:** water soaks into the fibres (fast on graph paper, slow on bristol) and evaporates. Evaporation is faster in a 2–3 px band at the rim, and the film flows outward to replace it, carrying pigment. That leaves the darker edge of real ink (coffee ring). Pigment settles faster in paper valleys (granulation on watercolor paper).
+* **Water (dilution):** the Water slider runs from straight ink (0%) to a very thin wash (100%). A wetter brush lays down up to 3.5× the water with far less pigment per drop (`inkConcentration()`), so dilute strokes are paler, spread further, take longer to dry (about 8–10 s for a wide 100% stroke on flat white in the harness) and dry with a stronger dark rim. They also don't break into dry-brush streaks. Behaviour differs by paper: bristol keeps hard edges, graph paper drinks the water and softens them, and cold-press granulates the pigment into its valleys.
 * **Look:** wet ink is drawn darker than dry ink (dry shift), with a raised, glossy bead.
 * **Colour:** inks mix by adding optical density (Beer–Lambert), which is what transparent dyes do: blue over yellow goes green, sepia over blue goes near-black.
 
@@ -83,6 +84,7 @@ Every stroke starts with a clean brush loaded with the current colour (as Fresco
 |---|---|
 | Per-surface physics (absorbency, surface tension, evaporation, tooth, relief) | `SplatDefaultSurface()` in `Splat/Shaders/SplatTypes.h` |
 | Ink flow, pooling, film mobility | `INK_*` constants and `inkBrushDeposit()` in `SplatCore.h` |
+| Ink dilution curve (water slider) | `inkWaterMultiplier()`, `inkConcentration()` in `SplatCore.h` |
 | Graphite darkness, saturation, tooth response | `GRAPHITE_*` constants and `pencilDab()` in `SplatCore.h` |
 | Oil deposit/pickup rates, refill, opacity, relief | `OIL_*` constants, `oilBristles()`, `oilRefill()` in `SplatCore.h` |
 | Colour-mixing weights | `pigmentConcentration()` in `SplatCore.h` |

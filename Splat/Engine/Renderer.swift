@@ -27,15 +27,20 @@ struct ToolState {
     var kind: ToolKind
     var radius: Float
     var load: Float
+    /// Ink dilution, 0 = straight ink .. 1 = very dilute wash.
+    var water: Float = 0
     /// Linear-light RGB.
     var color: SIMD3<Float>
 
     var params: SplatToolParams {
-        SplatToolParams(color: SIMD4<Float>(color, 1),
-                        radius: radius,
-                        load: load,
-                        kind: Int32(kind.rawValue),
-                        bristles: max(16, min(radius * 0.5, 80)))
+        var p = SplatToolParams()
+        p.color = SIMD4<Float>(color, 1)
+        p.radius = radius
+        p.load = load
+        p.kind = Int32(kind.rawValue)
+        p.bristles = max(16, min(radius * 0.5, 80))
+        p.water = kind == .ink ? water : 0
+        return p
     }
 }
 

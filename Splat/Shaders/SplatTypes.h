@@ -108,7 +108,11 @@ typedef struct {
     float load;             // 0..1 ink / paint carried by the brush
     int   kind;             // SPLAT_TOOL_*
     float bristles;         // oil: number of bristles across the brush
-} SplatToolParams;          // 32 bytes
+    float water;            // ink: 0 = straight ink .. 1 = very dilute wash
+    float pad0;
+    float pad1;
+    float pad2;
+} SplatToolParams;          // 48 bytes
 
 // ---------------------------------------------------------------------------
 // Uniform block passed (setBytes) to every compute kernel.
@@ -131,7 +135,7 @@ typedef struct {
     int   flags;            // kernel specific
     float pad0;
     float pad1;
-} SplatUniforms;            // 224 bytes
+} SplatUniforms;            // 240 bytes
 
 // ---------------------------------------------------------------------------
 // Uniforms for drawing the composited canvas into the view.
@@ -164,8 +168,8 @@ static inline SplatSurfaceParams SplatDefaultSurface(int kind)
         p.terrain         = 0.22f;
         p.capillary       = 0.040f;
         p.evaporation     = 0.30f;
-        p.edgeEvaporation = 2.0f;
-        p.settle          = 0.25f;
+        p.edgeEvaporation = 4.0f;
+        p.settle          = 0.15f;
         p.granulation     = 0.5f;
         p.moistureEvap    = 0.30f;
     } else if (kind == SPLAT_SURFACE_WATERCOLOR) {
@@ -179,8 +183,8 @@ static inline SplatSurfaceParams SplatDefaultSurface(int kind)
         p.terrain         = 0.55f;
         p.capillary       = 0.060f;
         p.evaporation     = 0.22f;
-        p.edgeEvaporation = 2.5f;
-        p.settle          = 0.20f;
+        p.edgeEvaporation = 5.0f;
+        p.settle          = 0.12f;
         p.granulation     = 2.5f;
         p.moistureEvap    = 0.18f;
     } else {
@@ -194,8 +198,8 @@ static inline SplatSurfaceParams SplatDefaultSurface(int kind)
         p.terrain         = 0.12f;
         p.capillary       = 0.010f;
         p.evaporation     = 0.26f;
-        p.edgeEvaporation = 3.0f;
-        p.settle          = 0.12f;
+        p.edgeEvaporation = 6.0f;
+        p.settle          = 0.06f;
         p.granulation     = 0.3f;
         p.moistureEvap    = 0.40f;
     }

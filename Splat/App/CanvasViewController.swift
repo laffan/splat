@@ -2,7 +2,7 @@
 //
 // Full-screen canvas with a two-row control panel on top:
 //   tool | surface | undo, dry, clear
-//   size | load | colour well + quick swatches
+//   size | load | water (ink) | colour well + quick swatches
 
 import MetalKit
 import UIKit
@@ -12,6 +12,7 @@ final class CanvasViewController: UIViewController {
     private struct ToolPrefs {
         var radius: Float
         var load: Float
+        var water: Float = 0
         var color: UIColor
         var sizeRange: ClosedRange<Float>
     }
@@ -25,6 +26,9 @@ final class CanvasViewController: UIViewController {
     private let sizeValue = UILabel()
     private let loadTitle = UILabel()
     private let loadSlider = UISlider()
+    private let waterTitle = UILabel()
+    private let waterSlider = UISlider()
+    private let waterValue = UILabel()
     private let colorWell = UIColorWell()
     private var swatchButtons: [UIButton] = []
     private let errorLabel = UILabel()
@@ -103,14 +107,23 @@ final class CanvasViewController: UIViewController {
         sizeSlider.minimumValue = 0
         sizeSlider.maximumValue = 1
         sizeSlider.addTarget(self, action: #selector(sizeChanged), for: .valueChanged)
-        sizeSlider.widthAnchor.constraint(equalToConstant: 220).isActive = true
+        preferWidth(sizeSlider, 200, minimum: 110)
         sizeValue.font = .monospacedDigitSystemFont(ofSize: 15, weight: .regular)
         sizeValue.widthAnchor.constraint(equalToConstant: 64).isActive = true
 
         loadSlider.minimumValue = 0
         loadSlider.maximumValue = 1
         loadSlider.addTarget(self, action: #selector(loadChanged), for: .valueChanged)
-        loadSlider.widthAnchor.constraint(equalToConstant: 160).isActive = true
+        preferWidth(loadSlider, 140, minimum: 80)
+
+        // Ink dilution: 0 = straight ink, 1 = a very thin wash.
+        waterTitle.text = "Water"
+        waterSlider.minimumValue = 0
+        waterSlider.maximumValue = 1
+        waterSlider.addTarget(self, action: #selector(waterChanged), for: .valueChanged)
+        preferWidth(waterSlider, 140, minimum: 80)
+        waterValue.font = .monospacedDigitSystemFont(ofSize: 15, weight: .regular)
+        waterValue.widthAnchor.constraint(equalToConstant: 44).isActive = true
 
         colorWell.supportsAlpha = false
         colorWell.title = "Colour"
@@ -132,12 +145,14 @@ final class CanvasViewController: UIViewController {
         }
 
         let row2 = UIStackView(arrangedSubviews: [sizeTitle, sizeSlider, sizeValue, loadTitle, loadSlider,
+                                                  waterTitle, waterSlider, waterValue,
                                                   colorWell] + swatchViews + [UIView()])
         row2.axis = .horizontal
         row2.spacing = 10
         row2.alignment = .center
         row2.setCustomSpacing(20, after: sizeValue)
         row2.setCustomSpacing(20, after: loadSlider)
+        row2.setCustomSpacing(20, after: waterValue)
 
         let stack = UIStackView(arrangedSubviews: [row1, row2])
         stack.axis = .vertical
@@ -168,6 +183,14 @@ final class CanvasViewController: UIViewController {
         ])
     }
 
+    /// Preferred width that may shrink (to `minimum`) when the panel is narrow.
+    private func preferWidth(_ v: UIView, _ width: CGFloat, minimum: CGFloat) {
+        let c = v.widthAnchor.constraint(equalToConstant: width)
+        c.priority = .defaultHigh
+        c.isActive = true
+        v.widthAnchor.constraint(greaterThanOrEqualToConstant: minimum).isActive = true
+    }
+
     private func makeButton(_ title: String, _ action: Selector) -> UIButton {
         var config = UIButton.Configuration.gray()
         config.title = title
@@ -195,6 +218,7 @@ final class CanvasViewController: UIViewController {
         guard let p = prefs[kind] else { return }
         sizeSlider.value = sliderValue(forRadius: p.radius, range: p.sizeRange)
         loadSlider.value = p.load
+        waterSlider.value = p.water
         colorWell.selectedColor = p.color
         let usesColour = kind != .pencil
         colorWell.isEnabled = usesColour
@@ -203,16 +227,21 @@ final class CanvasViewController: UIViewController {
             b.isEnabled = usesColour
             b.alpha = usesColour ? 1 : 0.35
         }
-        loadTitle.text = kind == .oil ? "Paint" : "Ink"
+        loadTitle.text = kind == .oil ? "Paint" : "Load"
         loadTitle.isHidden = kind == .pencil
         loadSlider.isHidden = kind == .pencil
+        let usesWater = kind == .ink
+        waterTitle.isHidden = !usesWater
+        waterSlider.isHidden = !usesWater
+        waterValue.isHidden = !usesWater
         pushTool()
     }
 
     private func pushTool() {
         guard let p = prefs[currentTool] else { return }
         sizeValue.text = String(format: "%.0f px", p.radius * 2)
-        renderer?.tool = ToolState(kind: currentTool, radius: p.radius, load: p.load,
+        waterValue.text = String(format: "%.0f%%", p.water * 100)
+        renderer?.tool = ToolState(kind: currentTool, radius: p.radius, load: p.load, water: p.water,
                                    color: Self.linear(p.color))
     }
 
@@ -269,6 +298,13 @@ final class CanvasViewController: UIViewController {
     @objc private func loadChanged() {
         guard var p = prefs[currentTool] else { return }
         p.load = loadSlider.value
+        prefs[currentTool] = p
+        pushTool()
+    }
+
+    @objc private func waterChanged() {
+        guard var p = prefs[currentTool] else { return }
+        p.water = waterSlider.value
         prefs[currentTool] = p
         pushTool()
     }

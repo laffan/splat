@@ -434,6 +434,15 @@ SPL_INLINE float inkTerrain(float paperH, float dryH, float oilV, SplatSurfacePa
 // Ink: deposit from the brush
 // ---------------------------------------------------------------------------
 
+// Dilution. `water` 0 is straight ink; towards 1 the brush carries more
+// water with far less pigment in it: pale washes that stay wet longer,
+// spread further and dry with a stronger rim.
+SPL_INLINE float inkWaterMultiplier(float water) { return 1.0f + 2.5f * saturate(water); }
+SPL_INLINE float inkConcentration(float water)
+{
+    return max(pow(1.0f - saturate(water), 2.2f), 0.012f);
+}
+
 struct InkDeposit {
     float  water;
     float3 pigment;
@@ -464,7 +473,9 @@ SPL_INLINE InkDeposit inkBrushDeposit(float2 x, SplatDab d, SplatToolParams T,
 
     // Dry brush: as the brush empties and speeds up, hairs separate and only
     // the tops of the paper tooth catch ink.
-    float dryness = saturate((0.6f - d.reservoir) / 0.6f) * saturate((d.speed - 150.0f) / 900.0f);
+    float wash = saturate(T.water);
+    float dryness = saturate((0.6f - d.reservoir) / 0.6f) * saturate((d.speed - 150.0f) / 900.0f)
+                  * (1.0f - 0.85f * wash);
     float hairs = 14.0f + T.radius * 0.6f;
     float t = (v / r * 0.5f + 0.5f) * hairs;
     float hi = floor(t);
@@ -478,13 +489,13 @@ SPL_INLINE InkDeposit inkBrushDeposit(float2 x, SplatDab d, SplatToolParams T,
     float mask = mix(1.0f, gate, saturate(dryness * 1.6f));
 
     float flow = INK_FLOW * T.load * (0.30f + 0.70f * p) * sqrt(saturate(d.reservoir));
-    float room = saturate(1.0f - existing / INK_HCAP);
+    float room = saturate(1.0f - existing / (INK_HCAP * (1.0f + 1.5f * wash)));
     // Time-based flow (pooling where the brush lingers) plus a small film
     // proportional to distance so quick flicks still leave a mark.
     float film = 0.55f * T.load * min(d.ds, r) / r;
-    float w = (flow * d.dt + film) * prof * mask * room;
+    float w = (flow * d.dt + film) * prof * mask * room * inkWaterMultiplier(wash);
     out.water = w;
-    out.pigment = inkDensity(T.color.xyz) * w;
+    out.pigment = inkDensity(T.color.xyz) * (w * inkConcentration(wash));
     return out;
 }
 
@@ -567,7 +578,7 @@ SPL_INLINE InkStepOut inkStep(InkCell c, InkCell nl, InkCell nr, InkCell nu, Ink
         // the paper, so absorption also stains.
         float dAbs = min(h, S.absorbency * openness * max(1.0f - m, 0.0f) * dt);
         float frac = dAbs / h;
-        float3 lodged = p * (frac * 0.5f);
+        float3 lodged = p * (frac * 0.35f);
         stain += lodged;
         p -= lodged;
         h -= dAbs;
@@ -940,7 +951,9 @@ SPL_INLINE float3 composite(CompositeIn c, SplatSurfaceParams S, float3 L)
     // sky reflection over the whole wet area.
     if (c.water > 0.0f) {
         float3 Nw = normalize(f3(-(c.wr - c.wl) * 0.5f, -(c.wd - c.wu) * 0.5f, 1.0f));
-        float ws = pow(max(dot(Nw, H), 0.0f), 24.0f) * 0.75f;
+        // Highlight only where the film curves towards the light: subtract
+        // what a flat film would reflect, or wide washes turn milky.
+        float ws = max(pow(max(dot(Nw, H), 0.0f), 24.0f) - pow(H.z, 24.0f), 0.0f) * 0.75f;
         float rim = saturate(length(f2(c.wr - c.wl, c.wd - c.wu)) * 0.6f);
         // The bead is raised: light it a little, not just its highlight.
         float wdiff = clamp(dot(Nw, L) / L.z, 0.5f, 1.4f);

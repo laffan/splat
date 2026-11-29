@@ -13,7 +13,7 @@ SHADERS  := ../Splat/Shaders
 CXXFLAGS := -std=c++17 -O2 -fopenmp -DSPLAT_HARNESS -flax-vector-conversions=none \
             -Wall -Wextra -Wno-unused-parameter -I. -I$(SHADERS)
 BUILD    := build
-SCENARIOS := ink pencil oil mixed
+SCENARIOS := ink wash pencil oil mixed
 SURFACES  := 0 1 2
 
 .PHONY: all check run clean
