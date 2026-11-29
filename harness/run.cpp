@@ -58,9 +58,9 @@ int main(int argc, char** argv)
     Engine e;
     e.init(W, H, surface, 264.0f / 25.4f);
 
-    double lastSimTime = -1;
     int frames = 0;
     std::vector<SplatDab> dabs;
+    bool inkCarriesPaint = false;
     while (r.more()) {
         int32_t tag = r.i32();
         if (tag != 0x454D5246) { fprintf(stderr, "bad frame tag\n"); return 1; }
@@ -94,28 +94,33 @@ int main(int argc, char** argv)
         if (tool == SPLAT_TOOL_PENCIL) {
             e.pencil(dabs);
         } else if (tool == SPLAT_TOOL_INK) {
-            e.inkDeposit(dabs);
+            if ((flags & 1) && !dabs.empty()) e.oilBrushLoad(dabs[0], 0.0f);
+            // Once the ink brush meets wet paint it drags it for the rest of
+            // the stroke (as Renderer).
+            if (flags & 1) inkCarriesPaint = false;
+            for (const SplatDab& d : dabs) {
+                Rect r = e.dabRect({d}, radius * 1.42f + 3.0f);
+                for (int y = r.y0; y < r.y1 && !inkCarriesPaint; y += 2)
+                    for (int x = r.x0; x < r.x1 && !inkCarriesPaint; x += 2) inkCarriesPaint = e.oil.read(x, y).w > 0.0f;
+                if (inkCarriesPaint) e.brushDab(d, SPLAT_EXCHANGE_INK, time);
+            }
+            e.inkDeposit(dabs, time);
         } else if (tool == SPLAT_TOOL_OIL) {
-            if ((flags & 1) && !dabs.empty()) e.oilBrushLoad(dabs[0]);
-            for (const SplatDab& d : dabs) e.oilDab(d);
+            if ((flags & 1) && !dabs.empty()) e.oilBrushLoad(dabs[0], load);
+            for (const SplatDab& d : dabs) e.oilDab(d, time);
         }
-        if (e.wet.empty() || lastSimTime < 0) {
-            lastSimTime = e.wet.empty() ? -1 : time;
-        } else {
-            SplatInkFrame step = SplatInkAdvance(time - lastSimTime);
-            for (int i = 0; i < step.count; ++i) e.inkSimStep(step.dt);
-            if (step.count > 0) lastSimTime = time;
-        }
+        e.inkFrame(time);
 
         ++frames;
         if (getenv("SPLAT_STATS") && frames % 30 == 0) {
             float maxH = 0, sumH = 0, maxM = 0; long wetN = 0;
             for (int y = 0; y < e.H; ++y) for (int x = 0; x < e.W; ++x) {
-                float h = e.inkA.read(x, y).w, m = e.moistA.read(x, y).x;
+                float h = e.ink.read(x, y).w, m = e.moistureAt(x, y);
                 if (h > 0) { wetN++; sumH += h; maxH = std::max(maxH, h); }
                 maxM = std::max(maxM, m);
             }
-            fprintf(stderr, "f%5d wet=%7ld meanH=%.3f maxH=%.3f maxM=%.3f\n", frames, wetN, wetN ? sumH / wetN : 0.0f, maxH, maxM);
+            fprintf(stderr, "f%5d wet=%7ld meanH=%.3f maxH=%.3f maxM=%.3f fineTiles=%ld coarseTiles=%ld\n", frames, wetN,
+                    wetN ? sumH / wetN : 0.0f, maxH, maxM, e.fineTileSteps, e.coarseTileSteps);
         }
         if (snap >= 0) {
             std::vector<uint8_t> rgb;
@@ -125,5 +130,11 @@ int main(int argc, char** argv)
             fprintf(stderr, "frame %d: wrote %s\n", frames, path.c_str());
         }
     }
+    if (e.oldSolverTiles > 0)
+        fprintf(stderr, "ink work: fine %ld + coarse %ld tile-steps, %ld tile composites; "
+                        "previous solver: %ld tile-steps and composites (%.1fx / %.1fx)\n",
+                e.fineTileSteps, e.coarseTileSteps, e.compositeTiles, e.oldSolverTiles,
+                double(e.oldSolverTiles) / std::max(1L, e.fineTileSteps),
+                double(e.oldSolverTiles) / std::max(1L, e.compositeTiles));
     return 0;
 }

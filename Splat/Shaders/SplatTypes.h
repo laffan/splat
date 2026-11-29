@@ -37,24 +37,42 @@
 // Resolution of the oil brush paint buffer (brush-local space).
 #define SPLAT_BRUSH_RES     128
 
+// Fine pixels per coarse ink cell. A 16 px tile holds 4 x 4 coarse cells.
+#define SPLAT_INK_COARSE    4
+
 // Resource binding slots shared by Kernels.metal and Renderer.swift.
 #define TEX_PAPER       0   // r = relief height, g = absorbency
 #define TEX_BASE        1   // rgb = dry reflectance under the wet paint
 #define TEX_SURF        2   // r = graphite, g = burnish, b = dried paint height
 #define TEX_OIL         3   // rgb = wet paint colour, a = wet paint volume
-#define TEX_INK_IN      4   // rgb = suspended pigment, a = water depth
-#define TEX_INK_OUT     5
-#define TEX_MOIST_IN    6   // r = fibre moisture
-#define TEX_MOIST_OUT   7
+#define TEX_INK         4   // fine ink (authoritative): rgb = suspended pigment, a = water depth
+#define TEX_INK_NEXT    5   // fine ink pass output, copied back to TEX_INK
+#define TEX_CFIELD      6   // coarse: rg = velocity (fine px / s), b = fibre moisture
+#define TEX_CFIELD_NEXT 7
 #define TEX_STAIN       8   // rgb = deposited ink optical density
 #define TEX_DISPLAY     9   // composited sRGB image
-#define TEX_BRUSH_IN    10  // oil brush: rgb = paint colour, a = volume
+#define TEX_BRUSH_IN    10  // brush paint: rgb = colour, a = volume
 #define TEX_BRUSH_OUT   11
+#define TEX_CWATER      12  // coarse: r = mean water, g = wet fraction, b = mean absorbed, a = mean paint
+#define TEX_CPAPER      13  // coarse: r = mean relief, g = mean absorbency
+#define TEX_BRUSH_INK_IN  14  // brush ink: rgb = carried pigment, a = carried water
+#define TEX_BRUSH_INK_OUT 15
 
 #define BUF_UNIFORMS    0
 #define BUF_DABS        1
 #define BUF_TILES       2   // tile xy packed in a uint; dab kernels pair xy with a dab bit mask
-#define BUF_WET_FLAGS   3   // one byte per dispatched simulation tile
+#define BUF_WET_FLAGS   3   // one byte per dispatched tile (see SPLAT_TILE_*)
+#define BUF_TILE_DT     4   // float per canvas tile: seconds advanced this pass, 0 = not simulated
+
+// Per-tile feedback from the ink passes.
+#define SPLAT_TILE_WET      1   // surface water remains
+#define SPLAT_TILE_FLOWING  2   // carried by flow or a wet front advanced: step at full rate
+#define SPLAT_TILE_MOIST    4   // fibres still damp (coarse field)
+#define SPLAT_TILE_CHANGED  8   // something visible changed: recomposite
+
+// k_oilBrush / k_oilCanvas modes (SplatUniforms.flags)
+#define SPLAT_EXCHANGE_OIL  0   // oil brush: paint + carried ink
+#define SPLAT_EXCHANGE_INK  1   // ink brush dragging through wet paint
 
 #define SPLAT_KERNEL_FLAG_FULL 1
 
@@ -129,8 +147,8 @@ typedef struct {
     SplatDab dab;           // the single dab for per-dab kernels (oil)
     int   tileCount;        // number of tiles in the tile list
     int   flags;            // kernel specific
-    float pad0;
-    float pad1;
+    int   coarseW;          // coarse ink grid size
+    int   coarseH;
 } SplatUniforms;            // 240 bytes
 
 // ---------------------------------------------------------------------------
@@ -150,28 +168,6 @@ typedef struct {
 // ---------------------------------------------------------------------------
 #if !defined(__METAL_VERSION__)
 
-// The display can accept new dabs between fluid updates. Use this clock
-// in both the app and stroke replay so transport and drying advance together.
-typedef struct {
-    int count;
-    float dt;
-} SplatInkFrame;
-
-static inline SplatInkFrame SplatInkAdvance(double elapsed)
-{
-    const double interval = 1.0 / 60.0;
-    SplatInkFrame frame = {0, 0};
-    if (elapsed < interval - 0.001) return frame;
-    // Restart after suspension. Cap shorter stalls to four substeps so the
-    // active-tile halo covers every intermediate front before GPU readback.
-    if (elapsed > 0.25) elapsed = interval;
-    if (elapsed > 4 * interval) elapsed = 4 * interval;
-    frame.count = 1;
-    while (elapsed > frame.count * (interval + 0.001)) ++frame.count;
-    frame.dt = (float)(elapsed / frame.count);
-    return frame;
-}
-
 static inline SplatSurfaceParams SplatDefaultSurface(int kind)
 {
     SplatSurfaceParams p;
@@ -185,7 +181,7 @@ static inline SplatSurfaceParams SplatDefaultSurface(int kind)
         p.tauDry          = 0.26f;
         p.terrain         = 0.22f;
         p.capillary       = 0.040f;
-        p.evaporation     = 0.30f;
+        p.evaporation     = 0.15f;
         p.edgeEvaporation = 4.0f;
         p.settle          = 0.15f;
         p.granulation     = 0.5f;
@@ -200,7 +196,7 @@ static inline SplatSurfaceParams SplatDefaultSurface(int kind)
         p.tauDry          = 0.22f;
         p.terrain         = 0.55f;
         p.capillary       = 0.060f;
-        p.evaporation     = 0.22f;
+        p.evaporation     = 0.11f;
         p.edgeEvaporation = 5.0f;
         p.settle          = 0.12f;
         p.granulation     = 2.5f;
@@ -215,7 +211,7 @@ static inline SplatSurfaceParams SplatDefaultSurface(int kind)
         p.tauDry          = 0.34f;
         p.terrain         = 0.12f;
         p.capillary       = 0.010f;
-        p.evaporation     = 0.26f;
+        p.evaporation     = 0.13f;
         p.edgeEvaporation = 6.0f;
         p.settle          = 0.06f;
         p.granulation     = 0.3f;

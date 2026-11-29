@@ -23,6 +23,8 @@ var clock = 1000.0
 func image(after seconds: Double = 0) -> [UInt8] {
     clock += seconds
     renderer.draw(in: view, at: clock)
+    // Flowing ink recomposites at 30 Hz; show the latest state before reading.
+    if renderer.hasDeferredComposite { renderer.draw(in: view, at: clock) }
     let cb = queue.makeCommandBuffer()!
     let blit = cb.makeBlitCommandEncoder()!
     blit.copy(from: renderer.display, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(),

@@ -21,6 +21,17 @@ typedef simd_int2 int2;
 typedef simd_int4 int4;
 typedef simd_uint2 uint2;
 typedef unsigned int uint3 __attribute__((ext_vector_type(3)));
+typedef _Float16 half;
+typedef half half4 __attribute__((ext_vector_type(4)));
+// Metal converts between vector element types with constructors; model the
+// two used here.
+// float4(x) is either a scalar splat or a conversion from half4; one-argument
+// calls only (vectors are built with splat::f4 in the shaders).
+inline half4 mock_to_half4(simd_float4 v) { return __builtin_convertvector(v, half4); }
+inline simd_float4 mock_float4(float s) { return (simd_float4)(s); }
+inline simd_float4 mock_float4(half4 v) { return __builtin_convertvector(v, simd_float4); }
+#define half4(v) mock_to_half4(v)
+#define float4(v) mock_float4(v)
 
 namespace metal {
 
@@ -42,6 +53,7 @@ struct atomic_uint { unsigned int v; };
 enum memory_order { memory_order_relaxed };
 void atomic_store_explicit(atomic_uint* a, uint v, memory_order o);
 uint atomic_load_explicit(atomic_uint* a, memory_order o);
+uint atomic_fetch_or_explicit(atomic_uint* a, uint v, memory_order o);
 enum class mem_flags { mem_none, mem_threadgroup, mem_device };
 void threadgroup_barrier(mem_flags f);
 

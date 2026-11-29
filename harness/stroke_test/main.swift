@@ -111,23 +111,44 @@ let edgeGrid = CanvasTiles(width: 151, height: 77, side: 16)
 var clipped: [Int] = []
 edgeGrid.forEachTile(PixelRect(x0: 150, y0: 76, x1: 151, y1: 77), margin: 1) { clipped.append($0) }
 require(clipped == [edgeGrid.count - 1], "clip the lighting halo to the partial corner tile")
-let wet = WetRegion(grid: grid, slots: 2)
+// Ink scheduling. Fresh ink steps every refresh with one ring of
+// neighbours; settled wet tiles step only on slow ticks with a longer
+// timestep; damp tiles update only coarse moisture; a slot with no
+// submission retires nothing; feedback from before a reset is ignored.
+let scheduler = InkScheduler(grid: grid, slots: 2)
 let left = grid.columns + 1, right = 8 * grid.columns + 13
-wet.mark(left)
-let submitted = wet.beginStep(slot: 0)
-require(submitted.count == 9 && submitted.contains(left), "one ring of active neighbours")
-wet.mark(right)
-var flags = Array(repeating: UInt8(0), count: submitted.count)
-flags.withUnsafeBufferPointer { wet.collect(slot: 1, flags: $0.baseAddress!) }
-require(wet.activeTiles().contains(left) && wet.activeTiles().contains(right), "display-only frames preserve seeds")
-flags.withUnsafeBufferPointer { wet.collect(slot: 0, flags: $0.baseAddress!) }
-require(!wet.activeTiles().contains(left) && wet.activeTiles().contains(right), "dry readback retires only older seeds")
-let submittedRight = wet.beginStep(slot: 1)
-flags[submittedRight.firstIndex(of: right)!] = 1
-flags.withUnsafeBufferPointer { wet.collect(slot: 1, flags: $0.baseAddress!) }
-require(wet.hasWater && wet.activeTiles().contains(right), "wet tiles survive readback")
-_ = wet.beginStep(slot: 0)
-wet.reset()
-flags.withUnsafeBufferPointer { wet.collect(slot: 0, flags: $0.baseAddress!) }
-require(!wet.hasWater && !wet.awaitingFeedback, "clear discards older feedback")
+scheduler.markFresh(left, now: 10)
+var plan = scheduler.plan(now: 10, slot: 0)
+require(plan.fine.count == 9 && plan.fast.count == 9 && plan.fine.contains(left), "fresh ink steps with one ring of neighbours")
+scheduler.markFresh(right, now: 10.01)
+var fineFlags = Array(repeating: UInt8(0), count: grid.count)
+var coarseFlags = Array(repeating: UInt8(0), count: grid.count)
+func collect(_ slot: Int, _ now: Double) {
+    fineFlags.withUnsafeBufferPointer { f in
+        coarseFlags.withUnsafeBufferPointer { c in
+            scheduler.collect(slot: slot, fineFlags: f.baseAddress!, coarseFlags: c.baseAddress!, now: now)
+        }
+    }
+}
+collect(1, 10.02)
+plan = scheduler.plan(now: 10.02, slot: 1)
+require(plan.fine.contains(left) && plan.fine.contains(right), "fresh tiles keep stepping before feedback arrives")
+require(plan.fineDt.allSatisfy { $0 > 0 && $0 <= Float(InkScheduler.maxFastDt) }, "fast steps use the refresh interval")
+fineFlags[plan.fine.firstIndex(of: left)!] = InkScheduler.wet
+collect(1, 11)
+plan = scheduler.plan(now: 11, slot: 0)
+require(plan.fast.isEmpty && plan.fine.contains(left) && !plan.fine.contains(right), "settled wet ink steps on a slow tick; dry ink retires")
+require(plan.fineDt[plan.fine.firstIndex(of: left)!] == Float(InkScheduler.maxSlowDt), "slow steps carry the elapsed time, capped")
+fineFlags = Array(repeating: 0, count: grid.count)
+coarseFlags = Array(repeating: 0, count: grid.count)
+coarseFlags[plan.fine.firstIndex(of: left)!] = InkScheduler.moist
+collect(0, 11.01)
+require(scheduler.plan(now: 11.05, slot: 1).isEmpty, "nothing steps between slow ticks")
+collect(1, 11.06)
+plan = scheduler.plan(now: 11.2, slot: 0)
+require(plan.fine.isEmpty && plan.coarseOnly == [left], "damp fibres update only on the coarse grid")
+scheduler.reset()
+coarseFlags = Array(repeating: InkScheduler.moist, count: grid.count)
+collect(0, 11.3)
+require(!scheduler.isActive, "reset discards older feedback")
 print("Stroke and tile checks passed")

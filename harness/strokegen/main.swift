@@ -377,6 +377,38 @@ func mediaSwatch(pencil: Bool, water: Float) -> [Action] {
 
 // A loaded blue tip rests inside a freshly painted, dilute amber band.
 // All snapshots after lift run without further deposits.
+/// Wet media meeting under a brush: paint dragged through wet ink (left),
+/// a paint-free brush smearing wet ink (centre), an ink brush dragged
+/// through wet paint (right). Snapshot 0 while wet, 1 once the ink dried.
+func interactScenario() -> [Action] {
+    var a: [Action] = []
+    // Left and centre: wet ink lines, then brushes across them.
+    for i in 0..<4 {
+        let y = 140 + Float(i) * 70
+        a.append(.stroke(StrokeSpec(tool: .ink, radius: 9, water: 0.3, color: i % 2 == 0 ? black : ultramarine,
+                                    duration: 0.5, path: line(SIMD2(60, y), SIMD2(860, y)), pressure: bell(0.5, 0.8))))
+    }
+    a.append(.stroke(StrokeSpec(tool: .oil, radius: 34, color: cadYellow, duration: 0.8,
+                                path: line(SIMD2(180, 90), SIMD2(260, 420)), pressure: bell(0.5, 0.8))))
+    a.append(.stroke(StrokeSpec(tool: .oil, radius: 34, color: white, duration: 0.8,
+                                path: line(SIMD2(360, 90), SIMD2(440, 420)), pressure: bell(0.5, 0.8))))
+    a.append(.stroke(StrokeSpec(tool: .oil, radius: 30, load: 0, color: white, duration: 0.8,
+                                path: line(SIMD2(600, 90), SIMD2(700, 420)), pressure: bell(0.5, 0.8))))
+    // Right: wet paint, then an ink brush across it.
+    a.append(.stroke(StrokeSpec(tool: .oil, radius: 40, color: cadYellow, duration: 0.9,
+                                path: line(SIMD2(960, 120), SIMD2(1340, 140)), pressure: bell(0.5, 0.8))))
+    a.append(.stroke(StrokeSpec(tool: .oil, radius: 40, color: white, duration: 0.9,
+                                path: line(SIMD2(960, 300), SIMD2(1340, 320)), pressure: bell(0.5, 0.8))))
+    a.append(.stroke(StrokeSpec(tool: .ink, radius: 14, water: 0.2, color: ultramarine, duration: 0.8,
+                                path: line(SIMD2(1020, 60), SIMD2(1100, 400)), pressure: bell(0.5, 0.9))))
+    a.append(.stroke(StrokeSpec(tool: .ink, radius: 14, water: 0.6, color: black, duration: 0.8,
+                                path: line(SIMD2(1240, 60), SIMD2(1180, 400)), pressure: bell(0.5, 0.9))))
+    a.append(.snapshot(0))
+    a.append(.wait(8))
+    a.append(.snapshot(1))
+    return a
+}
+
 func flowScenario() -> [Action] {
     let band = StrokeSpec(tool: .ink, radius: 16, water: 0.95, color: color(209, 151, 69),
                           duration: 0.55, path: line(SIMD2(12, 30), SIMD2(148, 31)),
@@ -408,6 +440,7 @@ case "mixed": sim.run(mixedScenario())
 case "papertest": sim.run(paperTestScenario())
 case "wash": sim.run(washScenario())
 case "flow": sim.run(flowScenario())
+case "interact": sim.run(interactScenario())
 case "swatch":
     guard args.count == 4, args[3] == "pencil" || Float(args[3]).map({ (0...1).contains($0) }) == true else {
         print("swatch needs pencil or water fraction (0...1)"); exit(1)

@@ -2,14 +2,14 @@
 # GPU cost of scripted strokes through the iPad Renderer, offscreen, on a
 # Metal-capable Mac with Xcode. Canvas is the 12.9" iPad Pro size.
 #
-# Builds the benchmark twice: against BENCH_BASE (default: the commit before
-# the ink rework) and against the working tree, so one run compares both on
-# the same GPU. Set BENCH_BASE=none to skip the baseline.
+# Builds the benchmark twice: against BENCH_BASE (default: the last commit
+# with the previous ink solver) and against the working tree, so one run
+# compares both on the same GPU. Set BENCH_BASE=none to skip the baseline.
 set -eu
 cd "$(dirname "$0")/../.."
 root=$(pwd)
 out=$root/harness/build/metal_bench
-base=${BENCH_BASE:-f3975386b732e675587afb1d621aedb566781400}
+base=${BENCH_BASE:-8bbefcbc1f96d25ca3805346c9d32b2f78707f54}
 mkdir -p "$out"
 
 build_and_run() {  # $1 = source tree, $2 = label

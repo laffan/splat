@@ -40,8 +40,8 @@ SPL_CONSTANT float PI_F = 3.14159265f;
 // Tuning constants that are not surface specific
 // ---------------------------------------------------------------------------
 
-// Ink depth is measured in brush-film units. Transport rates below are
-// per second; positivity bounds in inkPairFlux apply to each of four faces.
+// Ink depth is measured in brush-film units. Transport rates are per
+// second; inkFaceFlux bounds export per face so four faces stay positive.
 SPL_CONSTANT float INK_HWET     = 0.012f;
 SPL_CONSTANT float INK_HMIN     = 0.002f;
 SPL_CONSTANT float INK_HCAP     = 4.0f;
@@ -495,99 +495,153 @@ SPL_INLINE InkDeposit inkBrushDeposit(float2 x, SplatDab d, SplatToolParams T,
 }
 
 // ---------------------------------------------------------------------------
-// Ink: thin-film flow, absorption, settling, evaporation
+// Ink transport on two grids
 // ---------------------------------------------------------------------------
+//
+// Fine grid (canvas pixels, RGBA16F): water depth h and suspended pigment p.
+// Coarse grid (SPLAT_INK_COARSE px cells): mean water, wet fraction, water
+// absorbed and paint height per cell, from which the coarse pass derives a
+// smooth velocity field and fibre moisture. Per fine step:
+//   * water and pigment ride the coarse velocity (upwind, conservative);
+//   * the wet front only advances where the fine head beats surface
+//     tension, so edges stay crisp at pixel scale;
+//   * a short-range leveling flux flattens the film and carries pigment
+//     towards evaporating rims (coffee ring) and paper valleys;
+//   * absorption, evaporation, granulation and dry-out are local.
+// Cells whose tile is not simulated in this pass are walls (dt = 0).
 
-struct InkCell {
-    float3 p;       // suspended pigment mass (optical density)
-    float  h;       // surface water depth
-    float  m;       // fibre moisture 0..1
-    float  z0;      // terrain height
-    float  pore;    // local absorbency after sealing by paint and graphite
-    float  paperH;  // tooth height, drives granulation
+SPL_CONSTANT float INK_COURANT  = 0.45f;   // max fine pixels moved per step
+SPL_CONSTANT float INK_LEVEL    = 12.0f;   // free-surface leveling, 1 / s
+SPL_CONSTANT float INK_SPILL    = 12.0f;   // front advance beyond the pin, 1 / s
+SPL_CONSTANT float INK_KCOARSE  = 20.0f;   // coarse velocity per head unit, px / s
+SPL_CONSTANT float INK_UMAX     = 40.0f;   // fastest coarse flow, px / s
+SPL_CONSTANT float INK_INTO_PAINT = 1.6f;  // ink dissolving into wet acrylic, 1 / s
+SPL_CONSTANT float INK_FLOWING  = 2.0f;    // coarse speed (px / s) that needs full-rate steps
+
+SPL_INLINE float inkMobility(float h) { return min(h * h / (h + 0.20f), 1.15f); }
+
+struct InkFine {
+    float3 p;      // suspended pigment
+    float  h;      // water depth
+    float  z;      // terrain under the water (paper relief + paint)
+    float  dt;     // seconds this cell advances in this pass, 0 = wall
+    float  m;      // fibre moisture (coarse field, bilinear)
+    float  pore;   // absorbency after sealing by paint and graphite
+    float2 u;      // coarse velocity at this pixel, px / s
 };
+
+SPL_INLINE InkFine inkFineMake(float4 ink, float4 paper, float4 surf, float4 oil, float4 field,
+                               float dt, SplatSurfaceParams S)
+{
+    InkFine c;
+    c.p = max(ink.xyz, float3(0.0f));
+    c.h = max(ink.w, 0.0f);
+    c.z = inkTerrain(paper.x, surf.z, oil.w, S);
+    c.dt = dt;
+    c.m = saturate(field.z);
+    c.pore = paper.y * (1.0f - surfaceSealing(oil.w, surf.z, surf.x));
+    c.u = field.xy;
+    return c;
+}
+
+// Head a dry receiver needs before the meniscus advances onto it. Damp,
+// absorbent fibres lower it.
+SPL_INLINE float inkPin(InkFine r, SplatSurfaceParams S)
+{
+    return S.tauDry * (1.0f - 0.90f * r.m) / (0.25f + r.pore);
+}
 
 struct InkFlux {
-    float  w;
-    float3 p;
-    float  m;
+    float  w;       // water a -> b
+    float3 p;       // pigment a -> b
 };
 
-// Signed exchange from a to b, identical with opposite sign at the other
-// end. Advection takes the donor's concentration; diffusion exchanges only
-// dissolved pigment. Four neighbours cannot export more than a cell owns.
-SPL_INLINE InkFlux inkPairFlux(InkCell a, InkCell b, SplatSurfaceParams S, float dt)
+// Exchange across the face from a to b along unit axis n (computed with the
+// same result, opposite sign, from b's side).
+SPL_INLINE InkFlux inkFaceFlux(InkFine a, InkFine b, float2 n, SplatSurfaceParams S)
 {
     InkFlux f;
     f.w = 0.0f;
     f.p = float3(0.0f);
-    float pore = min(a.pore, b.pore);
-    f.m = (a.m - b.m) * min(0.22f, S.capillary * 150.0f * pore * dt);
-    if (a.h + b.h <= 0.0f) return f;
+    float dt = min(a.dt, b.dt);
+    if (dt <= 0.0f || a.h + b.h <= 0.0f) return f;
+    bool aWet = a.h > INK_HWET;
+    bool bWet = b.h > INK_HWET;
+    float headA = a.z + a.h;
+    float headB = b.z + b.h;
 
-    float head = (a.z0 + a.h) - (b.z0 + b.h);
-    InkCell receiver = head > 0.0f ? b : a;
-    // A dry meniscus pins to the tooth. Damp, absorbent fibres lower
-    // the head needed to advance. Wicking can also draw water uphill.
-    float pin = S.tauDry * saturate(1.0f - receiver.h / 0.09f)
-              * (1.0f - 0.90f * receiver.m) / (0.25f + receiver.pore);
-    float slope = sign(head) * max(abs(head) - pin, 0.0f);
-    float wick = (a.h - b.h) * S.absorbency * (a.h > b.h ? b.pore : a.pore);
-    float drive = 13.0f * slope + 3.0f * wick;
-    InkCell donor = drive > 0.0f ? a : b;
-    // Convert to a fraction of the donor's film. Reserving a separate
-    // fraction for pigment exchange bounds total export across four faces.
-    float rate = clamp(drive / (0.20f + donor.h), -10.5f, 10.5f);
-    float fraction = clamp(rate * dt, -0.19f, 0.19f);
-    f.w = donor.h * fraction;
-    f.p = donor.p * fraction;
+    // 1. Carried by the coarse flow (Courant number c, upwind donor).
+    float c = clamp(dot(a.u + b.u, n) * 0.5f * dt, -INK_COURANT, INK_COURANT);
+    float w = 0.0f;
+    if (c > 0.0f && a.h > 0.0f && (bWet || headA - b.z > inkPin(b, S))) w += c * a.h;
+    if (c < 0.0f && b.h > 0.0f && (aWet || headB - a.z > inkPin(a, S))) w += c * b.h;
 
-    if (a.h > INK_HWET && b.h > INK_HWET) {
-        // In a deep connected wash dye can disperse even when the free
-        // surface is level. Reserve the exported film fraction first.
+    if (aWet && bWet) {
+        // 2. Surface tension levels the film and feeds evaporating rims.
+        float k = min(INK_LEVEL * dt * inkMobility(min(a.h, b.h)), 0.2f);
+        w += k * (headA - headB);
+    } else if (aWet != bWet) {
+        // 3. A deep enough bead spills over its pinned edge; thirsty fibres
+        //    wick a little water past it (feathering on uncoated paper).
+        InkFine wet = aWet ? a : b;
+        InkFine dry = aWet ? b : a;
+        float sgn = aWet ? 1.0f : -1.0f;
+        float excess = wet.z + wet.h - dry.z - inkPin(dry, S);
+        float spill = min(INK_SPILL * dt * inkMobility(wet.h), 0.2f) * max(excess, 0.0f);
+        float wick = min(3.0f * S.absorbency * dry.pore * dt, 0.1f) * wet.h;
+        w += sgn * (spill + wick);
+    }
+
+    // Export at most a fifth of the donor per face (four faces stay positive).
+    InkFine donor = w > 0.0f ? a : b;
+    w = sign(w) * min(abs(w), 0.2f * donor.h);
+    f.w = w;
+    if (donor.h > 1e-6f) f.p = donor.p * (w / donor.h);
+
+    if (aWet && bWet) {
+        // Dye disperses within a connected wash even where it is level.
+        // What the water flux already exports from the donor is reserved,
+        // so each face moves at most 24% of either cell's pigment.
         float depth = min(a.h, b.h);
-        float dispersion = 1.2f + 12.3f * depth / (0.40f + depth);
-        float budget = min((13.5f - abs(rate)) * dt, 0.24f - abs(fraction));
-        float exchange = min(dispersion * dt, budget) * depth;
-        f.p += exchange * (a.p / a.h - b.p / b.h);
+        float budget = max(0.24f - abs(w) / max(donor.h, 1e-6f), 0.0f);
+        // Capped well below the budget: faster dispersion would carry the
+        // pigment back from the evaporating rim and flatten the tide mark.
+        float rate = min((1.2f + 12.3f * depth / (0.40f + depth)) * dt, min(budget, 0.06f));
+        f.p += rate * depth * (a.p / a.h - b.p / b.h);
     }
     return f;
 }
 
-struct InkStepOut {
+struct InkLocalOut {
     float  h;
     float3 p;
-    float  m;
     float3 stainAdd;
+    float  absorbed;
 };
 
-SPL_INLINE InkStepOut inkStep(InkCell c, InkCell nl, InkCell nr, InkCell nu, InkCell nd,
-                              SplatSurfaceParams S, float dt)
+// Absorption, settling, evaporation and dry-out for one cell after the
+// transport fluxes. `shallow` is the shallowest neighbouring film (rim).
+SPL_INLINE InkLocalOut inkLocal(float h, float3 p, float shallow, float paperH, float pore, float m,
+                                SplatSurfaceParams S, float dt)
 {
-    InkFlux fl = inkPairFlux(c, nl, S, dt);
-    InkFlux fr = inkPairFlux(c, nr, S, dt);
-    InkFlux fu = inkPairFlux(c, nu, S, dt);
-    InkFlux fd = inkPairFlux(c, nd, S, dt);
-
-    InkStepOut o;
-    o.h = max(c.h - (fl.w + fr.w + fu.w + fd.w), 0.0f);
-    o.p = max(c.p - (fl.p + fr.p + fu.p + fd.p), float3(0.0f));
-    o.m = saturate(c.m - (fl.m + fr.m + fu.m + fd.m));
+    InkLocalOut o;
+    o.h = max(h, 0.0f);
+    o.p = max(p, float3(0.0f));
     o.stainAdd = float3(0.0f);
+    o.absorbed = 0.0f;
     if (o.h > 0.0f) {
         // Pigment travels toward the evaporating meniscus. Some lodges at
         // this contact line, leaving a tide mark after the bead retreats.
-        float shallow = min(min(nl.h, nr.h), min(nu.h, nd.h));
         float rim = saturate((o.h - shallow) / (o.h + 0.015f));
-        float space = max(1.0f - o.m, 0.0f);
-        float absorbed = min(o.h, min(S.capacity * space, S.absorbency * c.pore * space * dt));
-        float valley = saturate(1.0f - c.paperH);
+        float space = max(1.0f - m, 0.0f);
+        float absorbed = min(o.h, min(S.capacity * space, S.absorbency * pore * space * dt));
+        float valley = saturate(1.0f - paperH);
         float settle = S.settle * (0.45f + S.granulation * 4.0f * sq(valley))
                      + S.edgeEvaporation * S.evaporation * 0.85f * rim * rim;
         float trapped = saturate(0.42f * absorbed / o.h + settle * dt / (0.12f + o.h));
         o.stainAdd = o.p * trapped;
         o.p -= o.stainAdd;
-        o.m += absorbed / S.capacity;
+        o.absorbed = absorbed;
         o.h -= absorbed;
         o.h = max(0.0f, o.h - S.evaporation * (1.0f + S.edgeEvaporation * rim) * dt);
     }
@@ -596,9 +650,91 @@ SPL_INLINE InkStepOut inkStep(InkCell c, InkCell nl, InkCell nr, InkCell nu, Ink
         o.p = float3(0.0f);
         o.h = 0.0f;
     }
-    o.m = max(0.0f, o.m - S.moistureEvap * dt * (o.h > 0.0f ? 0.15f : 1.0f));
-    if (o.m < 0.002f) o.m = 0.0f;
     return o;
+}
+
+// Ink resting on wet acrylic dissolves into it: a fraction of the
+// suspended pigment becomes a tint of the paint colour (Beer-Lambert).
+struct InkIntoPaint {
+    float3 paint;
+    float3 p;
+};
+
+SPL_INLINE InkIntoPaint inkIntoPaint(float3 paint, float volume, float3 p, float dt)
+{
+    InkIntoPaint o;
+    o.paint = paint;
+    o.p = p;
+    if (volume <= 0.0f) return o;
+    float t = saturate(INK_INTO_PAINT * dt) * saturate(volume * 6.0f);
+    float3 moved = p * t;
+    o.paint = paint * exp(-moved / max(volume, 0.05f) * 0.6f);
+    o.p = p - moved;
+    return o;
+}
+
+// Coarse cell: the fine pass's reduction plus the static paper mean.
+struct InkCoarse {
+    float h;        // mean depth over the wet part of the cell
+    float frac;     // wet fraction 0..1
+    float head;     // terrain + h
+};
+
+SPL_INLINE InkCoarse inkCoarseMake(float4 water, float4 cpaper, SplatSurfaceParams S)
+{
+    InkCoarse c;
+    c.frac = saturate(water.y);
+    c.h = c.frac > 0.0f ? max(water.x, 0.0f) / max(c.frac, 0.0625f) : 0.0f;
+    c.head = inkTerrain(cpaper.x, 0.0f, water.w, S) + c.h;
+    return c;
+}
+
+// Velocity (fine px / s) across the face between two coarse cells, a -> b.
+// Only connected water flows at this scale; fronts are handled per pixel.
+SPL_INLINE float inkCoarseFace(InkCoarse a, InkCoarse b)
+{
+    if (a.frac < 0.05f || b.frac < 0.05f) return 0.0f;
+    float d = a.head - b.head;
+    d = sign(d) * max(abs(d) - 0.02f, 0.0f);
+    float up = d > 0.0f ? a.h : b.h;
+    float connect = sqrt(min(a.frac, b.frac));
+    return clamp(INK_KCOARSE * d * inkMobility(up) * connect, -INK_UMAX, INK_UMAX);
+}
+
+// Fibre moisture: gains the water absorbed below, spreads through the
+// fibres to neighbouring cells, and dries (slowly under standing water).
+SPL_INLINE float inkMoisture(float m, float ml, float mr, float mu, float md, float absorbedMean,
+                             bool water, float pore, SplatSurfaceParams S, float dt)
+{
+    float spread = min(0.22f, S.capillary * 150.0f * pore * dt / float(SPLAT_INK_COARSE * SPLAT_INK_COARSE));
+    float lap = (ml + mr + mu + md) - 4.0f * m;
+    float next = m + absorbedMean / S.capacity + spread * lap;
+    next -= S.moistureEvap * dt * (water ? 0.15f : 1.0f);
+    next = saturate(next);
+    return next < 0.002f ? 0.0f : next;
+}
+
+// Unbiased rounding of a value about to be stored in a 16-bit float, so
+// small per-step changes accumulate correctly instead of being lost. The
+// noise stays just inside +-half a 16-bit step (0.998): float32 sums closer
+// to the midpoint than that land exactly on the tie and round to even.
+SPL_INLINE float halfDither(float v, float r)
+{
+    float a = abs(v);
+    if (a < 6.1e-5f) return v;
+    float ulp = exp2(floor(log2(a)) - 10.0f);
+    return v + (r - 0.5f) * 0.998f * ulp;
+}
+
+// Channels that are already exact 16-bit values (nothing was added to
+// them) are stored unchanged.
+SPL_INLINE float4 halfDither(float4 v, uint seed)
+{
+    float4 e = roundHalf(v);
+    float4 d = roundHalf(f4(halfDither(v.x, h01(hashU(seed))), halfDither(v.y, h01(hashU(seed + 1U))),
+                            halfDither(v.z, h01(hashU(seed + 2U))), halfDither(v.w, h01(hashU(seed + 3U)))));
+    return f4(e.x == v.x ? v.x : d.x, e.y == v.y ? v.y : d.y,
+              e.z == v.z ? v.z : d.z, e.w == v.w ? v.w : d.w);
 }
 
 // ---------------------------------------------------------------------------
@@ -819,25 +955,42 @@ SPL_INLINE OilSide oilRefill(OilSide brush, float3 loadColor, float reservoir, f
 }
 
 // ---------------------------------------------------------------------------
+// Wet media meeting under a brush
+// ---------------------------------------------------------------------------
+
+SPL_CONSTANT float BRUSH_INK_PICKUP  = 0.30f;  // share of touched wet ink lifted per dab
+SPL_CONSTANT float BRUSH_INK_RELEASE = 0.22f;  // share of carried ink laid down per dab
+
+struct InkPair {
+    float4 canvas;  // (suspended pigment rgb, water)
+    float4 brush;
+};
+
+// Bristles lift wet ink they touch and release part of what they carry, so
+// a paint stroke drags wet ink along with it.
+SPL_INLINE InkPair brushInkExchange(float k, float4 canvasInk, float4 brushInk)
+{
+    float pick = saturate(k * BRUSH_INK_PICKUP);
+    float give = saturate(k * BRUSH_INK_RELEASE);
+    InkPair o;
+    o.canvas = canvasInk * (1.0f - pick) + brushInk * give;
+    o.brush = brushInk * (1.0f - give) + canvasInk * pick;
+    return o;
+}
+
+// Ink pigment worked into wet paint tints it (Beer-Lambert in the paint).
+SPL_INLINE float3 inkTint(float3 paint, float volume, float3 pigment)
+{
+    return paint * exp(-max(pigment, float3(0.0f)) / max(volume, 0.05f) * 0.6f);
+}
+
+// ---------------------------------------------------------------------------
 // Texel packing helpers (keep the kernels in Kernels.metal and the harness
 // identical: they only read texels, call these, and write results)
 // ---------------------------------------------------------------------------
 
 // paper = (height, absorb, -, -); surf = (graphite, burnish, dryH, -);
 // oil = (rgb, volume); ink = (suspended rgb, water)
-
-SPL_INLINE InkCell inkCellMake(float4 ink, float moist, float4 paper, float4 surf, float4 oil,
-                               SplatSurfaceParams S)
-{
-    InkCell c;
-    c.h = max(ink.w, 0.0f);
-    c.p = max(ink.xyz, float3(0.0f));
-    c.m = moist;
-    c.z0 = inkTerrain(paper.x, surf.z, oil.w, S);
-    c.pore = paper.y * (1.0f - surfaceSealing(oil.w, surf.z, surf.x));
-    c.paperH = paper.x;
-    return c;
-}
 
 SPL_INLINE float2 pencilAccumulate(float g, float burnish, float kSum, float bSum)
 {

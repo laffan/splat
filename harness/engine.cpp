@@ -6,25 +6,74 @@
 
 using namespace splat;
 
+// ---------------------------------------------------------------------------
+// Storage emulation and sampling
+// ---------------------------------------------------------------------------
+
+static float4 toHalf(float4 v)
+{
+    return f4(float(_Float16(v.x)), float(_Float16(v.y)), float(_Float16(v.z)), float(_Float16(v.w)));
+}
+
+float4 Engine::store16(float4 v, int x, int y, uint32_t salt) const
+{
+    return toHalf(halfDither(v, hash2i(x, y, frameSeed) + salt));
+}
+
+float4 Tex4::sample(float2 uv) const
+{
+    float2 t = uv * f2(float(w), float(h)) - 0.5f;
+    float2 f0 = floor(t);
+    float2 f = t - f0;
+    int x0 = int(f0.x), y0 = int(f0.y);
+    auto at = [&](int x, int y) { return read(clamp(x, 0, w - 1), clamp(y, 0, h - 1)); };
+    float4 a = lerp(at(x0, y0), at(x0 + 1, y0), f.x);
+    float4 b = lerp(at(x0, y0 + 1), at(x0 + 1, y0 + 1), f.x);
+    return lerp(a, b, f.y);
+}
+
+static float4 coarseAt(const Tex4& field, int x, int y, int CW, int CH)
+{
+    float2 uv = (f2(float(x), float(y)) + 0.5f) / (float(SPLAT_INK_COARSE) * f2(float(CW), float(CH)));
+    return field.sample(uv);
+}
+
+float Engine::moistureAt(int x, int y) const { return saturate(coarseAt(cField, x, y, CW, CH).z); }
+
+// ---------------------------------------------------------------------------
+// Setup
+// ---------------------------------------------------------------------------
+
 void Engine::init(int width, int height, int surfaceKind, float pxPerMM)
 {
     W = width;
     H = height;
+    CW = (W + SPLAT_INK_COARSE - 1) / SPLAT_INK_COARSE;
+    CH = (H + SPLAT_INK_COARSE - 1) / SPLAT_INK_COARSE;
+    TX = (W + SPLAT_TILE_SIZE - 1) / SPLAT_TILE_SIZE;
+    TY = (H + SPLAT_TILE_SIZE - 1) / SPLAT_TILE_SIZE;
     U = SplatUniforms{};
     U.canvasSize = simd_int2{W, H};
+    U.coarseW = CW;
+    U.coarseH = CH;
     U.surfaceKind = surfaceKind;
     U.pxPerMM = pxPerMM;
     U.surface = SplatDefaultSurface(surfaceKind);
     float3 L = normalize(f3(-0.45f, -0.55f, 0.70f));
     U.light = f4(L, 0.0f);
-    for (Tex4* t : {&paper, &base, &surf, &oil, &inkA, &inkB, &moistA, &moistB, &stain}) t->init(W, H);
-    brushA.init(SPLAT_BRUSH_RES, SPLAT_BRUSH_RES);
-    brushB.init(SPLAT_BRUSH_RES, SPLAT_BRUSH_RES);
-    wet = Rect{};
+    for (Tex4* t : {&paper, &base, &surf, &oil, &ink, &inkNext, &stain}) t->init(W, H);
+    for (Tex4* t : {&cWater, &cPaper, &cField, &cFieldNext}) t->init(CW, CH);
+    for (Tex4* t : {&brushA, &brushB, &brushInkA, &brushInkB}) t->init(SPLAT_BRUSH_RES, SPLAT_BRUSH_RES);
+    int n = TX * TY;
+    tileState.assign(n, 0);
+    freshUntil.assign(n, 0);
+    lastStep.assign(n, 0);
+    tileDt.assign(n, 0);
+    lastSlow = -1e9;
     paperInit();
 }
 
-// k_paperInit
+// k_paperInit + k_coarseInit
 void Engine::paperInit()
 {
     #pragma omp parallel for schedule(dynamic, 8)
@@ -36,9 +85,25 @@ void Engine::paperInit()
             base.write(f4(s.albedo, 1.0f), x, y);
             float4 z = float4(0.0f);
             surf.write(z, x, y); oil.write(z, x, y);
-            inkA.write(z, x, y); inkB.write(z, x, y);
-            moistA.write(z, x, y); moistB.write(z, x, y);
+            ink.write(z, x, y); inkNext.write(z, x, y);
             stain.write(z, x, y);
+        }
+    }
+    for (int cy = 0; cy < CH; ++cy) {
+        for (int cx = 0; cx < CW; ++cx) {
+            float2 sum = float2(0.0f);
+            float n = 0.0f;
+            for (int j = 0; j < SPLAT_INK_COARSE; ++j) {
+                for (int i = 0; i < SPLAT_INK_COARSE; ++i) {
+                    int x = cx * SPLAT_INK_COARSE + i, y = cy * SPLAT_INK_COARSE + j;
+                    if (!inside(x, y)) continue;
+                    sum += paper.read(x, y).xy;
+                    n += 1.0f;
+                }
+            }
+            cPaper.write(toHalf(f4(sum / max(n, 1.0f), 0.0f, 0.0f)), cx, cy);
+            float4 z = float4(0.0f);
+            cWater.write(z, cx, cy); cField.write(z, cx, cy); cFieldNext.write(z, cx, cy);
         }
     }
 }
@@ -87,9 +152,10 @@ void Engine::pencil(const std::vector<SplatDab>& dabs)
 }
 
 // k_inkDeposit
-void Engine::inkDeposit(const std::vector<SplatDab>& dabs)
+void Engine::inkDeposit(const std::vector<SplatDab>& dabs, double now)
 {
     if (dabs.empty()) return;
+    ++frameSeed;
     float3 density = inkDensity(U.tool.color.xyz);
     float reach = U.tool.radius * 1.5f + 2.0f;
     Rect r = dabRect(dabs, reach);
@@ -97,7 +163,7 @@ void Engine::inkDeposit(const std::vector<SplatDab>& dabs)
     for (int y = r.y0; y < r.y1; ++y) {
         for (int xx = r.x0; xx < r.x1; ++xx) {
             float2 x = f2(float(xx) + 0.5f, float(y) + 0.5f);
-            float4 w4 = inkA.read(xx, y);
+            float4 w4 = ink.read(xx, y);
             float paperH = paper.read(xx, y).x;
             float water = w4.w;
             float addedPigment = 0.0f;
@@ -109,73 +175,290 @@ void Engine::inkDeposit(const std::vector<SplatDab>& dabs)
                 addedPigment += dep.pigment;
             }
             if (addedPigment > 0.0f || water > w4.w) {
-                inkA.write(f4(w4.xyz + density * addedPigment, water), xx, y);
+                ink.write(store16(f4(w4.xyz + density * addedPigment, water), xx, y, 0), xx, y);
             }
         }
     }
-    // grow the simulated region
-    Rect g = r;
-    if (wet.empty()) wet = g;
-    else {
-        wet.x0 = std::min(wet.x0, g.x0); wet.y0 = std::min(wet.y0, g.y0);
-        wet.x1 = std::max(wet.x1, g.x1); wet.y1 = std::max(wet.y1, g.y1);
-    }
+    for (int ty = r.y0 / SPLAT_TILE_SIZE; ty <= (r.y1 - 1) / SPLAT_TILE_SIZE && !r.empty(); ++ty)
+        for (int tx = r.x0 / SPLAT_TILE_SIZE; tx <= (r.x1 - 1) / SPLAT_TILE_SIZE; ++tx)
+            markFresh(ty * TX + tx, now);
 }
 
-// k_inkSim. The harness simulates the wet bounding box (plus a margin)
-// instead of a tile list, and copies B back to A so A stays authoritative.
+// ---------------------------------------------------------------------------
+// Ink passes (k_inkFine + k_inkCopy, k_inkCoarse + k_coarseCopy)
+// ---------------------------------------------------------------------------
+
+void Engine::inkFine(const std::vector<int>& tiles, std::vector<uint8_t>& flags)
+{
+    ++frameSeed;
+    flags.assign(tiles.size(), 0);
+    const SplatSurfaceParams S = U.surface;
+    constexpr int side = SPLAT_TILE_SIZE + 2;
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (int ti = 0; ti < int(tiles.size()); ++ti) {
+        int tile = tiles[size_t(ti)];
+        int ox = (tile % TX) * SPLAT_TILE_SIZE, oy = (tile / TX) * SPLAT_TILE_SIZE;
+        InkFine cells[side * side];
+        for (int i = 0; i < side * side; ++i) {
+            int qx = ox + i % side - 1, qy = oy + i / side - 1;
+            bool in = inside(qx, qy);
+            int rx = clamp(qx, 0, W - 1), ry = clamp(qy, 0, H - 1);
+            float dt = in ? tileDt[size_t(tileOf(rx, ry))] : 0.0f;
+            cells[i] = inkFineMake(ink.read(rx, ry), paper.read(rx, ry), surf.read(rx, ry), oil.read(rx, ry),
+                                   coarseAt(cField, rx, ry, CW, CH), dt, S);
+        }
+        uint8_t bits = 0;
+        float4 reduced[side * side];
+        for (int i = 0; i < side * side; ++i) reduced[i] = float4(0.0f);
+        for (int ly = 0; ly < SPLAT_TILE_SIZE; ++ly) {
+            for (int lx = 0; lx < SPLAT_TILE_SIZE; ++lx) {
+                int x = ox + lx, y = oy + ly;
+                if (!inside(x, y)) continue;
+                int i = (ly + 1) * side + lx + 1;
+                InkFine me = cells[i], l = cells[i - 1], r = cells[i + 1], up = cells[i - side], dn = cells[i + side];
+                InkFlux fl = inkFaceFlux(me, l, f2(-1.0f, 0.0f), S);
+                InkFlux fr = inkFaceFlux(me, r, f2(1.0f, 0.0f), S);
+                InkFlux fu = inkFaceFlux(me, up, f2(0.0f, -1.0f), S);
+                InkFlux fd = inkFaceFlux(me, dn, f2(0.0f, 1.0f), S);
+                float moved = std::abs(fl.w) + std::abs(fr.w) + std::abs(fu.w) + std::abs(fd.w);
+                float h = me.h - (fl.w + fr.w + fu.w + fd.w);
+                float3 pig = me.p - (fl.p + fr.p + fu.p + fd.p);
+                float shallow = min(min(l.h, r.h), min(up.h, dn.h));
+                float4 pa = paper.read(x, y);
+                InkLocalOut o = inkLocal(h, pig, shallow, pa.x, me.pore, me.m, S, me.dt);
+                float4 ol = oil.read(x, y);
+                if (ol.w > 0.0f && o.h > 0.0f) {
+                    InkIntoPaint ip = inkIntoPaint(ol.xyz, ol.w, o.p, me.dt);
+                    o.p = ip.p;
+                    oil.write(f4(ip.paint, ol.w), x, y);
+                }
+                inkNext.write(store16(f4(o.p, o.h), x, y, 0), x, y);
+                if (o.stainAdd.x + o.stainAdd.y + o.stainAdd.z > 0.0f) {
+                    float4 st = stain.read(x, y);
+                    stain.write(store16(f4(st.xyz + o.stainAdd, st.w), x, y, 7), x, y);
+                }
+                if (o.h > 0.0f) bits |= SPLAT_TILE_WET | SPLAT_TILE_CHANGED;
+                bool carried = me.h > 0.0f && length(me.u) > INK_FLOWING;
+                bool advanced = me.h <= INK_HWET && o.h > INK_HWET;
+                if (carried || advanced) bits |= SPLAT_TILE_FLOWING;
+                if (me.h > 0.0f || moved > 0.0f) bits |= SPLAT_TILE_CHANGED;
+                float4 sf = surf.read(x, y);
+                reduced[i] = f4(o.h, o.h > 0.0f ? 1.0f : 0.0f, o.absorbed, ol.w + sf.z);
+            }
+        }
+        constexpr int blocks = SPLAT_TILE_SIZE / SPLAT_INK_COARSE;
+        for (int by = 0; by < blocks; ++by) {
+            for (int bx = 0; bx < blocks; ++bx) {
+                float4 sum = float4(0.0f);
+                for (int y = 0; y < SPLAT_INK_COARSE; ++y)
+                    for (int x = 0; x < SPLAT_INK_COARSE; ++x)
+                        sum += reduced[(by * SPLAT_INK_COARSE + y + 1) * side + bx * SPLAT_INK_COARSE + x + 1];
+                int cx = ox / SPLAT_INK_COARSE + bx, cy = oy / SPLAT_INK_COARSE + by;
+                if (cx < CW && cy < CH)
+                    cWater.write(toHalf(sum / float(SPLAT_INK_COARSE * SPLAT_INK_COARSE)), cx, cy);
+            }
+        }
+        flags[size_t(ti)] = bits;
+    }
+    // k_inkCopy
+    for (int tile : tiles) {
+        int ox = (tile % TX) * SPLAT_TILE_SIZE, oy = (tile / TX) * SPLAT_TILE_SIZE;
+        for (int y = oy; y < std::min(oy + SPLAT_TILE_SIZE, H); ++y)
+            for (int x = ox; x < std::min(ox + SPLAT_TILE_SIZE, W); ++x)
+                ink.write(inkNext.read(x, y), x, y);
+    }
+    fineTileSteps += long(tiles.size());
+}
+
+void Engine::inkCoarse(const std::vector<int>& tiles, const std::vector<bool>& fineRan, std::vector<uint8_t>& flags)
+{
+    ++frameSeed;
+    flags.assign(tiles.size(), 0);
+    const SplatSurfaceParams S = U.surface;
+    auto cell = [&](int qx, int qy) {
+        InkCoarse c; c.h = 0; c.frac = 0; c.head = 0;
+        if (qx < 0 || qy < 0 || qx >= CW || qy >= CH) return c;
+        int fx = clamp(qx * SPLAT_INK_COARSE, 0, W - 1), fy = clamp(qy * SPLAT_INK_COARSE, 0, H - 1);
+        if (tileDt[size_t(tileOf(fx, fy))] <= 0.0f) return c;
+        return inkCoarseMake(cWater.read(qx, qy), cPaper.read(qx, qy), S);
+    };
+    auto moistAt = [&](int qx, int qy, float fallback) {
+        if (qx < 0 || qy < 0 || qx >= CW || qy >= CH) return fallback;
+        return cField.read(qx, qy).z;
+    };
+    constexpr int blocks = SPLAT_TILE_SIZE / SPLAT_INK_COARSE;
+    for (size_t ti = 0; ti < tiles.size(); ++ti) {
+        int tile = tiles[ti];
+        int ox = (tile % TX) * SPLAT_TILE_SIZE, oy = (tile / TX) * SPLAT_TILE_SIZE;
+        float dt = tileDt[size_t(tile)];
+        for (int by = 0; by < blocks; ++by) {
+            for (int bx = 0; bx < blocks; ++bx) {
+                int qx = ox / SPLAT_INK_COARSE + bx, qy = oy / SPLAT_INK_COARSE + by;
+                if (qx >= CW || qy >= CH) continue;
+                float4 w = cWater.read(qx, qy);
+                float4 cp = cPaper.read(qx, qy);
+                InkCoarse me = inkCoarseMake(w, cp, S);
+                float vl = inkCoarseFace(cell(qx - 1, qy), me);
+                float vr = inkCoarseFace(me, cell(qx + 1, qy));
+                float vu = inkCoarseFace(cell(qx, qy - 1), me);
+                float vd = inkCoarseFace(me, cell(qx, qy + 1));
+                float2 u = me.frac > 0.0f ? f2(0.5f * (vl + vr), 0.5f * (vu + vd)) : float2(0.0f);
+                float m = cField.read(qx, qy).z;
+                float m2 = inkMoisture(m, moistAt(qx - 1, qy, m), moistAt(qx + 1, qy, m), moistAt(qx, qy - 1, m),
+                                       moistAt(qx, qy + 1, m), fineRan[ti] ? w.z : 0.0f, me.frac > 0.0f, cp.y, S, dt);
+                cFieldNext.write(toHalf(halfDither(f4(u, m2, 0.0f), hash2i(qx, qy, frameSeed + 11U))), qx, qy);
+                if (m2 > 0.0f) flags[ti] = SPLAT_TILE_MOIST;
+            }
+        }
+    }
+    // k_coarseCopy
+    for (int tile : tiles) {
+        int ox = (tile % TX) * SPLAT_TILE_SIZE, oy = (tile / TX) * SPLAT_TILE_SIZE;
+        for (int by = 0; by < blocks; ++by)
+            for (int bx = 0; bx < blocks; ++bx) {
+                int qx = ox / SPLAT_INK_COARSE + bx, qy = oy / SPLAT_INK_COARSE + by;
+                if (qx < CW && qy < CH) cField.write(cFieldNext.read(qx, qy), qx, qy);
+            }
+    }
+    coarseTileSteps += long(tiles.size());
+}
+
+// ---------------------------------------------------------------------------
+// Scheduling (mirror of InkScheduler, without feedback latency)
+// ---------------------------------------------------------------------------
+
+void Engine::markFresh(int tile, double now)
+{
+    freshUntil[size_t(tile)] = std::max(freshUntil[size_t(tile)], now + 0.45);
+}
+
+bool Engine::inkActive() const
+{
+    for (size_t t = 0; t < tileState.size(); ++t)
+        if (tileState[t] != 0 || freshUntil[t] > 0) return true;
+    return false;
+}
+
+static void halo(const Engine& e, int t, std::vector<uint8_t>& set)
+{
+    int x = t % e.TX, y = t / e.TX;
+    for (int j = std::max(0, y - 1); j <= std::min(e.TY - 1, y + 1); ++j)
+        for (int i = std::max(0, x - 1); i <= std::min(e.TX - 1, x + 1); ++i) set[size_t(j * e.TX + i)] = 1;
+}
+
+void Engine::inkFrame(double now)
+{
+    const double slowInterval = 0.1, maxFast = 1.0 / 30, maxSlow = 0.25;
+    size_t n = tileState.size();
+    std::vector<uint8_t> fast(n, 0), wet(n, 0);
+    std::vector<int> damp;
+    for (size_t t = 0; t < n; ++t) {
+        bool fresh = now < freshUntil[t];
+        if (fresh || (tileState[t] & SPLAT_TILE_FLOWING)) halo(*this, int(t), fast);
+        if (fresh || (tileState[t] & SPLAT_TILE_WET)) halo(*this, int(t), wet);
+        if (tileState[t] & SPLAT_TILE_MOIST) damp.push_back(int(t));
+    }
+    bool fastDue = now - lastFast >= 1.0 / 60 - 0.001;
+    if (fastDue) lastFast = now;
+    else std::fill(fast.begin(), fast.end(), 0);
+    bool slowDue = fastDue && now - lastSlow >= slowInterval;
+    std::vector<int> fine, coarseOnly;
+    std::fill(tileDt.begin(), tileDt.end(), 0.0f);
+    auto dtFor = [&](size_t t, double cap) {
+        double step = lastStep[t] > 0 ? std::min(std::max(now - lastStep[t], 0.0), cap) : 1.0 / 60;
+        lastStep[t] = now;
+        return float(step);
+    };
+    for (size_t t = 0; t < n; ++t) if (fast[t]) { fine.push_back(int(t)); tileDt[t] = dtFor(t, maxFast); }
+    if (slowDue) {
+        lastSlow = now;
+        for (size_t t = 0; t < n; ++t)
+            if (wet[t] && !fast[t]) { fine.push_back(int(t)); tileDt[t] = dtFor(t, maxSlow); }
+        for (int t : damp)
+            if (!wet[size_t(t)] && !fast[size_t(t)]) { coarseOnly.push_back(t); tileDt[size_t(t)] = dtFor(size_t(t), maxSlow); }
+    }
+    // Work proxy: the previous solver stepped (and recomposited) every tile
+    // holding water, moisture or fresh ink, plus a halo, 60 times a second.
+    if (proxyClock < 0) proxyClock = now;
+    while (proxyClock + 1.0 / 60 <= now + 1e-9) {
+        proxyClock += 1.0 / 60;
+        std::vector<uint8_t> old(n, 0);
+        for (size_t t = 0; t < n; ++t)
+            if (tileState[t] != 0 || now < freshUntil[t]) halo(*this, int(t), old);
+        for (uint8_t v : old) oldSolverTiles += v;
+    }
+    // Composites, as Renderer schedules them: tiles stepped fast are
+    // recomposited on every other fast step (the union of both steps' sets),
+    // settled tiles once per slow step. Direct dab edits are not counted.
+    long fastCount = long(std::count(fast.begin(), fast.end(), uint8_t(1)));
+    if (compositeLater.size() != n) compositeLater.assign(n, 0);
+    if (fastCount > 0) compositeDue = !compositeDue;
+    if (compositeDue) {
+        for (size_t t = 0; t < n; ++t) {
+            if (fast[t] || compositeLater[t]) ++compositeTiles;
+            compositeLater[t] = 0;
+        }
+    } else {
+        for (size_t t = 0; t < n; ++t) if (fast[t]) compositeLater[t] = 1;
+    }
+    if (slowDue) compositeTiles += long(fine.size() + coarseOnly.size()) - fastCount;
+    if (fine.empty() && coarseOnly.empty()) return;
+    std::vector<uint8_t> fineFlags, coarseFlags;
+    if (!fine.empty()) inkFine(fine, fineFlags);
+    std::vector<int> coarse = fine;
+    coarse.insert(coarse.end(), coarseOnly.begin(), coarseOnly.end());
+    std::vector<bool> ran(coarse.size(), false);
+    for (size_t i = 0; i < fine.size(); ++i) ran[i] = true;
+    inkCoarse(coarse, ran, coarseFlags);
+    const uint8_t surfaceBits = SPLAT_TILE_WET | SPLAT_TILE_FLOWING;
+    for (size_t i = 0; i < fine.size(); ++i) {
+        size_t t = size_t(fine[i]);
+        tileState[t] = uint8_t((tileState[t] & ~surfaceBits) | (fineFlags[i] & surfaceBits));
+    }
+    for (size_t i = 0; i < coarse.size(); ++i) {
+        size_t t = size_t(coarse[i]);
+        tileState[t] = uint8_t((tileState[t] & ~SPLAT_TILE_MOIST) | (coarseFlags[i] & SPLAT_TILE_MOIST));
+    }
+    for (size_t t = 0; t < n; ++t) if (freshUntil[t] > 0 && freshUntil[t] <= now) freshUntil[t] = 0;
+}
+
 void Engine::inkSimStep(float dt)
 {
-    if (wet.empty()) return;
-    Rect r{std::max(wet.x0 - 3, 0), std::max(wet.y0 - 3, 0), std::min(wet.x1 + 3, W), std::min(wet.y1 + 3, H)};
-    const SplatSurfaceParams S = U.surface;
-
-    auto cellAt = [&](int x, int y, const InkCell& centre) -> InkCell {
-        if (!inside(x, y)) return centre;
-        return inkCellMake(inkA.read(x, y), moistA.read(x, y).x, paper.read(x, y), surf.read(x, y), oil.read(x, y), S);
-    };
-
-    int nx0 = W, ny0 = H, nx1 = 0, ny1 = 0;
-    #pragma omp parallel for schedule(dynamic, 4) reduction(min:nx0,ny0) reduction(max:nx1,ny1)
-    for (int y = r.y0; y < r.y1; ++y) {
-        for (int x = r.x0; x < r.x1; ++x) {
-            float4 pa = paper.read(x, y);
-            InkCell me = inkCellMake(inkA.read(x, y), moistA.read(x, y).x, pa, surf.read(x, y), oil.read(x, y), S);
-            InkCell nl = cellAt(x - 1, y, me);
-            InkCell nr = cellAt(x + 1, y, me);
-            InkCell nu = cellAt(x, y - 1, me);
-            InkCell nd = cellAt(x, y + 1, me);
-            InkStepOut o = inkStep(me, nl, nr, nu, nd, S, dt);
-            inkB.write(f4(o.p, o.h), x, y);
-            moistB.write(f4(o.m, 0.0f, 0.0f, 0.0f), x, y);
-            if (o.stainAdd.x + o.stainAdd.y + o.stainAdd.z > 0.0f) {
-                float4 st = stain.read(x, y);
-                stain.write(f4(st.xyz + o.stainAdd, st.w), x, y);
-            }
-            if (o.h > 0.0f || o.m > 0.0f) {
-                nx0 = std::min(nx0, x); ny0 = std::min(ny0, y);
-                nx1 = std::max(nx1, x + 1); ny1 = std::max(ny1, y + 1);
-            }
-        }
+    size_t n = tileState.size();
+    std::vector<uint8_t> set(n, 0);
+    for (size_t t = 0; t < n; ++t)
+        if (tileState[t] != 0 || freshUntil[t] > 0) halo(*this, int(t), set);
+    std::vector<int> tiles;
+    std::fill(tileDt.begin(), tileDt.end(), 0.0f);
+    for (size_t t = 0; t < n; ++t) if (set[t]) { tiles.push_back(int(t)); tileDt[t] = dt; }
+    if (tiles.empty()) return;
+    std::vector<uint8_t> fineFlags, coarseFlags;
+    inkFine(tiles, fineFlags);
+    inkCoarse(tiles, std::vector<bool>(tiles.size(), true), coarseFlags);
+    for (size_t i = 0; i < tiles.size(); ++i) {
+        size_t t = size_t(tiles[i]);
+        tileState[t] = uint8_t((fineFlags[i] & (SPLAT_TILE_WET | SPLAT_TILE_FLOWING)) | (coarseFlags[i] & SPLAT_TILE_MOIST));
+        freshUntil[t] = 0;   // the reference mode treats every listed tile alike
     }
-    for (int y = r.y0; y < r.y1; ++y) {
-        for (int x = r.x0; x < r.x1; ++x) {
-            inkA.write(inkB.read(x, y), x, y);
-            moistA.write(moistB.read(x, y), x, y);
-        }
-    }
-    wet = (nx1 > nx0) ? Rect{nx0, ny0, nx1, ny1} : Rect{};
 }
 
+// ---------------------------------------------------------------------------
+// Brushes that trade paint (and wet ink) with the canvas
+// ---------------------------------------------------------------------------
+
 // k_oilBrushLoad
-void Engine::oilBrushLoad(const SplatDab& first)
+void Engine::oilBrushLoad(const SplatDab& first, float load)
 {
+    SplatToolParams T = U.tool;
+    T.load = load;
     for (int y = 0; y < SPLAT_BRUSH_RES; ++y) {
         for (int x = 0; x < SPLAT_BRUSH_RES; ++x) {
             float2 uv = (f2(float(x), float(y)) + 0.5f) / float(SPLAT_BRUSH_RES) * 2.0f - 1.0f;
-            brushA.write(oilBrushLoadTexel(uv, U.tool, first.seed), x, y);
+            brushA.write(oilBrushLoadTexel(uv, T, first.seed), x, y);
+            brushInkA.write(float4(0.0f), x, y);
         }
     }
+    oilCarriesInk = false;
 }
 
 static OilSide sampleBrush(const Tex4& brush, float2 uv)
@@ -203,10 +486,31 @@ static OilSide sampleBrush(const Tex4& brush, float2 uv)
     return s;
 }
 
-// k_oilBrush followed by k_oilCanvas, then swap brush buffers.
-void Engine::oilDab(const SplatDab& dab)
+static float4 sampleBrushInk(const Tex4& brush, float2 uv)
 {
+    float res = float(SPLAT_BRUSH_RES);
+    float2 tc = (uv * 0.5f + 0.5f) * res - 0.5f;
+    float2 f0 = floor(tc);
+    float2 f = tc - f0;
+    int2 i0 = toI2(f0);
+    float4 acc = float4(0.0f);
+    for (int j = 0; j < 2; ++j) {
+        for (int i = 0; i < 2; ++i) {
+            int qx = clamp(i0.x + i, 0, SPLAT_BRUSH_RES - 1);
+            int qy = clamp(i0.y + j, 0, SPLAT_BRUSH_RES - 1);
+            float w = (i == 0 ? 1.0f - f.x : f.x) * (j == 0 ? 1.0f - f.y : f.y);
+            acc += brush.read(qx, qy) * w;
+        }
+    }
+    return acc;
+}
+
+// k_oilBrush followed by k_oilCanvas, then swap brush buffers.
+void Engine::brushDab(const SplatDab& dab, int mode, double now)
+{
+    ++frameSeed;
     U.dab = dab;
+    const bool oilMode = mode == SPLAT_EXCHANGE_OIL;
     const float R = U.tool.radius;
     const float pr = saturate(dab.pressure);
 
@@ -217,6 +521,7 @@ void Engine::oilDab(const SplatDab& dab)
             float2 uv = (f2(float(gx), float(gy)) + 0.5f) / float(SPLAT_BRUSH_RES) * 2.0f - 1.0f;
             float4 b = brushA.read(gx, gy);
             OilSide brush; brush.c = b.xyz; brush.v = b.w;
+            float4 carried = brushInkA.read(gx, gy);
             float2 q = uv / oilFootprint(pr);
             float2 x = oilCanvasPoint(uv, dab, R);
             int2 p = toI2(floor(x));
@@ -224,26 +529,37 @@ void Engine::oilDab(const SplatDab& dab)
                 float4 pa = paper.read(p.x, p.y);
                 float4 sf = surf.read(p.x, p.y);
                 float4 ol = oil.read(p.x, p.y);
-                float k = oilContact(uv, dab, U.tool, pa.x, ol.w + sf.z, brush.v, U.surface);
+                float vol = oilMode ? brush.v : max(brush.v, 0.6f);
+                float k = oilContact(uv, dab, U.tool, pa.x, ol.w + sf.z, vol, U.surface);
                 if (k > 0.002f) {
-                    float4 wt = inkA.read(p.x, p.y);
-                    float4 st = stain.read(p.x, p.y);
-                    OilBakeOut bk = oilBake(base.read(p.x, p.y).xyz, ol.xyz, st.xyz + wt.xyz, 0.0f);
+                    OilBakeOut bk = oilBake(base.read(p.x, p.y).xyz, ol.xyz, stain.read(p.x, p.y).xyz, 0.0f);
                     OilSide canvas = oilCanvasForPickup(bk.oil, ol.w, sf.x);
                     brush = oilBrushExchange(k, q, pr, canvas, brush);
+                    if (oilMode) {
+                        carried = brushInkExchange(k, ink.read(p.x, p.y), carried).brush;
+                        if (brush.v > 0.0f) {
+                            float share = saturate(k * 0.12f);
+                            brush.c = inkTint(brush.c, brush.v, carried.xyz * share);
+                            carried = f4(carried.xyz * (1.0f - share), carried.w);
+                        }
+                    }
                 }
             }
-            float bristle = oilBristles(uv, U.tool.bristles, dab.seed, 1.0f);
-            brush = oilRefill(brush, U.tool.color.xyz, dab.reservoir, bristle);
+            if (oilMode) {
+                float bristle = oilBristles(uv, U.tool.bristles, dab.seed, 1.0f);
+                brush = oilRefill(brush, U.tool.color.xyz, dab.reservoir, bristle);
+            }
             brushB.write(f4(brush.c, brush.v), gx, gy);
+            brushInkB.write(toHalf(carried), gx, gy);
         }
     }
 
     // --- canvas side (reads old brush) ---
-    float reach = R * 1.42f + 2.0f;
+    float reach = R * 1.42f + 3.0f;
     std::vector<SplatDab> one{dab};
     Rect r = dabRect(one, reach);
-    #pragma omp parallel for schedule(dynamic, 4)
+    bool touchedWet = false;
+    #pragma omp parallel for schedule(dynamic, 4) reduction(||:touchedWet)
     for (int y = r.y0; y < r.y1; ++y) {
         for (int xx = r.x0; xx < r.x1; ++xx) {
             float2 x = f2(float(xx) + 0.5f, float(y) + 0.5f);
@@ -253,32 +569,49 @@ void Engine::oilDab(const SplatDab& dab)
             float4 pa = paper.read(xx, y);
             float4 sf = surf.read(xx, y);
             float4 ol = oil.read(xx, y);
-            float k = oilContact(uv, dab, U.tool, pa.x, ol.w + sf.z, brush.v, U.surface);
+            float vol = oilMode ? brush.v : max(brush.v, 0.6f);
+            float k = oilContact(uv, dab, U.tool, pa.x, ol.w + sf.z, vol, U.surface);
             if (k <= 0.002f) continue;
             float2 q = uv / oilFootprint(pr);
-            float4 wt = inkA.read(xx, y);
-            float4 st = stain.read(xx, y);
-            OilBakeOut bk = oilBake(base.read(xx, y).xyz, ol.xyz, st.xyz + wt.xyz, sf.x);
+            float4 wet = ink.read(xx, y);
+            if (wet.w > 0.0f) touchedWet = true;
+            OilBakeOut bk = oilBake(base.read(xx, y).xyz, ol.xyz, stain.read(xx, y).xyz, sf.x);
             OilSide canvas; canvas.c = bk.oil; canvas.v = ol.w;
+            float before = canvas.v;
             canvas = oilCanvasExchange(k, q, pr, canvas, brush);
+            if (oilMode) wet = brushInkExchange(k, wet, sampleBrushInk(brushInkA, uv)).canvas;
+            float laid = max(canvas.v - before, 0.0f);
+            if (canvas.v > 0.0f && wet.x + wet.y + wet.z > 0.0f) {
+                float share = saturate(laid * 3.0f);
+                canvas.c = inkTint(canvas.c, canvas.v, wet.xyz * share);
+                wet = wet * (1.0f - share);
+            }
             base.write(f4(bk.base, 1.0f), xx, y);
             oil.write(f4(canvas.c, canvas.v), xx, y);
             surf.write(f4(0.0f, sf.y, sf.z, sf.w), xx, y);
             stain.write(float4(0.0f), xx, y);
-            inkA.write(float4(0.0f), xx, y);
+            ink.write(store16(wet, xx, y, 0), xx, y);
         }
     }
     std::swap(brushA, brushB);
+    std::swap(brushInkA, brushInkB);
+    // Mirror of Renderer: a paint stroke that has touched wet ink keeps the
+    // ink passes running where it goes; an ink brush always does.
+    if (touchedWet) oilCarriesInk = true;
+    if ((oilCarriesInk || !oilMode) && !r.empty())
+        for (int ty = r.y0 / SPLAT_TILE_SIZE; ty <= (r.y1 - 1) / SPLAT_TILE_SIZE; ++ty)
+            for (int tx = r.x0 / SPLAT_TILE_SIZE; tx <= (r.x1 - 1) / SPLAT_TILE_SIZE; ++tx)
+                markFresh(ty * TX + tx, now);
 }
 
-// k_dryAll
+// k_dryAll + k_coarseClear
 void Engine::dryAll()
 {
     #pragma omp parallel for
     for (int y = 0; y < H; ++y) {
         for (int x = 0; x < W; ++x) {
             float4 ol = oil.read(x, y);
-            float4 wt = inkA.read(x, y);
+            float4 wt = ink.read(x, y);
             float4 z = float4(0.0f);
             if (ol.w > 0.0f) {
                 float4 b = base.read(x, y);
@@ -289,13 +622,14 @@ void Engine::dryAll()
             }
             if (wt.x + wt.y + wt.z > 0.0f) {
                 float4 st = stain.read(x, y);
-                stain.write(f4(st.xyz + wt.xyz, st.w), x, y);
+                stain.write(toHalf(f4(st.xyz + wt.xyz, st.w)), x, y);
             }
-            inkA.write(z, x, y); inkB.write(z, x, y);
-            moistA.write(z, x, y); moistB.write(z, x, y);
+            ink.write(z, x, y); inkNext.write(z, x, y);
         }
     }
-    wet = Rect{};
+    for (Tex4* t : {&cWater, &cField, &cFieldNext}) std::fill(t->d.begin(), t->d.end(), float4(0.0f));
+    std::fill(tileState.begin(), tileState.end(), 0);
+    std::fill(freshUntil.begin(), freshUntil.end(), 0.0);
 }
 
 // k_composite (whole canvas)
@@ -307,12 +641,12 @@ void Engine::composite(std::vector<uint8_t>& rgb) const
         x = clamp(x, 0, W - 1); y = clamp(y, 0, H - 1);
         float4 pa = paper.read(x, y), sf = surf.read(x, y), ol = oil.read(x, y);
         h = heightAt(pa, sf, ol, S);
-        w = waterSurfaceAt(pa, sf, ol, inkA.read(x, y), S);
+        w = waterSurfaceAt(pa, sf, ol, ink.read(x, y), S);
     };
     #pragma omp parallel for schedule(dynamic, 8)
     for (int y = 0; y < H; ++y) {
         for (int x = 0; x < W; ++x) {
-            float4 pa = paper.read(x, y), sf = surf.read(x, y), ol = oil.read(x, y), wt = inkA.read(x, y);
+            float4 pa = paper.read(x, y), sf = surf.read(x, y), ol = oil.read(x, y), wt = ink.read(x, y);
             CompositeIn ci;
             ci.base = base.read(x, y).xyz;
             ci.oilC = ol.xyz;
@@ -323,7 +657,7 @@ void Engine::composite(std::vector<uint8_t>& rgb) const
             ci.stain = stain.read(x, y).xyz;
             ci.susp = wt.xyz;
             ci.water = wt.w;
-            ci.moist = moistA.read(x, y).x;
+            ci.moist = moistureAt(x, y);
             ci.paperH = pa.x;
             ci.wc = waterSurfaceAt(pa, sf, ol, wt, S);
             heights(x - 1, y, ci.hl, ci.wl);

@@ -123,67 +123,187 @@ struct DabBins {
     }
 }
 
-// The GPU returns one byte per dispatched tile, possibly several display
-// frames later. Keep every newer deposit until feedback from a step that
-// included it arrives. Display-only frames never retire wet regions.
-final class WetRegion {
+// Decides which 16 px tiles the ink passes visit each refresh, and how far
+// each one advances.
+//   * Fast: freshly painted (for `freshSeconds`) or reported flowing. These
+//     step every refresh, with a one-tile halo the wet front can enter.
+//   * Slow: wet but settled, only drying. These step every `slowInterval`
+//     with a longer timestep (local drying is stable at any step; transport
+//     is limited per step), and are recomposited a slice at a time.
+//   * Damp: no surface water, fibres still wet. Only the coarse moisture
+//     field updates, on slow steps.
+// Tiles not listed in a pass are walls for that pass. Feedback (one byte
+// per dispatched tile, SPLAT_TILE_*) arrives when the frame slot is reused.
+final class InkScheduler {
+    // Feedback bits, as SPLAT_TILE_* in SplatTypes.h (this file also builds
+    // without the C header for the Linux stroke tests).
+    static let wet: UInt8 = 1
+    static let flowing: UInt8 = 2
+    static let moist: UInt8 = 4
+
+    struct Plan {
+        var fine: [Int] = []
+        var fineDt: [Float] = []
+        var coarseOnly: [Int] = []
+        var coarseOnlyDt: [Float] = []
+        /// Tiles stepped at full rate this refresh: composite now.
+        var fast: [Int] = []
+        var isEmpty: Bool { fine.isEmpty && coarseOnly.isEmpty }
+    }
+
+    static let freshSeconds = 0.45
+    /// Full-rate steps: 60 Hz, like the display-independent solver before.
+    /// Fresh marks still appear on the refresh they are laid.
+    static let fastInterval = 1.0 / 60.0
+    static let slowInterval = 0.1
+    static let maxFastDt = 1.0 / 30.0
+    static let maxSlowDt = 0.25
+
     private let grid: CanvasTiles
-    private var wet: [Int] = []
-    private var fresh: TileSet
-    private var active: TileSet
-    private var submitted: [[Int]]
-    private var deposits: [[Int]]
+    private var state: [UInt8]
+    private var freshUntil: [Double]
+    private var lastStep: [Double]
+    private var tracked: TileSet
+    private var fastSet: TileSet
+    private var wetSet: TileSet
+    private var lastSlow = -Double.infinity
+    private var lastFast = -Double.infinity
+    private var slowPending: [Int] = []
+    private var slowCursor = 0
+    private var submittedFine: [[Int]]
+    private var submittedCoarse: [[Int]]
 
     init(grid: CanvasTiles, slots: Int) {
         self.grid = grid
-        fresh = TileSet(capacity: grid.count)
-        active = TileSet(capacity: grid.count)
-        submitted = Array(repeating: [], count: slots)
-        deposits = Array(repeating: [], count: slots)
+        state = Array(repeating: 0, count: grid.count)
+        freshUntil = Array(repeating: 0, count: grid.count)
+        lastStep = Array(repeating: 0, count: grid.count)
+        tracked = TileSet(capacity: grid.count)
+        fastSet = TileSet(capacity: grid.count)
+        wetSet = TileSet(capacity: grid.count)
+        submittedFine = Array(repeating: [], count: slots)
+        submittedCoarse = Array(repeating: [], count: slots)
     }
 
-    var hasWater: Bool {
-        !wet.isEmpty || !fresh.indices.isEmpty || deposits.contains { !$0.isEmpty }
+    /// Anything left to simulate, recomposite, or feedback still to read.
+    var isActive: Bool {
+        !tracked.indices.isEmpty || slowCursor < slowPending.count ||
+            submittedFine.contains { !$0.isEmpty } || submittedCoarse.contains { !$0.isEmpty }
     }
 
-    var awaitingFeedback: Bool { submitted.contains { !$0.isEmpty } }
+    /// Tracked tiles of a rectangle (a brush may be moving wet ink there).
+    func touchesTracked(_ r: PixelRect) -> Bool {
+        var hit = false
+        grid.forEachTile(r) { if tracked.contains($0) { hit = true } }
+        return hit
+    }
 
-    func mark(_ tile: Int) { fresh.insert(tile) }
+    /// New ink (or a brush moving wet ink) touched this tile.
+    func markFresh(_ tile: Int, now: Double) {
+        freshUntil[tile] = now + Self.freshSeconds
+        tracked.insert(tile)
+    }
 
     func reset() {
-        wet.removeAll(keepingCapacity: true)
-        fresh.clear()
-        for i in submitted.indices {
-            submitted[i].removeAll()
-            deposits[i].removeAll()
+        for t in tracked.indices {
+            state[t] = 0
+            freshUntil[t] = 0
         }
+        tracked.clear()
+        for i in submittedFine.indices {
+            submittedFine[i].removeAll()
+            submittedCoarse[i].removeAll()
+        }
+        slowPending.removeAll()
+        slowCursor = 0
     }
 
-    func collect(slot: Int, flags: UnsafePointer<UInt8>) {
-        guard !submitted[slot].isEmpty else { return }
-        wet.removeAll(keepingCapacity: true)
-        for (i, tile) in submitted[slot].enumerated() where flags[i] != 0 {
-            wet.append(tile)
-        }
-        submitted[slot].removeAll()
-        deposits[slot].removeAll()
+    /// Every tile that may hold wet ink or damp fibres (for Dry).
+    var candidates: [Int] {
+        var all = TileSet(capacity: grid.count)
+        for t in tracked.indices { grid.addHalo(around: t, to: &all) }
+        return all.indices
     }
 
-    func activeTiles() -> [Int] {
-        active.clear()
-        for i in wet { grid.addHalo(around: i, to: &active) }
-        for pending in deposits {
-            for i in pending { grid.addHalo(around: i, to: &active) }
+    func plan(now: Double, slot: Int) -> Plan {
+        var plan = Plan()
+        fastSet.clear()
+        wetSet.clear()
+        var damp: [Int] = []
+        for t in tracked.indices {
+            let fresh = now < freshUntil[t]
+            let s = state[t]
+            if fresh || s & Self.flowing != 0 { grid.addHalo(around: t, to: &fastSet) }
+            if fresh || s & Self.wet != 0 { grid.addHalo(around: t, to: &wetSet) }
+            if s & Self.moist != 0 { damp.append(t) }
         }
-        for i in fresh.indices { grid.addHalo(around: i, to: &active) }
-        return active.indices
+        let fastDue = now - lastFast >= Self.fastInterval - 0.001
+        if fastDue { lastFast = now } else { fastSet.clear() }
+        let slowDue = fastDue && now - lastSlow >= Self.slowInterval
+        func dt(_ t: Int, cap: Double) -> Float {
+            let last = lastStep[t]
+            let step = last > 0 ? min(max(now - last, 0), cap) : 1.0 / 60.0
+            lastStep[t] = now
+            return Float(step)
+        }
+        for t in fastSet.indices {
+            plan.fine.append(t)
+            plan.fineDt.append(dt(t, cap: Self.maxFastDt))
+        }
+        plan.fast = plan.fine
+        if slowDue {
+            lastSlow = now
+            for t in wetSet.indices where !fastSet.contains(t) {
+                plan.fine.append(t)
+                plan.fineDt.append(dt(t, cap: Self.maxSlowDt))
+                slowPending.append(t)
+            }
+            for t in damp where !wetSet.contains(t) && !fastSet.contains(t) {
+                plan.coarseOnly.append(t)
+                plan.coarseOnlyDt.append(dt(t, cap: Self.maxSlowDt))
+                slowPending.append(t)
+            }
+        }
+        submittedFine[slot] = plan.fine
+        submittedCoarse[slot] = plan.fine + plan.coarseOnly
+        return plan
     }
 
-    func beginStep(slot: Int) -> [Int] {
-        let tiles = activeTiles()
-        submitted[slot] = tiles
-        deposits[slot] = fresh.indices
-        fresh.clear()
-        return tiles
+    /// Settled tiles to recomposite this refresh: a slice of those stepped
+    /// on the last slow step, spread over the refreshes until the next one.
+    func slowCompositeSlice(refreshesPerSlowStep: Int) -> ArraySlice<Int> {
+        guard slowCursor < slowPending.count else {
+            slowPending.removeAll(keepingCapacity: true)
+            slowCursor = 0
+            return []
+        }
+        let share = max(64, (slowPending.count + refreshesPerSlowStep - 1) / refreshesPerSlowStep)
+        let end = min(slowPending.count, slowCursor + share)
+        defer { slowCursor = end }
+        return slowPending[slowCursor..<end]
+    }
+
+    func collect(slot: Int, fineFlags: UnsafePointer<UInt8>, coarseFlags: UnsafePointer<UInt8>, now: Double) {
+        let fine = submittedFine[slot], coarse = submittedCoarse[slot]
+        guard !fine.isEmpty || !coarse.isEmpty else { return }
+        let surface = Self.wet | Self.flowing
+        for (i, t) in fine.enumerated() {
+            state[t] = (state[t] & ~surface) | (fineFlags[i] & surface)
+            if state[t] != 0 { tracked.insert(t) }
+        }
+        let moist = Self.moist
+        for (i, t) in coarse.enumerated() {
+            state[t] = (state[t] & ~moist) | (coarseFlags[i] & moist)
+            if state[t] != 0 { tracked.insert(t) }
+        }
+        submittedFine[slot].removeAll()
+        submittedCoarse[slot].removeAll()
+        // Forget tiles that are dry, settled and no longer fresh.
+        var keep: [Int] = []
+        for t in tracked.indices where state[t] != 0 || now < freshUntil[t] { keep.append(t) }
+        if keep.count != tracked.indices.count {
+            tracked.clear()
+            for t in keep { tracked.insert(t) }
+        }
     }
 }

@@ -1,6 +1,8 @@
 // engine.h - CPU mirror of Kernels.metal, for verifying the paint physics
-// on Linux. Every function here corresponds 1:1 to a kernel and calls the
-// same SplatCore.h functions; only texture access differs.
+// on Linux. Every kernel has a function here calling the same SplatCore.h
+// functions; only texture access differs. Ink textures emulate the GPU's
+// RGBA16F storage, including the dithered rounding, and inkFrame() mirrors
+// InkScheduler (Renderer.swift) so tile walls and slow steps are exercised.
 
 #pragma once
 
@@ -16,6 +18,8 @@ struct Tex4 {
     float4 read(uint2 c) const { return read(int(c.x), int(c.y)); }
     void write(float4 v, int x, int y) { d[size_t(y) * w + x] = v; }
     void write(float4 v, uint2 c) { write(v, int(c.x), int(c.y)); }
+    // Bilinear fetch at normalised coordinates, clamp to edge (Metal sampler).
+    float4 sample(float2 uv) const;
 };
 
 struct Rect {
@@ -24,25 +28,58 @@ struct Rect {
 };
 
 struct Engine {
-    int W = 0, H = 0;
-    SplatUniforms U{};                     // canvas-wide fields kept here
-    Tex4 paper, base, surf, oil, inkA, inkB, moistA, moistB, stain;
-    Tex4 brushA, brushB;
-    Rect wet;                              // bounding box of wet cells
+    int W = 0, H = 0;           // canvas
+    int CW = 0, CH = 0;         // coarse ink grid
+    int TX = 0, TY = 0;         // 16 px tiles
+    SplatUniforms U{};          // canvas-wide fields kept here
+    Tex4 paper, base, surf, oil, ink, inkNext, stain;
+    Tex4 cWater, cPaper, cField, cFieldNext;
+    Tex4 brushA, brushB, brushInkA, brushInkB;
+    uint32_t frameSeed = 1;
+
+    // Mirror of InkScheduler.
+    std::vector<uint8_t> tileState;
+    std::vector<double> freshUntil, lastStep;
+    std::vector<float> tileDt;
+    double lastSlow = -1e9;
+    double lastFast = -1e9;
+    bool oilCarriesInk = false;
+    long fineTileSteps = 0;     // work counters
+    long coarseTileSteps = 0;
+    long compositeTiles = 0;    // tiles recomposited for ink
+    long oldSolverTiles = 0;    // what the previous full-rate solver would step
+    std::vector<uint8_t> compositeLater;   // flowing tiles deferred to the next fast step
+    bool compositeDue = false;
+    double proxyClock = -1;
 
     void init(int width, int height, int surfaceKind, float pxPerMM);
 
     // Kernels
     void paperInit();
     void pencil(const std::vector<SplatDab>& dabs);
-    void inkDeposit(const std::vector<SplatDab>& dabs);
-    void inkSimStep(float dt);
-    void oilBrushLoad(const SplatDab& first);
-    void oilDab(const SplatDab& d);
+    void inkDeposit(const std::vector<SplatDab>& dabs, double now = 0);
+    void oilBrushLoad(const SplatDab& first, float load);
+    void brushDab(const SplatDab& d, int mode, double now = 0);    // k_oilBrush + k_oilCanvas
+    void oilDab(const SplatDab& d, double now = 0) { brushDab(d, SPLAT_EXCHANGE_OIL, now); }
     void dryAll();
     void composite(std::vector<uint8_t>& rgb) const;
+
+    // Ink passes over explicit tiles (tileDt must be set for them).
+    void inkFine(const std::vector<int>& tiles, std::vector<uint8_t>& flags);
+    void inkCoarse(const std::vector<int>& tiles, const std::vector<bool>& fineRan, std::vector<uint8_t>& flags);
+
+    // Every tracked tile (plus halo) advanced by dt: the whole wet area at
+    // full rate, as a reference.
+    void inkSimStep(float dt);
+    // One display refresh at time `now`, scheduled like the app.
+    void inkFrame(double now);
+    bool inkActive() const;
+    void markFresh(int tile, double now);
+    float moistureAt(int x, int y) const;
 
     // Helpers
     Rect dabRect(const std::vector<SplatDab>& dabs, float reach) const;
     bool inside(int x, int y) const { return x >= 0 && y >= 0 && x < W && y < H; }
+    int tileOf(int x, int y) const { return (y / SPLAT_TILE_SIZE) * TX + x / SPLAT_TILE_SIZE; }
+    float4 store16(float4 v, int x, int y, uint32_t salt) const;   // RGBA16F write emulation
 };

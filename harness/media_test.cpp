@@ -74,15 +74,16 @@ struct InkReading { double water, pigment, outside, filmLifetime; };
 bool conserved(const Engine& e, const double (&deposited)[3])
 {
     double mass[3]{};
-    for (size_t i = 0; i < e.inkA.d.size(); ++i) {
-        float4 ink = e.inkA.d[i], stain = e.stain.d[i];
-        if (!(ink.w >= 0 && std::isfinite(ink.w) &&
-              e.moistA.d[i].x >= 0 && e.moistA.d[i].x <= 1.00001f)) return false;
+    for (size_t i = 0; i < e.ink.d.size(); ++i) {
+        float4 ink = e.ink.d[i], stain = e.stain.d[i];
+        if (!(ink.w >= 0 && std::isfinite(ink.w))) return false;
         for (int c = 0; c < 3; ++c) {
             if (!(ink[c] >= 0 && stain[c] >= 0)) return false;
             mass[c] += ink[c] + stain[c];
         }
     }
+    for (float4 m : e.cField.d)
+        if (!(m.z >= 0 && m.z <= 1.00001f && std::isfinite(m.x) && std::isfinite(m.y))) return false;
     for (int c = 0; c < 3; ++c)
         if (!(std::abs(mass[c] - deposited[c]) <= .005 * deposited[c] + .00001)) return false;
     return true;
@@ -100,7 +101,7 @@ InkReading inkSpot(int surface, float water, float pressure, float dt, bool drop
     auto d = contact(corner ? 0.5f : 32.0f, corner ? 63.5f : 32.0f, pressure);
     d.dt = 1.0f / 60;
     e.inkDeposit({d, d, d});   // 50 ms of contact at the same spot
-    auto initial = e.inkA.d;
+    auto initial = e.ink.d;
     InkReading result{};
     double deposited[3]{};
     for (auto pixel : initial) {
@@ -112,20 +113,17 @@ InkReading inkSpot(int surface, float water, float pressure, float dt, bool drop
     // Water in the fibres can outlast the surface film. Time the film itself.
     for (int step = 0; step < 30 / dt; ++step) {
         float interval = dropFrames && step % 6 == 0 ? 3 * dt : dt;
-        // Also exercise the integration subdivision used after a missed vsync.
-        int steps = dropFrames ? SplatInkAdvance(interval).count : 1;
-        for (int j = 0; j < steps; ++j) {
-            e.inkSimStep(interval / steps);
-            check(conserved(e, deposited), "pigment conserved, fields finite and nonnegative through drying");
-        }
+        // A missed refresh is one longer step: transport is bounded per step.
+        e.inkSimStep(interval);
+        check(conserved(e, deposited), "pigment conserved, fields finite and nonnegative through drying");
         result.filmLifetime += interval;
-        if (std::none_of(e.inkA.d.begin(), e.inkA.d.end(), [](float4 px){ return px.w > 0; })) break;
+        if (std::none_of(e.ink.d.begin(), e.ink.d.end(), [](float4 px){ return px.w > 0; })) break;
     }
     double dryPigment = 0;
     bool valid = true;
     for (size_t i = 0; i < initial.size(); ++i) {
         auto st = e.stain.d[i];
-        valid &= std::isfinite(st.x) && st.x >= 0 && e.inkA.d[i].w == 0;
+        valid &= std::isfinite(st.x) && st.x >= 0 && e.ink.d[i].w == 0;
         dryPigment += st.x;
         if (initial[i].w == 0) result.outside += st.x;
     }
@@ -158,7 +156,7 @@ void wetInWet(bool dryFirst)
         band.push_back(d);
     }
     e.inkDeposit(band);
-    auto wash = e.inkA.d;
+    auto wash = e.ink.d;
     if (dryFirst) e.dryAll();
     auto oldStain = e.stain.d;
     e.U.tool.radius = 5;
@@ -167,7 +165,7 @@ void wetInWet(bool dryFirst)
     auto d = contact(28, 24, .8f);
     d.dt = 1.0f / 50;
     e.inkDeposit({d, d, d});
-    auto initial = e.inkA.d;
+    auto initial = e.ink.d;
 
     double total = 0;
     for (auto pixel : initial) total += pixel.x;
@@ -178,7 +176,7 @@ void wetInWet(bool dryFirst)
         bool glazeIntact = true;
         for (size_t i = 0; i < initial.size(); ++i) {
             if (initial[i].x == 0) {
-                double blue = e.inkA.d[i].x + e.stain.d[i].x;
+                double blue = e.ink.d[i].x + e.stain.d[i].x;
                 if (wash[i].w > 0) inside += blue;
                 else outside += blue;
             }
@@ -208,7 +206,7 @@ void dryProfile(int surface)
         d.dt = .008f;
         e.inkDeposit({d});
     }
-    for (int i = 0; i < 1800 && !e.wet.empty(); ++i) e.inkSimStep(1.0f / 60);
+    for (int i = 0; i < 1800 && e.inkActive(); ++i) e.inkSimStep(1.0f / 60);
     double row[56]{}, meanHeight = 0, meanDensity = 0, product = 0;
     int count = 0;
     for (int y = 0; y < e.H; ++y) for (int x = 26; x < 70; ++x) {

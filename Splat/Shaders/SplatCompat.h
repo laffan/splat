@@ -31,6 +31,10 @@ SPL_INLINE float2 toF2(uint2 v) { return float2(v); }
 SPL_INLINE int2   toI2(float2 v) { return int2(v); }
 SPL_INLINE int2   toI2(uint2 v)  { return int2(v); }
 SPL_INLINE uint2  toU2(int2 v)   { return uint2(v); }
+// Round to the nearest 16-bit float (round-to-nearest-even per the MSL
+// conversion rules), so writes to half textures are exact and dithering
+// before this rounding is unbiased whatever the texture write path does.
+SPL_INLINE float4 roundHalf(float4 v) { return float4(half4(v)); }
 
 } // namespace splat
 
@@ -53,6 +57,13 @@ SPL_INLINE float2 toF2(uint2 v) { return __builtin_convertvector(v, float2); }
 SPL_INLINE int2   toI2(float2 v) { return __builtin_convertvector(v, int2); }
 SPL_INLINE int2   toI2(uint2 v)  { return __builtin_convertvector(v, int2); }
 SPL_INLINE uint2  toU2(int2 v)   { return __builtin_convertvector(v, uint2); }
+SPL_INLINE float4 roundHalf(float4 v)
+{
+    float4 r;
+    r.x = float(_Float16(v.x)); r.y = float(_Float16(v.y));
+    r.z = float(_Float16(v.z)); r.w = float(_Float16(v.w));
+    return r;
+}
 
 // ---- scalar math (clang builtins: no <cmath>, so no overload clashes) -----
 SPL_INLINE float exp(float x)   { return __builtin_expf(x); }
@@ -135,6 +146,7 @@ SPL_INLINE float2 f2(float x, float y) { float2 r; r.x = x; r.y = y; return r; }
 SPL_INLINE float3 f3(float x, float y, float z) { float3 r; r.x = x; r.y = y; r.z = z; return r; }
 SPL_INLINE float4 f4(float x, float y, float z, float w) { float4 r; r.x = x; r.y = y; r.z = z; r.w = w; return r; }
 SPL_INLINE float4 f4(float3 v, float w) { float4 r; r.x = v.x; r.y = v.y; r.z = v.z; r.w = w; return r; }
+SPL_INLINE float4 f4(float2 v, float z, float w) { float4 r; r.x = v.x; r.y = v.y; r.z = z; r.w = w; return r; }
 SPL_INLINE int2   i2(int x, int y) { int2 r; r.x = x; r.y = y; return r; }
 
 SPL_INLINE float2 lerp(float2 a, float2 b, float t) { return a + (b - a) * t; }

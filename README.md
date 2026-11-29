@@ -46,9 +46,19 @@ When paint is laid over ink or graphite, those are folded into the base and the 
 
 ### Ink brush
 
-The pointed brush opens with pressure. Travel lays down a connecting film, while time at the measured tip feeds a pool. Both draw from a finite reservoir. Fast strokes from a depleted brush separate into bristle tracks. **Load** determines the available mixture. **Water** increases carrier volume and displaces stock ink. Straight ink still flows, and maximum dilution still leaves a pale wash.
+The ink is a decal plus a fluid, on two grids:
 
-The film follows the combined gradient of depth and paper relief. Each pair of cells exchanges equal amounts of water and suspended pigment in opposite directions. Dye disperses faster inside a deep, connected wash. A second loaded brush can release pigment directly into an already-full pool. The paper takes up water, traps pigment and dries faster at the meniscus. Bristol tends to hold a defined rim, graph paper wicks into exposed fibres, and cold-press collects pigment in its hollows.
+* **Decal (full resolution).** Each dab stamps water and pigment into the fine ink layer immediately, so a mark appears on the refresh it is drawn, however much else is wet. The pointed brush opens with pressure. Travel lays down a connecting film, while time at the tip feeds a pool. Both draw from a finite reservoir, and a spent brush breaks into bristle tracks. **Load** sets the mixture the brush carries; **Water** dilutes it (more water, far less pigment per drop).
+* **Flow (¼ resolution).** A coarse grid, a sixteenth of the cells, holds each 4 × 4 block's mean water, wet fraction, absorbed water and paint height. From these it derives a smooth velocity field (pooling, flow along a wet stroke, colour travelling through a wash) and the paper's fibre moisture (damp halos, softer joins on damp paper).
+* **Detail (full resolution).** Water and pigment ride that velocity with conservative upwind transport. The wet front advances pixel by pixel only where the local head beats surface tension, so edges stay crisp and hairlines stay hairlines. A short-range leveling flux feeds evaporating rims (the darker dried edge) and paper valleys (granulation). Absorption, settling, evaporation and dry-out are local. The fields are 16-bit floats written with unbiased (dithered) rounding; pigment stays conserved within 0.5%.
+
+Colour: inks mix by adding optical density (Beer–Lambert), as transparent dyes do: blue over yellow goes green, sepia over blue goes near-black.
+
+#### Ink, paint and graphite together
+
+* **Paint through wet ink:** the oil brush lifts wet ink into its bristles (a second brush buffer), carries it and lays it down further along, so ink smears with the stroke. Ink held in the bristles tints the paint they carry, and ink under a thick new layer of paint is worked into it.
+* **Ink brush through wet paint:** once an ink stroke meets wet paint it drags that paint for the rest of the stroke (the same brush-space exchange as the oil brush, without a paint load). Ink resting on wet acrylic dissolves into it over about half a second, tinting it.
+* Dry ink and graphite under fresh paint are covered; graphite on wet paint smears into it; pencil over paint sits on top.
 
 ### Graphite (4B)
 
@@ -68,18 +78,27 @@ Every stroke starts with a clean brush loaded with the current colour (as Fresco
 ### Stroke latency and rendering
 
 * Pencil and ink use the latest coalesced sample at display time. Each 16 × 16 tile examines only the dabs whose oriented contact bounds overlap it. Ordered groups of 32 allow long input bursts to span multiple dispatches.
-* Fresh marks can present at the display rate. Wet ink advances around 60 times per second with bounded substeps after a missed refresh. Two GPU slots limit queued work. When both are busy, UIKit keeps collecting samples for the next submission.
-* The solver loads a tile and its one-pixel border into threadgroup memory. It reports one byte per dispatched tile. The compositor skips dry simulation tiles and shares neighbouring height samples for lighting.
-* Each undo level snapshots 64 × 64 blocks on first write. An interior block occupies 240 KiB across six layers. Dry snapshots only candidate wet ink and oil blocks. Strokes, Dry, Clear, surface changes and Undo execute in input order.
+* **Ink work is scheduled per tile** (`InkScheduler` in `CanvasTiles.swift`):
+  * *Fast:* freshly painted (0.45 s) or still flowing (coarse speed above 2 px/s, or a wet front advancing). These step at 60 Hz, with a one-tile halo the front can enter, and recomposite at 30 Hz. Fresh marks are composited on the refresh they are laid.
+  * *Settled:* wet but only drying. These step ten times a second with a longer timestep. Drying is local and stable at any step, and transport is limited per step. They recomposite a slice per refresh.
+  * *Damp:* no surface water, fibres still wet. Only the coarse moisture updates.
+  * Tiles outside a pass are walls for that pass. A late frame never triggers catch-up substeps; it advances with a capped timestep instead.
+* Two GPU slots limit queued work. When both are busy, UIKit keeps collecting samples for the next submission.
+* Each undo level snapshots 64 × 64 blocks on first write (five 16-bit layers, 160 KiB per block). Block buffers from discarded levels are reused. Dry snapshots only candidate wet ink and oil blocks. Strokes, Dry, Clear, surface changes and Undo execute in input order.
 
 ### Measurements
 
+CPU harness (`harness/`), same shared physics as the GPU, 16-bit storage emulated:
+
 | Controlled case | Result |
 |---|---|
-| Upright 4B, pressure 0.2 / 0.5 / 1.0, one pass on Bristol | Mean core sRGB values of 204 / 82 / 23 on a 0–255 scale. The original engine gave 183 / 130 / 109 with the same dabs. |
-| 50 ms ink touch on Bristol, pressure 0.65 | At 0%, 50% and 100% water, the surface film dried in 0.52, 1.12 and 1.48 s. At full dilution the 60 and 120 Hz integrations agreed to the displayed precision. |
-| Blue tracer in a wet cold-press band | At 250 ms, 41% of the tracer had left the blue contact area while staying inside the original band. At 1 s, that fraction reached 59%. |
-| 65-dab diagonal input burst, 2732 × 2048 canvas | The old rectangular dispatch scheduled 1,819,025 pixel/dab tests. Tile bins scheduled 84,992 for the identical dabs. These counts measure brush work. Device timings depend on the wet area and presentation queue. |
+| Upright 4B, pressure 0.2 / 0.5 / 1.0, one pass on Bristol | Mean core sRGB values of 204 / 82 / 23 on a 0–255 scale. |
+| 50 ms ink touch on Bristol, pressure 0.65 | At 0%, 50% and 100% water, the surface film dried in 1.0, 1.9 and 2.4 s (graph paper: 0.5, 1.3, 1.7 s). Dried rim / interior density 1.5 on Bristol, 0.9 on cold-press (pigment settles into the hollows instead). 60 and 120 Hz integration agree within 3%. |
+| Blue tracer in a wet cold-press band | At 250 ms, 39% of the tracer had travelled inside the band; at 1 s, 44%, with another 24% carried past the band's original edge as the wash spread. On a dried band the touch stays inside it and leaves the glaze beneath unchanged. |
+| Ink work for the scripted ink, wash and interaction scenes | 1.9× / 2.6× / 2.1× fewer fine tile-steps than the previous full-rate solver would have run on the same strokes, each step reading about a quarter fewer bytes (16-bit fields, moisture on the coarse grid). 3.3× / 4.1× / 3.6× fewer tile composites (flowing tiles recomposite at 30 Hz, settled ones at 10 Hz). |
+| 65-dab diagonal input burst, 2732 × 2048 canvas | Tile bins schedule 84,992 pixel/dab tests where a rectangular dispatch would schedule 1,819,025. |
+
+GPU timings need Metal hardware. `harness/metal_bench/bench.sh` (run by the CI check) replays broad washes, ink lines, pencil and oil on a 2732 × 2048 canvas and prints per-frame GPU time and scheduled tiles, for the working tree and for a baseline commit, on the same GPU.
 
 For an M1 trace, use the **Release** configuration and add `SPLAT_PROFILE=1` under **Edit Scheme → Run → Arguments → Environment Variables**. The Xcode console reports one-second windows of p50/p95 CPU encode time, GPU time, Pencil-down to first presentation, refreshes deferred by a busy GPU, and peak sampled Metal allocation. Compare a single thin line, broad side shading and several intersecting wet strokes at the same canvas size. Instruments’ Metal System Trace shows individual dispatches and missed presentations. The frame budgets are 8.3 ms at 120 Hz and 16.7 ms at 60 Hz.
 
@@ -88,7 +107,10 @@ For an M1 trace, use the **Release** configuration and add `SPLAT_PROFILE=1` und
 | What | Where |
 |---|---|
 | Per-surface physics (absorbency, surface tension, evaporation, tooth, relief) | `SplatDefaultSurface()` in `Splat/Shaders/SplatTypes.h` |
-| Ink flow, pooling, film mobility | `inkBrushDeposit()`, `inkPairFlux()` and `inkStep()` in `SplatCore.h` |
+| Ink deposit (the decal) | `inkBrushDeposit()` in `SplatCore.h` |
+| Ink flow, pooling, rims, drying | `INK_*` constants, `inkFaceFlux()`, `inkLocal()`, `inkCoarseFace()`, `inkMoisture()` in `SplatCore.h` |
+| Ink scheduling (rates, fresh window) | `InkScheduler` in `CanvasTiles.swift` |
+| Ink / paint interaction | `BRUSH_INK_*`, `INK_INTO_PAINT`, `brushInkExchange()`, `inkTint()` in `SplatCore.h` |
 | Ink dilution curve (water slider) | `inkWaterMultiplier()`, `inkPigmentLoad()` in `SplatCore.h` |
 | Graphite darkness, saturation, tooth response | `GRAPHITE_*` constants and `pencilDab()` in `SplatCore.h` |
 | Oil deposit/pickup rates, refill, opacity, relief | `OIL_*` constants, `oilBristles()`, `oilRefill()` in `SplatCore.h` |
@@ -106,7 +128,7 @@ make check                         # mock-compile Kernels.metal
 make test                          # stroke scheduling, physical swatches and conservation
 make run SWIFTC=/path/to/swiftc    # render all scenarios × surfaces → build/out/*.png
 SWIFTC=/path/to/swiftc swiftstubs/typecheck.sh
-metal_check/check.sh               # Xcode on a Mac with tier-2 Metal
+metal_check/check.sh               # Xcode on a Mac with tier-2 Metal; also runs metal_bench/bench.sh
 ```
 
 On a Mac, the C++ harness needs Homebrew LLVM (`make CXX=$(brew --prefix llvm)/bin/clang++`) for OpenMP. Sample output is in `docs/harness/`.
