@@ -23,6 +23,8 @@ struct ToolState {
     var load: Float
     /// Ink dilution, 0 = straight ink .. 1 = very dilute wash.
     var water: Float = 0
+    /// Ink: how strongly the hairs mark the stroke, 0 = smooth film.
+    var presence: Float = 0.5
     /// Linear-light RGB.
     var color: SIMD3<Float>
 
@@ -34,8 +36,13 @@ struct ToolState {
         p.kind = Int32(kind.rawValue)
         p.bristles = max(16, min(radius * 0.5, 80))
         p.water = kind == .ink ? water : 0
+        p.presence = kind == .ink ? presence : 0
         return p
     }
+
+    /// Liquid the brush holds (ink: stock ink or clear water), which sets
+    /// how fast a stroke runs dry.
+    var strokeLoad: Float { kind == .ink ? max(load, water) : load }
 }
 
 enum SurfaceKind: Int, CaseIterable {
@@ -84,7 +91,10 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var ink: MTLTexture!         // TEX_INK, authoritative
     private var inkNext: MTLTexture!     // TEX_INK_NEXT, fine pass output
     private var stain: MTLTexture!
+    private var lead: MTLTexture!        // pencil colour
     private(set) var display: MTLTexture!
+    private var exportImage: MTLTexture?
+    private var exportList: MTLBuffer?
     private var brushA: MTLTexture!
     private var brushB: MTLTexture!
     private var brushInkA: MTLTexture!
@@ -101,7 +111,10 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var inkTiles: InkScheduler!
     private var oilTiles = TileSet(capacity: 0)
     private var oilStrokeCarriesInk = false
-    private var inkStrokeCarriesPaint = false
+    // An ink stroke mixes with wet ink and drags paint once it reaches ink
+    // or paint that was already on the canvas when it started.
+    private var inkStrokeMixes = false
+    private var inkStrokeOrigin = TileSet(capacity: 0)
     private var blockGrid: CanvasTiles!
     private var pendingBlocks = TileSet(capacity: 0)
     private var dirty = TileSet(capacity: 0)
@@ -142,11 +155,13 @@ final class Renderer: NSObject, MTKViewDelegate {
     // between the same two GPU submissions.
     private enum Edit {
         case stroke(Segment)
-        case clear(SurfaceKind?)
+        case surface(SurfaceKind)
+        case clear
         case dry
         case undo
+        case export(transparent: Bool, completion: (Data?) -> Void)
     }
-    private var edits: [Edit] = [.clear(.flat)]
+    private var edits: [Edit] = [.surface(.flat), .clear]
     private var needsFullComposite = true
     private var needsPresent = true
     private var drawableSize = CGSize.zero
@@ -196,7 +211,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             throw NSError(domain: "Splat", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "default.metallib not found"])
         }
-        let names = ["k_paperInit", "k_coarseInit", "k_coarseClear", "k_pencil", "k_inkDeposit",
+        let names = ["k_paperInit", "k_canvasClear", "k_coarsePaper", "k_coarseClear", "k_pencil", "k_inkDeposit",
                      "k_inkFine", "k_inkCopy", "k_inkCoarse", "k_coarseCopy", "k_oilBrushLoad",
                      "k_oilBrush", "k_oilCanvas", "k_dryAll", "k_composite"]
         for n in names {
@@ -256,6 +271,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         ink = makeTexture(.rgba16Float, w, h)
         inkNext = makeTexture(.rgba16Float, w, h)
         stain = makeTexture(.rgba16Float, w, h)
+        lead = makeTexture(.rgba16Float, w, h)
         display = makeTexture(.rgba8Unorm, w, h)
         let br = Int(SPLAT_BRUSH_RES)
         brushA = makeTexture(.rgba32Float, br, br)
@@ -274,6 +290,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         let n = grid.count
         inkTiles = InkScheduler(grid: grid, slots: Self.frameSlots)
         oilTiles = TileSet(capacity: n)
+        inkStrokeOrigin = TileSet(capacity: n)
         composed = TileSet(capacity: n)
         fastCompositeLater = TileSet(capacity: n)
         blockGrid = CanvasTiles(width: w, height: h, side: undoBlockSize)
@@ -300,8 +317,16 @@ final class Renderer: NSObject, MTKViewDelegate {
         edits.append(command)
     }
 
-    func setSurface(_ s: SurfaceKind) { enqueue(.clear(s)) }
-    func clear() { enqueue(.clear(nil)) }
+    /// Changes the paper under the existing work.
+    func setSurface(_ s: SurfaceKind) { enqueue(.surface(s)) }
+    func clear() { enqueue(.clear) }
+
+    /// Renders the canvas once the edits before this call have run. JPEG
+    /// includes the paper; `transparent` gives a PNG of the marks alone.
+    /// `completion` runs on the main queue.
+    func export(transparent: Bool, completion: @escaping (Data?) -> Void) {
+        enqueue(.export(transparent: transparent, completion: completion))
+    }
     func dryAll() { enqueue(.dry) }
     func undo() { enqueue(.undo) }
 
@@ -311,7 +336,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         if strokes.isActive { strokeEnded(nil) }
         strokeTool = tool
         touchdown = s.timestamp
-        strokes.begin(s, config: BrushConfig(kind: tool.kind, radius: tool.radius, load: tool.load))
+        strokes.begin(s, config: BrushConfig(kind: tool.kind, radius: tool.radius, load: tool.strokeLoad))
     }
 
     func strokeMoved(_ s: StylusSample) { strokes.add(s) }
@@ -394,15 +419,21 @@ final class Renderer: NSObject, MTKViewDelegate {
                 compute?.endEncoding()
                 compute = nil
                 undoLast(cb, now: now)
-            case .clear(let next):
+            case .surface(let next):
+                // Only the paper changes; strokes, wet ink and undo remain.
+                surface = next
+                encodePaper(encoder())
+                needsFullComposite = true
+            case .clear:
                 metrics?.touchdowns.removeAll()
-                if let next = next { surface = next }
                 undoStack.forEach(recycle)
                 undoStack.removeAll()
                 encodeClear(encoder())
                 inkTiles.reset()
                 oilTiles.clear()
                 needsFullComposite = true
+            case .export(let transparent, let completion):
+                encodeExport(cb, compute: &compute, transparent: transparent, completion: completion)
             case .dry:
                 // Dry writes only possible wet oil/ink. Snapshot and bake the
                 // same domain; fibre moisture lives on the coarse grid.
@@ -554,21 +585,27 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     // MARK: - Clear / dry
 
-    private func encodeClear(_ enc: MTLComputeCommandEncoder) {
+    /// Paper for the current surface, fine and coarse.
+    private func encodePaper(_ enc: MTLComputeCommandEncoder) {
         setUniforms(enc, uniforms())
         enc.setTexture(paper, index: Int(TEX_PAPER))
+        dispatchRect(enc, "k_paperInit", width: canvasWidth, height: canvasHeight)
+        enc.setTexture(cPaper, index: Int(TEX_CPAPER))
+        dispatchRect(enc, "k_coarsePaper", width: coarseW, height: coarseH)
+    }
+
+    /// Empty every layer above the paper.
+    private func encodeClear(_ enc: MTLComputeCommandEncoder) {
+        setUniforms(enc, uniforms())
         enc.setTexture(base, index: Int(TEX_BASE))
         enc.setTexture(surf, index: Int(TEX_SURF))
         enc.setTexture(oil, index: Int(TEX_OIL))
         enc.setTexture(ink, index: Int(TEX_INK))
         enc.setTexture(inkNext, index: Int(TEX_INK_NEXT))
         enc.setTexture(stain, index: Int(TEX_STAIN))
-        dispatchRect(enc, "k_paperInit", width: canvasWidth, height: canvasHeight)
-        enc.setTexture(cPaper, index: Int(TEX_CPAPER))
-        enc.setTexture(cWater, index: Int(TEX_CWATER))
-        enc.setTexture(cField, index: Int(TEX_CFIELD))
-        enc.setTexture(cFieldNext, index: Int(TEX_CFIELD_NEXT))
-        dispatchRect(enc, "k_coarseInit", width: coarseW, height: coarseH)
+        enc.setTexture(lead, index: Int(TEX_LEAD))
+        dispatchRect(enc, "k_canvasClear", width: canvasWidth, height: canvasHeight)
+        encodeCoarseClear(enc)
     }
 
     private func encodeCoarseClear(_ enc: MTLComputeCommandEncoder) {
@@ -613,18 +650,18 @@ final class Renderer: NSObject, MTKViewDelegate {
         let t = seg.tool
 
         if seg.begins && t.kind != .pencil {
-            // Fresh brush: oil loaded with the current colour; ink with no
-            // paint, though it can pick paint up from the canvas.
-            var loaded = t
-            if t.kind == .ink { loaded.load = 0 }
-            var u = uniforms(tool: loaded)
+            // Fresh brush: oil loaded with the current colour; the ink brush
+            // with no paint and its tip full of its own ink (or water).
+            var u = uniforms(tool: t)
             u.dab.seed = StrokeEngine.seed(for: .oil)
+            u.flags = t.kind == .ink ? Int32(SPLAT_EXCHANGE_INK) : Int32(SPLAT_EXCHANGE_OIL)
             setUniforms(enc, u)
             enc.setTexture(brushA, index: Int(TEX_BRUSH_OUT))
             enc.setTexture(brushInkA, index: Int(TEX_BRUSH_INK_OUT))
             dispatchRect(enc, "k_oilBrushLoad", width: Int(SPLAT_BRUSH_RES), height: Int(SPLAT_BRUSH_RES))
             oilStrokeCarriesInk = false
-            inkStrokeCarriesPaint = false
+            inkStrokeMixes = false
+            if t.kind == .ink { inkTiles.snapshotTracked(into: &inkStrokeOrigin) }
         }
         guard !seg.dabs.isEmpty else { return }
 
@@ -633,20 +670,22 @@ final class Renderer: NSObject, MTKViewDelegate {
             encodeDabTiles(seg, enc: enc, now: now)
 
         case .ink:
-            // Once the ink brush has met wet paint it drags that paint along
-            // for the rest of the stroke; its own ink is then laid as usual.
-            let overPaint = seg.dabs.filter { d in
-                if !inkStrokeCarriesPaint {
+            // The brush lays its own ink (the decal). Once it reaches ink or
+            // paint that was there before the stroke, its tip also mixes
+            // with wet ink (a clean wet brush blends) and drags wet paint,
+            // for the rest of the stroke.
+            encodeDabTiles(seg, enc: enc, now: now)
+            let mixing = seg.dabs.filter { d in
+                if !inkStrokeMixes {
                     grid.forEachTile(grid.contact(d, kind: .oil, radius: t.radius)) {
-                        if oilTiles.contains($0) { inkStrokeCarriesPaint = true }
+                        if inkStrokeOrigin.contains($0) || oilTiles.contains($0) { inkStrokeMixes = true }
                     }
                 }
-                return inkStrokeCarriesPaint
+                return inkStrokeMixes
             }
-            if !overPaint.isEmpty {
-                encodeBrushExchange(overPaint, tool: t, mode: Int32(SPLAT_EXCHANGE_INK), enc: enc, now: now)
+            if !mixing.isEmpty {
+                encodeBrushExchange(mixing, tool: t, mode: Int32(SPLAT_EXCHANGE_INK), enc: enc, now: now)
             }
-            encodeDabTiles(seg, enc: enc, now: now)
 
         case .oil:
             encodeBrushExchange(seg.dabs, tool: t, mode: Int32(SPLAT_EXCHANGE_OIL), enc: enc, now: now)
@@ -663,6 +702,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         enc.setTexture(oil, index: Int(TEX_OIL))
         enc.setTexture(ink, index: Int(TEX_INK))
         enc.setTexture(stain, index: Int(TEX_STAIN))
+        enc.setTexture(lead, index: Int(TEX_LEAD))
+        enc.setTexture(cField, index: Int(TEX_CFIELD))
         for d in dabs {
             var u = uniforms(tool: t)
             u.flags = mode
@@ -698,9 +739,11 @@ final class Renderer: NSObject, MTKViewDelegate {
         enc.setTexture(paper, index: Int(TEX_PAPER))
         if isInk {
             enc.setTexture(ink, index: Int(TEX_INK))
+            enc.setTexture(stain, index: Int(TEX_STAIN))
         } else {
             enc.setTexture(oil, index: Int(TEX_OIL))
             enc.setTexture(surf, index: Int(TEX_SURF))
+            enc.setTexture(lead, index: Int(TEX_LEAD))
         }
 
         var dabs: [SplatDab] = []
@@ -774,6 +817,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             enc.setTexture(cField, index: Int(TEX_CFIELD))
             enc.setTexture(cWater, index: Int(TEX_CWATER))
             enc.setTexture(stain, index: Int(TEX_STAIN))
+            enc.setTexture(cPaper, index: Int(TEX_CPAPER))
             dispatchTiles(enc, "k_inkFine", count: plan.fine.count)
             dispatchTiles(enc, "k_inkCopy", count: plan.fine.count)
         }
@@ -814,15 +858,66 @@ final class Renderer: NSObject, MTKViewDelegate {
         enc.setTexture(ink, index: Int(TEX_INK))
         enc.setTexture(cField, index: Int(TEX_CFIELD))
         enc.setTexture(stain, index: Int(TEX_STAIN))
+        enc.setTexture(lead, index: Int(TEX_LEAD))
         enc.setTexture(display, index: Int(TEX_DISPLAY))
         dispatchTiles(enc, "k_composite", count: entries.count)
+    }
+
+    // MARK: - Export
+
+    private func encodeExport(_ cb: MTLCommandBuffer, compute: inout MTLComputeCommandEncoder?,
+                              transparent: Bool, completion: @escaping (Data?) -> Void) {
+        let w = canvasWidth, h = canvasHeight
+        if exportImage == nil { exportImage = makeTexture(.rgba8Unorm, w, h) }
+        if exportList == nil { exportList = device.makeBuffer(length: grid.count * 8, options: .storageModeShared) }
+        let rowBytes = w * 4
+        guard let image = exportImage, let list = exportList,
+              let pixels = device.makeBuffer(length: rowBytes * h, options: .storageModeShared) else {
+            DispatchQueue.main.async { completion(nil) }
+            return
+        }
+        let entries = list.contents().assumingMemoryBound(to: SIMD2<UInt32>.self)
+        for t in 0..<grid.count { entries[t] = SIMD2(grid.packed(t), 0) }
+
+        let enc: MTLComputeCommandEncoder
+        if let existing = compute { enc = existing } else { enc = cb.makeComputeCommandEncoder()! }
+        var u = uniforms()
+        u.tileCount = Int32(grid.count)
+        u.flags = transparent ? Int32(SPLAT_COMPOSITE_CLEAR) : Int32(SPLAT_COMPOSITE_VIEW)
+        setUniforms(enc, u)
+        enc.setBuffer(list, offset: 0, index: Int(BUF_TILES))
+        enc.setBuffer(wetFlagBuffers[0], offset: 0, index: Int(BUF_WET_FLAGS))
+        enc.setTexture(paper, index: Int(TEX_PAPER))
+        enc.setTexture(base, index: Int(TEX_BASE))
+        enc.setTexture(surf, index: Int(TEX_SURF))
+        enc.setTexture(oil, index: Int(TEX_OIL))
+        enc.setTexture(ink, index: Int(TEX_INK))
+        enc.setTexture(cField, index: Int(TEX_CFIELD))
+        enc.setTexture(stain, index: Int(TEX_STAIN))
+        enc.setTexture(lead, index: Int(TEX_LEAD))
+        enc.setTexture(image, index: Int(TEX_DISPLAY))
+        dispatchTiles(enc, "k_composite", count: grid.count)
+        enc.endEncoding()
+        compute = nil
+
+        let blit = cb.makeBlitCommandEncoder()!
+        blit.copy(from: image, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                  sourceSize: MTLSize(width: w, height: h, depth: 1), to: pixels, destinationOffset: 0,
+                  destinationBytesPerRow: rowBytes, destinationBytesPerImage: rowBytes * h)
+        blit.endEncoding()
+        cb.addCompletedHandler { _ in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let data = ImageExport.encode(pixels.contents(), width: w, height: h, transparent: transparent)
+                DispatchQueue.main.async { completion(data) }
+            }
+        }
     }
 
     // MARK: - Undo
 
     // Bytes per pixel and order match the private canvas textures above.
     private var undoLayers: [(texture: MTLTexture, bytes: Int)] {
-        [(base, 8), (surf, 8), (oil, 8), (ink, 8), (stain, 8)]
+        [(base, 8), (surf, 8), (oil, 8), (ink, 8), (stain, 8), (lead, 8)]
     }
 
     private func markBlocks(for tiles: [Int]) {

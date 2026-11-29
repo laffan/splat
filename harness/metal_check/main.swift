@@ -1,6 +1,7 @@
 // Exercise command ordering, sparse snapshots and ping-pong textures through
 // the same Renderer used on iPad. Compare the composited RGBA pixels exactly.
 import AppKit
+import ImageIO
 import MetalKit
 
 guard let device = MTLCreateSystemDefaultDevice(), device.readWriteTextureSupport == .tier2 else {
@@ -88,9 +89,18 @@ precondition(image() == mixed, "undo Dry failed to restore mixed media")
 renderer.undo()
 precondition(image() == wet, "undo oil failed to restore the underlying wash")
 
+// The paper changes under the marks and can change back.
+renderer.dryAll()
+let dried = image()
 renderer.setSurface(.graph)
+let graphMarks = image()
+precondition(graphMarks != dried, "surface change did not change the paper")
+renderer.setSurface(.flat)
+precondition(image() == dried, "switching the paper back changed the marks")
+renderer.setSurface(.graph)
+renderer.clear()
 let graph = image()
-precondition(graph != paper && graph != wet)
+precondition(graph != paper && graph != graphMarks)
 first()
 renderer.clear()
 precondition(image() == graph, "clear must follow queued drawing")
@@ -117,4 +127,35 @@ for y in 67..<75 {
     }
 }
 precondition(tailVisible, "batched GPU input lost the end of a long pencil stroke")
-print("Offscreen renderer passed on \(device.name): same-frame strokes, two undos, drying wet ink and oil, surface reset and a long input burst.")
+// Export: the empty canvas is fully transparent; a pencil mark is not.
+func exported(transparent: Bool) -> Data? {
+    var result: Data?
+    var done = false
+    renderer.export(transparent: transparent) { result = $0; done = true }
+    _ = image()
+    while !done { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+    return result
+}
+func alphaRange(_ png: Data) -> (min: UInt8, max: UInt8) {
+    guard let source = CGImageSourceCreateWithData(png as CFData, nil),
+          let img = CGImageSourceCreateImageAtIndex(source, 0, nil),
+          let ctx = CGContext(data: nil, width: img.width, height: img.height, bitsPerComponent: 8,
+                              bytesPerRow: img.width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+          let data = ctx.data else { preconditionFailure("exported PNG did not decode") }
+    ctx.draw(img, in: CGRect(x: 0, y: 0, width: img.width, height: img.height))
+    let p = data.assumingMemoryBound(to: UInt8.self)
+    var lo: UInt8 = 255, hi: UInt8 = 0
+    for i in 0..<(img.width * img.height) { lo = min(lo, p[4 * i + 3]); hi = max(hi, p[4 * i + 3]) }
+    return (lo, hi)
+}
+renderer.clear()
+guard let blank = exported(transparent: true) else { preconditionFailure("PNG export failed") }
+precondition(alphaRange(blank).max == 0, "transparent export of an empty canvas is not transparent")
+precondition(exported(transparent: false) != nil, "JPEG export failed")
+first()
+guard let marked = exported(transparent: true) else { preconditionFailure("PNG export failed") }
+precondition(alphaRange(marked).max > 200, "pencil missing from the transparent export")
+renderer.clear()
+
+print("Offscreen renderer passed on \(device.name): same-frame strokes, two undos, drying wet ink and oil, paper changes under existing marks, a long input burst and export.")

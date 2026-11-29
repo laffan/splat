@@ -78,7 +78,9 @@ public enum UIStackViewAlignment: Int { case fill, center }
 public class UIStackView: UIView { public init(arrangedSubviews: [UIView]) { super.init(frame: .zero) }; public required init?(coder: NSCoder) { super.init(coder: coder) }
   public var axis: NSLayoutConstraintAxis = .horizontal; public var spacing: CGFloat = 0; public var alignment: UIStackViewAlignment = .fill
   public func setCustomSpacing(_ s: CGFloat, after v: UIView) {} }
+public class UIPopoverPresentationController { public var sourceView: UIView?; public var sourceRect: CGRect = .zero }
 open class UIViewController: UIResponder { public override init() {}; open func viewDidLoad() {}; public var view: UIView! = UIView(frame: .zero)
+  public var popoverPresentationController: UIPopoverPresentationController? { nil }
   open var prefersStatusBarHidden: Bool { false }; open var prefersHomeIndicatorAutoHidden: Bool { false }
   public func present(_ vc: UIViewController, animated: Bool, completion: (() -> Void)? = nil) {} }
 public enum UIAlertControllerStyle: Int { case actionSheet, alert }
@@ -86,3 +88,5 @@ public enum UIAlertActionStyle: Int { case `default`, cancel, destructive }
 public class UIAlertAction { public init(title: String?, style: UIAlertActionStyle, handler: ((UIAlertAction) -> Void)? = nil) {} }
 public class UIAlertController: UIViewController { public init(title: String?, message: String?, preferredStyle: UIAlertControllerStyle) { super.init() }
   public func addAction(_ a: UIAlertAction) {} }
+public class UIActivity {}
+public class UIActivityViewController: UIViewController { public init(activityItems: [Any], applicationActivities: [UIActivity]?) { super.init() } }

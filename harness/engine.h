@@ -32,7 +32,7 @@ struct Engine {
     int CW = 0, CH = 0;         // coarse ink grid
     int TX = 0, TY = 0;         // 16 px tiles
     SplatUniforms U{};          // canvas-wide fields kept here
-    Tex4 paper, base, surf, oil, ink, inkNext, stain;
+    Tex4 paper, base, surf, oil, ink, inkNext, stain, lead;
     Tex4 cWater, cPaper, cField, cFieldNext;
     Tex4 brushA, brushB, brushInkA, brushInkB;
     uint32_t frameSeed = 1;
@@ -56,13 +56,18 @@ struct Engine {
 
     // Kernels
     void paperInit();
+    void canvasClear();
+    void setSurface(int surfaceKind);
     void pencil(const std::vector<SplatDab>& dabs);
     void inkDeposit(const std::vector<SplatDab>& dabs, double now = 0);
-    void oilBrushLoad(const SplatDab& first, float load);
+    void oilBrushLoad(const SplatDab& first, float load, int mode = SPLAT_EXCHANGE_OIL);
     void brushDab(const SplatDab& d, int mode, double now = 0);    // k_oilBrush + k_oilCanvas
     void oilDab(const SplatDab& d, double now = 0) { brushDab(d, SPLAT_EXCHANGE_OIL, now); }
     void dryAll();
     void composite(std::vector<uint8_t>& rgb) const;
+    // Transparent export: composite on flat white, then white-to-alpha.
+    void compositeClear(std::vector<uint8_t>& rgba) const;
+    void compositeRGBA(std::vector<uint8_t>& rgba, bool clear) const;
 
     // Ink passes over explicit tiles (tileDt must be set for them).
     void inkFine(const std::vector<int>& tiles, std::vector<uint8_t>& flags);
@@ -76,6 +81,8 @@ struct Engine {
     bool inkActive() const;
     void markFresh(int tile, double now);
     float moistureAt(int x, int y) const;
+    // Tiles holding wet ink or damp fibres (or freshly marked), plus a halo.
+    std::vector<uint8_t> trackedWithHalo(double now) const;
 
     // Helpers
     Rect dabRect(const std::vector<SplatDab>& dabs, float reach) const;

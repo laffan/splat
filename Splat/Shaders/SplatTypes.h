@@ -41,9 +41,9 @@
 #define SPLAT_INK_COARSE    4
 
 // Resource binding slots shared by Kernels.metal and Renderer.swift.
-#define TEX_PAPER       0   // r = relief height, g = absorbency
-#define TEX_BASE        1   // rgb = dry reflectance under the wet paint
-#define TEX_SURF        2   // r = graphite, g = burnish, b = dried paint height
+#define TEX_PAPER       0   // r = relief height, g = absorbency, b = albedo shading, a = printed rule
+#define TEX_BASE        1   // rgb = dry reflectance under the wet paint on white paper, a = paper showing through
+#define TEX_SURF        2   // r = pencil amount, g = burnish, b = dried paint height
 #define TEX_OIL         3   // rgb = wet paint colour, a = wet paint volume
 #define TEX_INK         4   // fine ink (authoritative): rgb = suspended pigment, a = water depth
 #define TEX_INK_NEXT    5   // fine ink pass output, copied back to TEX_INK
@@ -54,9 +54,10 @@
 #define TEX_BRUSH_IN    10  // brush paint: rgb = colour, a = volume
 #define TEX_BRUSH_OUT   11
 #define TEX_CWATER      12  // coarse: r = mean water, g = wet fraction, b = mean absorbed, a = mean paint
-#define TEX_CPAPER      13  // coarse: r = mean relief, g = mean absorbency
+#define TEX_CPAPER      13  // coarse: r = mean relief, g = mean absorbency, b = sizing (uneven drying)
 #define TEX_BRUSH_INK_IN  14  // brush ink: rgb = carried pigment, a = carried water
 #define TEX_BRUSH_INK_OUT 15
+#define TEX_LEAD        16  // rgb = optical density of the pencil colour laid here
 
 #define BUF_UNIFORMS    0
 #define BUF_DABS        1
@@ -70,9 +71,13 @@
 #define SPLAT_TILE_MOIST    4   // fibres still damp (coarse field)
 #define SPLAT_TILE_CHANGED  8   // something visible changed: recomposite
 
-// k_oilBrush / k_oilCanvas modes (SplatUniforms.flags)
+// k_oilBrushLoad / k_oilBrush / k_oilCanvas modes (SplatUniforms.flags)
 #define SPLAT_EXCHANGE_OIL  0   // oil brush: paint + carried ink
-#define SPLAT_EXCHANGE_INK  1   // ink brush dragging through wet paint
+#define SPLAT_EXCHANGE_INK  1   // ink brush: mixes wet ink, drags wet paint
+
+// k_composite modes (SplatUniforms.flags)
+#define SPLAT_COMPOSITE_VIEW   0   // on the current paper
+#define SPLAT_COMPOSITE_CLEAR  1   // on flat white, alpha = paint covering the paper (export)
 
 #define SPLAT_KERNEL_FLAG_FULL 1
 
@@ -111,7 +116,11 @@ typedef struct {
     float settle;           // pigment settling rate, 1 / s
     float granulation;      // extra settling in paper valleys
     float moistureEvap;     // drying rate of water held in the fibres, 1 / s
-} SplatSurfaceParams;       // 48 bytes
+    float mottle;           // uneven sizing: blotchy evaporation and settling
+    float edgeTexture;      // fibre-scale irregularity of a wet front
+    float pad0;
+    float pad1;
+} SplatSurfaceParams;       // 64 bytes
 
 // ---------------------------------------------------------------------------
 // The active tool.
@@ -123,7 +132,7 @@ typedef struct {
     int   kind;             // SPLAT_TOOL_*
     float bristles;         // oil: number of bristles across the brush
     float water;            // ink: 0 = straight ink .. 1 = very dilute wash
-    float pad0;
+    float presence;         // ink: 0 = smooth film .. 1 = strong hair marks
     float pad1;
     float pad2;
 } SplatToolParams;          // 48 bytes
@@ -149,7 +158,7 @@ typedef struct {
     int   flags;            // kernel specific
     int   coarseW;          // coarse ink grid size
     int   coarseH;
-} SplatUniforms;            // 240 bytes
+} SplatUniforms;            // 256 bytes
 
 // ---------------------------------------------------------------------------
 // Uniforms for drawing the composited canvas into the view.
@@ -186,6 +195,8 @@ static inline SplatSurfaceParams SplatDefaultSurface(int kind)
         p.settle          = 0.15f;
         p.granulation     = 0.5f;
         p.moistureEvap    = 0.30f;
+        p.mottle          = 0.75f;
+        p.edgeTexture     = 0.60f;
     } else if (kind == SPLAT_SURFACE_WATERCOLOR) {
         // 300 gsm cold-press cotton: strong tooth, internally sized so it
         // drinks water but holds it near the surface.
@@ -201,6 +212,8 @@ static inline SplatSurfaceParams SplatDefaultSurface(int kind)
         p.settle          = 0.12f;
         p.granulation     = 2.5f;
         p.moistureEvap    = 0.18f;
+        p.mottle          = 0.80f;
+        p.edgeTexture     = 0.50f;
     } else {
         // Flat white: smooth hard-sized bristol. Ink sits on top as a bead,
         // pools, and dries slowly with a darker rim.
@@ -216,7 +229,11 @@ static inline SplatSurfaceParams SplatDefaultSurface(int kind)
         p.settle          = 0.06f;
         p.granulation     = 0.3f;
         p.moistureEvap    = 0.40f;
+        p.mottle          = 0.75f;
+        p.edgeTexture     = 0.50f;
     }
+    p.pad0 = 0.0f;
+    p.pad1 = 0.0f;
     return p;
 }
 

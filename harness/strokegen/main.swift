@@ -15,14 +15,14 @@ final class DabWriter {
     func f32(_ v: Float) { var x = v.bitPattern.littleEndian; withUnsafeBytes(of: &x) { data.append(contentsOf: $0) } }
     func header(width: Int, height: Int) {
         data.append(contentsOf: Array("SPLD".utf8))
-        i32(2); i32(Int32(width)); i32(Int32(height))
+        i32(3); i32(Int32(width)); i32(Int32(height))
     }
-    func frame(time: Float, flags: Int32, tool: BrushConfig, water: Float, color: SIMD3<Float>, snapshot: Int32, dabs: [Dab]) {
+    func frame(time: Float, flags: Int32, spec: StrokeSpec, surface: Int32, snapshot: Int32, dabs: [Dab]) {
         i32(0x454D_5246) // "FRME"
-        f32(time); i32(flags); i32(Int32(tool.kind.rawValue))
-        f32(tool.radius); f32(tool.load); f32(water)
-        f32(color.x); f32(color.y); f32(color.z)
-        i32(snapshot); i32(Int32(dabs.count))
+        f32(time); i32(flags); i32(Int32(spec.tool.rawValue))
+        f32(spec.radius); f32(spec.load); f32(spec.water); f32(spec.presence)
+        f32(spec.color.x); f32(spec.color.y); f32(spec.color.z)
+        i32(surface); i32(snapshot); i32(Int32(dabs.count))
         for d in dabs {
             f32(d.pos.x); f32(d.pos.y); f32(d.dir.x); f32(d.dir.y); f32(d.azimuth.x); f32(d.azimuth.y)
             f32(d.pressure); f32(d.altitude); f32(d.dt); f32(d.ds); f32(d.speed)
@@ -47,6 +47,7 @@ struct StrokeSpec {
     var radius: Float
     var load: Float = 1
     var water: Float = 0
+    var presence: Float = 0.5
     var color: SIMD3<Float> = SIMD3(0, 0, 0)
     var duration: Double
     var path: (Float) -> SIMD2<Float>
@@ -62,6 +63,7 @@ enum Action {
     case wait(Double)
     case snapshot(Int32)
     case dry
+    case surface(Int32)     // change the paper under the existing work
 }
 
 final class Simulator {
@@ -70,21 +72,21 @@ final class Simulator {
     var time: Double = 1000          // arbitrary clock origin
     let frameDt = 1.0 / 120.0
     let sampleDt = 1.0 / 240.0
-    var lastTool = BrushConfig(kind: .pencil, radius: 4, load: 1)
-    var lastColor = SIMD3<Float>(0, 0, 0)
-    var lastWater: Float = 0
+    var lastSpec = StrokeSpec(tool: .pencil, radius: 4, duration: 0, path: { _ in .zero })
     var pendingFlags: Int32 = 0
     var pendingSnap: Int32 = -1
+    var pendingSurface: Int32 = -1
 
     init(width: Int, height: Int) { w.header(width: width, height: height) }
 
     func emitFrame() {
         engine.tick(now: time)
         let dabs = engine.drainDabs()
-        w.frame(time: Float(time - 1000), flags: pendingFlags, tool: lastTool, water: lastWater, color: lastColor,
+        w.frame(time: Float(time - 1000), flags: pendingFlags, spec: lastSpec, surface: pendingSurface,
                 snapshot: pendingSnap, dabs: dabs)
         pendingFlags = 0
         pendingSnap = -1
+        pendingSurface = -1
     }
 
     func forceFor(_ p: Float) -> Float {
@@ -112,16 +114,21 @@ final class Simulator {
                 pendingFlags |= FLAG_DRY
                 time += frameDt
                 emitFrame()
+            case .surface(let kind):
+                pendingSurface = kind
+                time += frameDt
+                emitFrame()
             case .stroke(let s):
-                lastTool = BrushConfig(kind: s.tool, radius: s.radius, load: s.load)
-                lastColor = s.color
-                lastWater = s.water
+                lastSpec = s
+                // As Renderer: an ink brush holds stock ink or clear water.
+                let config = BrushConfig(kind: s.tool, radius: s.radius,
+                                         load: s.tool == .ink ? max(s.load, s.water) : s.load)
                 // Timeline of samples: path time plus an optional pause.
                 let pauseDur = s.pause?.1 ?? 0
                 let total = s.duration + pauseDur
                 var st: Double = 0
                 var nextFrame = time + frameDt
-                engine.begin(sample(s, 0, at: time), config: lastTool)
+                engine.begin(sample(s, 0, at: time), config: config)
                 pendingFlags |= FLAG_BEGIN
                 while st < total {
                     st += sampleDt
@@ -364,13 +371,15 @@ func washScenario() -> [Action] {
 }
 
 // Compact matched swatches for before/after and paper comparisons.
-func mediaSwatch(pencil: Bool, water: Float) -> [Action] {
-    let stroke = StrokeSpec(tool: pencil ? .pencil : .ink, radius: pencil ? 9 : 15,
-                            water: water, color: SIMD3<Float>(0.005, 0.022, 0.09), duration: 0.72,
+func mediaSwatch(pencil: Bool, water: Float, presence: Float = 0.5) -> [Action] {
+    var stroke = StrokeSpec(tool: pencil ? .pencil : .ink, radius: pencil ? 9 : 15,
+                            water: water, color: pencil ? color(13, 14, 17) : SIMD3<Float>(0.005, 0.022, 0.09),
+                            duration: 0.72,
                             path: { t in SIMD2(14 + 270 * t, 43 - 14 * sin(t * 2.4 * .pi) + 7 * sin(t * 4 * .pi)) },
                             pressure: { t in pencil ? 0.04 + 0.96 * t : 0.12 + 0.82 * sin(.pi * t) },
                             altitude: { _ in pencil ? 0.95 : 1.4 }, azimuthAngle: { _ in 2.4 },
                             pause: pencil ? nil : (0.58, 0.35))
+    stroke.presence = presence
     if pencil { return [.stroke(stroke), .snapshot(0)] }
     return [.stroke(stroke), .snapshot(0), .wait(1.5), .snapshot(1), .wait(12), .snapshot(2)]
 }
@@ -409,6 +418,68 @@ func interactScenario() -> [Action] {
     return a
 }
 
+/// Blending with a clean wet brush (load 0, water 100%): left, through wet
+/// strokes; centre, through strokes whose surface water has gone but whose
+/// paper is still damp; right, the same strokes after Dry (fixed).
+func blendScenario() -> [Action] {
+    var a: [Action] = []
+    let sepia = color(92, 52, 22)
+    func strokes(_ x0: Float) -> [Action] {
+        (0..<3).map { i in
+            let y = 70 + Float(i) * 60
+            return .stroke(StrokeSpec(tool: .ink, radius: 12, water: 0.35, color: i == 1 ? ultramarine : sepia,
+                                      duration: 0.35, path: line(SIMD2(x0, y), SIMD2(x0 + 160, y)),
+                                      pressure: bell(0.5, 0.85)))
+        }
+    }
+    func waterBrush(_ x: Float) -> Action {
+        .stroke(StrokeSpec(tool: .ink, radius: 16, load: 0, water: 1, duration: 0.9,
+                           path: wave(SIMD2(x, 40), SIMD2(x + 30, 230), amp: 12, cycles: 1),
+                           pressure: bell(0.5, 0.75)))
+    }
+    a += strokes(440)
+    a.append(.dry)
+    a += strokes(240)
+    a.append(.wait(2.5))
+    a += strokes(40)
+    a.append(.wait(0.3))
+    a.append(waterBrush(100))
+    a.append(waterBrush(300))
+    a.append(waterBrush(500))
+    a.append(.snapshot(0))
+    a.append(.wait(12))
+    a.append(.snapshot(1))
+    return a
+}
+
+/// One set of marks shown on each paper in turn: graphite and coloured
+/// pencil, an ink wash and line, oil paint. The paper changes underneath.
+func paperSwitchScenario() -> [Action] {
+    var a: [Action] = []
+    a.append(.stroke(StrokeSpec(tool: .pencil, radius: 4, color: color(13, 14, 17), duration: 0.8,
+                                path: wave(SIMD2(30, 50), SIMD2(250, 60), amp: 10, cycles: 1.5),
+                                pressure: { t in 0.3 + 0.6 * t }, altitude: { _ in 1.0 })))
+    a.append(.stroke(StrokeSpec(tool: .pencil, radius: 4, color: color(200, 30, 40), duration: 0.8,
+                                path: wave(SIMD2(30, 90), SIMD2(250, 100), amp: 10, cycles: 1.5),
+                                pressure: { t in 0.3 + 0.6 * t }, altitude: { _ in 1.0 })))
+    a.append(.stroke(StrokeSpec(tool: .pencil, radius: 4, color: color(30, 80, 200), duration: 0.8,
+                                path: wave(SIMD2(30, 130), SIMD2(250, 140), amp: 10, cycles: 1.5),
+                                pressure: { t in 0.3 + 0.6 * t }, altitude: { _ in 1.0 })))
+    a.append(.stroke(StrokeSpec(tool: .ink, radius: 22, water: 0.7, color: color(92, 52, 22), duration: 0.9,
+                                path: line(SIMD2(290, 60), SIMD2(560, 80)), pressure: bell(0.5, 0.9))))
+    a.append(.stroke(StrokeSpec(tool: .ink, radius: 10, water: 0.1, color: ultramarine, duration: 0.6,
+                                path: wave(SIMD2(300, 140), SIMD2(560, 130), amp: 14, cycles: 1), pressure: bell(0.4, 0.9))))
+    a.append(.stroke(StrokeSpec(tool: .oil, radius: 26, color: cadYellow, duration: 0.7,
+                                path: line(SIMD2(330, 180), SIMD2(540, 190)), pressure: bell(0.5, 0.8))))
+    a.append(.wait(10))
+    a.append(.snapshot(0))
+    a.append(.surface(1))
+    a.append(.snapshot(1))
+    a.append(.surface(2))
+    a.append(.snapshot(2))
+    return a
+}
+
 func flowScenario() -> [Action] {
     let band = StrokeSpec(tool: .ink, radius: 16, water: 0.95, color: color(209, 151, 69),
                           duration: 0.55, path: line(SIMD2(12, 30), SIMD2(148, 31)),
@@ -423,13 +494,15 @@ func flowScenario() -> [Action] {
 
 let args = CommandLine.arguments
 guard args.count >= 3 else {
-    print("usage: strokegen <ink|wash|pencil|oil|mixed|papertest|swatch|flow> <out.dabs> [pencil|water fraction]")
+    print("usage: strokegen <ink|wash|pencil|oil|mixed|papertest|swatch|flow> <out.dabs> [pencil|water fraction] [presence]")
     exit(1)
 }
 let sim: Simulator
 switch args[1] {
 case "swatch": sim = Simulator(width: 300, height: 90)
 case "flow": sim = Simulator(width: 160, height: 64)
+case "blend": sim = Simulator(width: 640, height: 270)
+case "papers": sim = Simulator(width: 600, height: 230)
 default: sim = Simulator(width: W, height: H)
 }
 switch args[1] {
@@ -441,11 +514,14 @@ case "papertest": sim.run(paperTestScenario())
 case "wash": sim.run(washScenario())
 case "flow": sim.run(flowScenario())
 case "interact": sim.run(interactScenario())
+case "blend": sim.run(blendScenario())
+case "papers": sim.run(paperSwitchScenario())
 case "swatch":
-    guard args.count == 4, args[3] == "pencil" || Float(args[3]).map({ (0...1).contains($0) }) == true else {
+    guard args.count >= 4, args[3] == "pencil" || Float(args[3]).map({ (0...1).contains($0) }) == true else {
         print("swatch needs pencil or water fraction (0...1)"); exit(1)
     }
-    sim.run(mediaSwatch(pencil: args[3] == "pencil", water: Float(args[3]) ?? 0))
+    sim.run(mediaSwatch(pencil: args[3] == "pencil", water: Float(args[3]) ?? 0,
+                        presence: args.count > 4 ? Float(args[4]) ?? 0.5 : 0.5))
 default: print("unknown scenario"); exit(1)
 }
 try sim.w.data.write(to: URL(fileURLWithPath: args[2]))

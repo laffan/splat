@@ -229,6 +229,242 @@ void dryProfile(int surface)
         check(rim > core, "the drying wash leaves a tide mark on Bristol");
 }
 
+// A short horizontal ink stroke at y, dabs every 2 px.
+std::vector<SplatDab> inkLine(float x0, float x1, float y, float pressure)
+{
+    std::vector<SplatDab> dabs;
+    for (float x = x0; x <= x1; x += 2) {
+        auto d = contact(x, y, pressure);
+        d.ds = 2;
+        d.dt = 1.0f / 120;
+        d.speed = 240;
+        dabs.push_back(d);
+    }
+    return dabs;
+}
+
+// The paper is a separate layer: switching it keeps every mark, and
+// switching back restores the identical image.
+void paperSwitch()
+{
+    Engine e;
+    e.init(96, 48, SPLAT_SURFACE_FLAT, 264.0f / 25.4f);
+    e.U.tool.kind = SPLAT_TOOL_PENCIL;
+    e.U.tool.radius = 3;
+    e.U.tool.load = 1;
+    e.U.tool.color = {.004f, .0043f, .0052f, 1};
+    auto pencilDabs = inkLine(8, 88, 12, .7f);
+    e.pencil(pencilDabs);
+    e.U.tool.kind = SPLAT_TOOL_INK;
+    e.U.tool.radius = 8;
+    e.U.tool.water = .4f;
+    e.U.tool.color = {.05f, .1f, .5f, 1};
+    e.inkDeposit(inkLine(8, 88, 34, .7f));
+    for (int i = 0; i < 30; ++i) e.inkSimStep(1.0f / 60);
+    e.dryAll();
+    std::vector<uint8_t> flat, graph, back;
+    e.composite(flat);
+    auto layers = e.stain.d;
+    auto pencilLayer = e.surf.d;
+    e.setSurface(SPLAT_SURFACE_GRAPH);
+    e.composite(graph);
+    e.setSurface(SPLAT_SURFACE_FLAT);
+    e.composite(back);
+    bool kept = true;
+    for (size_t i = 0; i < layers.size(); ++i)
+        kept &= layers[i].x == e.stain.d[i].x && pencilLayer[i].x == e.surf.d[i].x;
+    check(kept, "changing the paper leaves ink and pencil untouched");
+    check(graph != flat, "changing the paper changes the image");
+    check(back == flat, "switching the paper back restores the identical image");
+}
+
+// Transparent export: nothing where nothing was drawn, a glaze keeps its
+// colour over white, and white paint stays opaque.
+void transparentExport()
+{
+    Engine e;
+    e.init(96, 48, SPLAT_SURFACE_WATERCOLOR, 264.0f / 25.4f);
+    std::vector<uint8_t> rgba, view;
+    e.compositeClear(rgba);
+    bool empty = true;
+    for (size_t i = 0; i < rgba.size(); i += 4) empty &= rgba[i + 3] == 0;
+    check(empty, "an empty canvas exports fully transparent");
+
+    e.U.tool.kind = SPLAT_TOOL_INK;
+    e.U.tool.radius = 8;
+    e.U.tool.load = 1;
+    e.U.tool.water = .5f;
+    e.U.tool.color = {.9f, .5f, .02f, 1};
+    e.inkDeposit(inkLine(8, 44, 24, .7f));
+    for (int i = 0; i < 600 && e.inkActive(); ++i) e.inkSimStep(1.0f / 60);
+    e.U.tool.kind = SPLAT_TOOL_OIL;
+    e.U.tool.radius = 10;
+    e.U.tool.color = {.95f, .95f, .94f, 1};
+    e.U.tool.bristles = 16;
+    auto oilDabs = inkLine(58, 88, 24, .8f);
+    e.oilBrushLoad(oilDabs[0], 1);
+    for (auto& d : oilDabs) e.oilDab(d);
+    e.compositeClear(rgba);
+    std::vector<uint8_t> white;
+    e.compositeRGBA(white, true);
+    // Over white, the export reproduces the flat-white composite.
+    int worst = 0;
+    for (size_t i = 0; i < rgba.size(); i += 4)
+        for (int c = 0; c < 3; ++c)
+            worst = std::max(worst, std::abs(int(rgba[i + c]) + 255 - int(rgba[i + 3]) - int(white[i + c])));
+    check(worst <= 1, "the transparent export over white matches the flat-white composite");
+    auto alphaAt = [&](int x, int y) { return int(rgba[(size_t(y) * e.W + x) * 4 + 3]); };
+    check(alphaAt(26, 24) > 30 && alphaAt(26, 24) < 250, "ink exports as a partly transparent glaze");
+    check(alphaAt(73, 24) > 240, "white paint exports opaque");
+    std::printf("export alpha: ink %d, white paint %d\n", alphaAt(26, 24), alphaAt(73, 24));
+}
+
+// Pencil takes the tool colour; graphite stays neutral.
+void pencilColour()
+{
+    auto core = [](float3 colour) {
+        Engine e;
+        e.init(96, 40, SPLAT_SURFACE_FLAT, 264.0f / 25.4f);
+        e.U.tool.kind = SPLAT_TOOL_PENCIL;
+        e.U.tool.radius = 4;
+        e.U.tool.load = 1;
+        e.U.tool.color = splat::f4(colour, 1);
+        e.pencil(inkLine(10, 85, 20, .9f));
+        std::vector<uint8_t> img;
+        e.composite(img);
+        double sum[3]{};
+        for (int x = 20; x < 76; ++x)
+            for (int c = 0; c < 3; ++c) sum[c] += img[(20 * e.W + x) * 3 + c] / 56.0;
+        return splat::f3(float(sum[0]), float(sum[1]), float(sum[2]));
+    };
+    float3 red = core(splat::f3(.75f, .03f, .02f)), graphite = core(splat::f3(.004f, .0043f, .0052f));
+    std::printf("pencil core sRGB: red %.0f %.0f %.0f, graphite %.0f %.0f %.0f\n",
+                red.x, red.y, red.z, graphite.x, graphite.y, graphite.z);
+    check(red.x > red.y + 60 && red.x > red.z + 60, "a red pencil lays red");
+    check(std::abs(graphite.x - graphite.z) < 12 && graphite.y < 60, "graphite stays dark and neutral");
+}
+
+// Brush presence: the hairs leave lines along the stroke. Measured as the
+// spread of dried density across the stroke after smoothing along it.
+double hairLines(float presence, float water)
+{
+    Engine e;
+    e.init(120, 48, SPLAT_SURFACE_FLAT, 264.0f / 25.4f);
+    e.U.tool.kind = SPLAT_TOOL_INK;
+    e.U.tool.radius = 14;
+    e.U.tool.load = 1;
+    e.U.tool.water = water;
+    e.U.tool.presence = presence;
+    e.U.tool.color = {.05f, .1f, .4f, 1};
+    e.inkDeposit(inkLine(10, 110, 24, .8f));
+    for (int i = 0; i < 1800 && e.inkActive(); ++i) e.inkSimStep(1.0f / 60);
+    e.dryAll();
+    // Mean density per row over the middle of the stroke, then the mean
+    // absolute second difference across rows (line contrast), relative.
+    double row[48]{};
+    for (int y = 0; y < 48; ++y)
+        for (int x = 30; x < 90; ++x) row[y] += e.stain.read(x, y).x / 60;
+    double lines = 0, level = 0;
+    for (int y = 16; y < 32; ++y) {
+        lines += std::abs(row[y - 1] - 2 * row[y] + row[y + 1]);
+        level += row[y];
+    }
+    return lines / level;
+}
+
+// A clean wet brush (no ink, all water) through a wet stroke carries its
+// colour along; through a dried stroke it changes nothing.
+void waterBlend()
+{
+    for (bool dried : {false, true}) {
+        Engine e;
+        e.init(80, 96, SPLAT_SURFACE_FLAT, 264.0f / 25.4f);
+        e.U.tool.kind = SPLAT_TOOL_INK;
+        e.U.tool.radius = 10;
+        e.U.tool.load = 1;
+        e.U.tool.water = .3f;
+        e.U.tool.color = {.05f, .1f, .5f, 1};
+        e.inkDeposit(inkLine(10, 70, 30, .8f), 0);
+        for (int i = 0; i < 12; ++i) e.inkSimStep(1.0f / 60);
+        if (dried) e.dryAll();
+        double before = 0;
+        for (size_t i = 0; i < e.ink.d.size(); ++i) before += e.ink.d[i].x + e.stain.d[i].x;
+        auto oldStain = e.stain.d;
+        // The water brush, top to bottom across the stroke.
+        e.U.tool.load = 0;
+        e.U.tool.water = 1;
+        e.U.tool.radius = 12;
+        std::vector<SplatDab> down;
+        for (float y = 8; y <= 88; y += 3) {
+            auto d = contact(40, y, .7f);
+            d.dir = {0, 1};
+            d.ds = 3;
+            d.dt = 1.0f / 120;
+            d.speed = 360;
+            d.reservoir = 1;
+            down.push_back(d);
+        }
+        e.oilBrushLoad(down[0], 0, SPLAT_EXCHANGE_INK);
+        for (auto& d : down) {
+            e.inkDeposit({d}, .1);
+            e.brushDab(d, SPLAT_EXCHANGE_INK, .1);
+        }
+        for (int i = 0; i < 1800 && e.inkActive(); ++i) e.inkSimStep(1.0f / 60);
+        double after = 0, carried = 0;
+        bool fixed = true;
+        for (int y = 0; y < e.H; ++y) for (int x = 0; x < e.W; ++x) {
+            size_t i = size_t(y) * e.W + x;
+            double m = e.ink.d[i].x + e.stain.d[i].x;
+            after += m;
+            if (y > 45) carried += m;
+            fixed &= e.stain.d[i].x == oldStain[i].x;
+        }
+        if (dried) {
+            check(fixed, "a water brush leaves dried ink fixed");
+        } else {
+            std::printf("water brush: %.1f%% of the stroke's pigment carried below it, %.2f%% change in total\n",
+                        carried / before * 100, (after - before) / before * 100);
+            check(carried > .02 * before, "a clean wet brush carries wet ink along its path");
+            // The brush tip keeps some colour and the belly flushes it.
+            check(after < before * 1.001 && after > before * .85, "blending neither creates pigment nor loses most of it");
+        }
+    }
+}
+
+// Uneven sizing: a dried wash varies more at a few millimetres than the
+// same wash on evenly sized paper.
+void mottling()
+{
+    double spread[2]{};
+    for (int k = 0; k < 2; ++k) {
+        Engine e;
+        e.init(160, 64, SPLAT_SURFACE_FLAT, 264.0f / 25.4f);
+        if (k == 0) e.U.surface.mottle = 0;
+        e.U.tool.kind = SPLAT_TOOL_INK;
+        e.U.tool.radius = 22;
+        e.U.tool.load = 1;
+        e.U.tool.water = .6f;
+        e.U.tool.color = {.05f, .1f, .4f, 1};
+        e.inkDeposit(inkLine(10, 150, 32, .9f));
+        for (int i = 0; i < 2400 && e.inkActive(); ++i) e.inkSimStep(1.0f / 60);
+        e.dryAll();
+        // 8 x 8 block means inside the stroke.
+        std::vector<double> blocks;
+        for (int by = 24; by + 8 <= 40; by += 8)
+            for (int bx = 24; bx + 8 <= 136; bx += 8) {
+                double m = 0;
+                for (int y = by; y < by + 8; ++y) for (int x = bx; x < bx + 8; ++x) m += e.stain.read(x, y).x / 64;
+                blocks.push_back(m);
+            }
+        double mean = 0, var = 0;
+        for (double b : blocks) mean += b / blocks.size();
+        for (double b : blocks) var += (b - mean) * (b - mean) / blocks.size();
+        spread[k] = std::sqrt(var) / mean;
+    }
+    std::printf("dried wash, millimetre-scale variation: %.3f even sizing, %.3f uneven\n", spread[0], spread[1]);
+    check(spread[1] > spread[0] * 1.3, "uneven sizing mottles a drying wash");
+}
+
 } // namespace
 
 int main()
@@ -264,5 +500,16 @@ int main()
     check(std::abs(dropped.filmLifetime - wash[0].filmLifetime) < .1 * wash[0].filmLifetime,
           "intermittent dropped frames preserve drying time within ten percent");
     inkSpot(SPLAT_SURFACE_WATERCOLOR, .8f, .9f, 1.0f / 60, false, true);
+
+    paperSwitch();
+    transparentExport();
+    pencilColour();
+    double smooth = hairLines(0, .3f), marked = hairLines(1, .3f), washed = hairLines(1, 1);
+    std::printf("hair lines across the stroke: presence 0 %.4f, presence 1 %.4f, presence 1 in a wash %.4f\n",
+                smooth, marked, washed);
+    check(marked > smooth * 2, "brush presence leaves lines along the stroke");
+    check(washed < marked, "more water softens the hair lines");
+    waterBlend();
+    mottling();
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

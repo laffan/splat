@@ -12,6 +12,7 @@
 		4E551943381EE753AFD9A99A /* CanvasView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 624329FAC2E21455963B6E81 /* CanvasView.swift */; };
 		808166C5BAB9450FD4D8EF6C /* StrokeEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2058E1A942335CEAFFB3935C /* StrokeEngine.swift */; };
 		BBAA600C09D89025293D56CB /* CanvasTiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCA4BA2DB6B4D53EE5CA50B6 /* CanvasTiles.swift */; };
+		1E0A7C5D9B3F4E2A8C6D0F11 /* ImageExport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F1B8D6EAC404F3B9D7E1A22 /* ImageExport.swift */; };
 		8E895CC59FACF7453A167102 /* FrameMetrics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 74144431040E3321DCCF5CCF /* FrameMetrics.swift */; };
 		B6E43FAA3ED6AC93D2E7D04B /* Renderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 24B9228D2791A03BBB08A3BA /* Renderer.swift */; };
 		A7E195D21058EE6BD8FA46DA /* Kernels.metal in Sources */ = {isa = PBXBuildFile; fileRef = 7835597F8ACC46E1082F43E0 /* Kernels.metal */; };
@@ -23,6 +24,7 @@
 		624329FAC2E21455963B6E81 /* CanvasView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "CanvasView.swift"; sourceTree = "<group>"; };
 		2058E1A942335CEAFFB3935C /* StrokeEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "StrokeEngine.swift"; sourceTree = "<group>"; };
 		DCA4BA2DB6B4D53EE5CA50B6 /* CanvasTiles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "CanvasTiles.swift"; sourceTree = "<group>"; };
+		2F1B8D6EAC404F3B9D7E1A22 /* ImageExport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ImageExport.swift"; sourceTree = "<group>"; };
 		74144431040E3321DCCF5CCF /* FrameMetrics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "FrameMetrics.swift"; sourceTree = "<group>"; };
 		24B9228D2791A03BBB08A3BA /* Renderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Renderer.swift"; sourceTree = "<group>"; };
 		F902DAB156B6ABF2E1450A78 /* Splat-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "Splat-Bridging-Header.h"; sourceTree = "<group>"; };
@@ -85,6 +87,7 @@
 			children = (
 				2058E1A942335CEAFFB3935C /* StrokeEngine.swift */,
 				DCA4BA2DB6B4D53EE5CA50B6 /* CanvasTiles.swift */,
+				2F1B8D6EAC404F3B9D7E1A22 /* ImageExport.swift */,
 				74144431040E3321DCCF5CCF /* FrameMetrics.swift */,
 				24B9228D2791A03BBB08A3BA /* Renderer.swift */,
 				F902DAB156B6ABF2E1450A78 /* Splat-Bridging-Header.h */,
@@ -176,6 +179,7 @@
 				4E551943381EE753AFD9A99A /* CanvasView.swift in Sources */,
 				808166C5BAB9450FD4D8EF6C /* StrokeEngine.swift in Sources */,
 				BBAA600C09D89025293D56CB /* CanvasTiles.swift in Sources */,
+				1E0A7C5D9B3F4E2A8C6D0F11 /* ImageExport.swift in Sources */,
 				8E895CC59FACF7453A167102 /* FrameMetrics.swift in Sources */,
 				B6E43FAA3ED6AC93D2E7D04B /* Renderer.swift in Sources */,
 				A7E195D21058EE6BD8FA46DA /* Kernels.metal in Sources */,

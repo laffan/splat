@@ -52,7 +52,7 @@ int main(int argc, char** argv)
     Reader r{buf};
     if (memcmp(buf.data(), "SPLD", 4) != 0) { fprintf(stderr, "bad magic\n"); return 1; }
     r.o = 4;
-    r.i32();
+    if (r.i32() != 3) { fprintf(stderr, "dab stream version 3 expected; rerun strokegen\n"); return 1; }
     int W = r.i32(), H = r.i32();
 
     Engine e;
@@ -60,15 +60,17 @@ int main(int argc, char** argv)
 
     int frames = 0;
     std::vector<SplatDab> dabs;
-    bool inkCarriesPaint = false;
+    bool inkMixes = false;
+    std::vector<uint8_t> strokeOrigin;   // tiles wet or damp when the ink stroke began
     while (r.more()) {
         int32_t tag = r.i32();
         if (tag != 0x454D5246) { fprintf(stderr, "bad frame tag\n"); return 1; }
         double time = r.f32();
         int32_t flags = r.i32();
         int32_t tool = r.i32();
-        float radius = r.f32(), load = r.f32(), water = r.f32();
+        float radius = r.f32(), load = r.f32(), water = r.f32(), presence = r.f32();
         float cr = r.f32(), cg = r.f32(), cb = r.f32();
+        int32_t surfaceChange = r.i32();
         int32_t snap = r.i32();
         int32_t count = r.i32();
         dabs.resize(size_t(count));
@@ -86,25 +88,32 @@ int main(int argc, char** argv)
         e.U.tool.radius = radius;
         e.U.tool.load = load;
         e.U.tool.water = water;
+        e.U.tool.presence = presence;
         e.U.tool.color = simd_float4{cr, cg, cb, 1.0f};
         e.U.tool.bristles = std::max(16.0f, std::min(radius * 0.5f, 80.0f));
 
         if (flags & 4) e.dryAll();
+        if (surfaceChange >= 0) e.setSurface(surfaceChange);
 
         if (tool == SPLAT_TOOL_PENCIL) {
             e.pencil(dabs);
         } else if (tool == SPLAT_TOOL_INK) {
-            if ((flags & 1) && !dabs.empty()) e.oilBrushLoad(dabs[0], 0.0f);
-            // Once the ink brush meets wet paint it drags it for the rest of
-            // the stroke (as Renderer).
-            if (flags & 1) inkCarriesPaint = false;
-            for (const SplatDab& d : dabs) {
-                Rect r = e.dabRect({d}, radius * 1.42f + 3.0f);
-                for (int y = r.y0; y < r.y1 && !inkCarriesPaint; y += 2)
-                    for (int x = r.x0; x < r.x1 && !inkCarriesPaint; x += 2) inkCarriesPaint = e.oil.read(x, y).w > 0.0f;
-                if (inkCarriesPaint) e.brushDab(d, SPLAT_EXCHANGE_INK, time);
+            // As Renderer: the brush lays its own ink, and once it reaches
+            // ink or paint that was there when the stroke began, its tip
+            // mixes with wet ink and drags paint for the rest of the stroke.
+            if ((flags & 1) && !dabs.empty()) {
+                e.oilBrushLoad(dabs[0], load, SPLAT_EXCHANGE_INK);
+                inkMixes = false;
+                strokeOrigin = e.trackedWithHalo(time);
             }
             e.inkDeposit(dabs, time);
+            for (const SplatDab& d : dabs) {
+                Rect r = e.dabRect({d}, radius * 1.42f + 3.0f);
+                for (int y = r.y0; y < r.y1 && !inkMixes; y += 2)
+                    for (int x = r.x0; x < r.x1 && !inkMixes; x += 2)
+                        inkMixes = e.oil.read(x, y).w > 0.0f || strokeOrigin[size_t(e.tileOf(x, y))];
+                if (inkMixes) e.brushDab(d, SPLAT_EXCHANGE_INK, time);
+            }
         } else if (tool == SPLAT_TOOL_OIL) {
             if ((flags & 1) && !dabs.empty()) e.oilBrushLoad(dabs[0], load);
             for (const SplatDab& d : dabs) e.oilDab(d, time);
@@ -128,6 +137,15 @@ int main(int argc, char** argv)
             std::string path = prefix + "_" + std::to_string(snap) + ".ppm";
             writePPM(path, W, H, rgb);
             fprintf(stderr, "frame %d: wrote %s\n", frames, path.c_str());
+            if (getenv("SPLAT_EXPORT")) {
+                std::vector<uint8_t> rgba;
+                e.compositeClear(rgba);
+                std::string pam = prefix + "_" + std::to_string(snap) + "_clear.pam";
+                FILE* f = fopen(pam.c_str(), "wb");
+                fprintf(f, "P7\nWIDTH %d\nHEIGHT %d\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n", W, H);
+                fwrite(rgba.data(), 1, rgba.size(), f);
+                fclose(f);
+            }
         }
     }
     if (e.oldSolverTiles > 0)

@@ -198,6 +198,13 @@ final class InkScheduler {
         return hit
     }
 
+    /// Tiles holding wet ink or damp fibres right now (with a one-tile
+    /// halo), e.g. what was on the canvas before a stroke began.
+    func snapshotTracked(into set: inout TileSet) {
+        set.clear()
+        for t in tracked.indices { grid.addHalo(around: t, to: &set) }
+    }
+
     /// New ink (or a brush moving wet ink) touched this tile.
     func markFresh(_ tile: Int, now: Double) {
         freshUntil[tile] = now + Self.freshSeconds

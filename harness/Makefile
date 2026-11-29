@@ -13,7 +13,7 @@ SHADERS  := ../Splat/Shaders
 CXXFLAGS := -std=c++17 -O2 -fopenmp -DSPLAT_HARNESS -flax-vector-conversions=none \
             -Wall -Wextra -Wno-unused-parameter -I. -I$(SHADERS)
 BUILD    := build
-SCENARIOS := ink wash pencil oil mixed
+SCENARIOS := ink wash pencil oil mixed interact blend
 SURFACES  := 0 1 2
 
 .PHONY: all check test run clean
@@ -37,8 +37,8 @@ check:
 $(BUILD)/media_test: media_test.cpp engine.cpp engine.h $(SHADERS)/SplatCore.h $(SHADERS)/SplatCompat.h $(SHADERS)/SplatTypes.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) media_test.cpp engine.cpp -o $@
 
-$(BUILD)/stroke_test: stroke_test/main.swift ../Splat/Engine/StrokeEngine.swift ../Splat/Engine/CanvasTiles.swift | $(BUILD)
-	$(SWIFTC) -O ../Splat/Engine/StrokeEngine.swift ../Splat/Engine/CanvasTiles.swift stroke_test/main.swift -o $@
+$(BUILD)/stroke_test: stroke_test/main.swift ../Splat/Engine/StrokeEngine.swift ../Splat/Engine/CanvasTiles.swift ../Splat/Engine/ImageExport.swift | $(BUILD)
+	$(SWIFTC) -O ../Splat/Engine/StrokeEngine.swift ../Splat/Engine/CanvasTiles.swift ../Splat/Engine/ImageExport.swift stroke_test/main.swift -o $@
 
 test: $(BUILD)/media_test $(BUILD)/stroke_test
 	$(BUILD)/stroke_test

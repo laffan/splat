@@ -11,15 +11,17 @@
 //
 // Model overview
 // --------------
-//   base     dry reflectance beneath the wet paint (paper + anything that
-//            has been covered by paint, or dried paint itself)
+//   paper    relief, absorbency and albedo of the chosen surface; it can
+//            be swapped under the other layers at any time
+//   base     dry reflectance beneath the wet paint as it would look on white
+//            paper, plus how much of the paper still shows through (rgb, a)
 //   oil      wet paint layer: colour + volume (thickness), opaque by volume
 //   stain    ink pigment deposited in/on the surface, a transparent glaze
 //            (Beer-Lambert optical density per RGB channel) on top of paint
 //   ink      surface water: depth + suspended pigment density; flows as a
 //            thin film over the paper relief, soaks in, evaporates
 //   moisture water held by the paper fibres
-//   graphite graphite amount + burnish (compressed tooth), on top of all
+//   pencil   amount + burnish (compressed tooth) + colour, on top of all
 //
 // Paint colours mix with a Kubelka-Munk model in the spectral domain
 // (method and data from spectral.js by Ronald van Wijnen, MIT licence, see
@@ -54,7 +56,7 @@ SPL_CONSTANT float OIL_REFILL   = 0.35f;   // belly -> contact layer refill rate
 SPL_CONSTANT float OIL_VTARGET  = 0.85f;   // contact-layer volume of a full brush
 SPL_CONSTANT float OIL_VMAX     = 3.0f;    // thickest paint a pixel can hold
 SPL_CONSTANT float OIL_HIDING   = 13.0f;   // opacity per unit volume
-SPL_CONSTANT float OIL_RELIEF   = 2.4f;    // paint volume -> pixels, for shading
+SPL_CONSTANT float OIL_RELIEF   = 1.7f;    // paint volume -> pixels, for shading
 
 // Graphite.
 SPL_CONSTANT float GRAPHITE_RATE = 2.35f;   // deposit per pass at full contact
@@ -286,8 +288,23 @@ SPL_INLINE float3 kmMix(float3 c1, float v1, float3 c2, float v2)
 struct PaperSample {
     float  height;   // normalised relief 0..1, mean ~0.5
     float  absorb;   // local absorbency multiplier ~1
-    float3 albedo;   // linear reflectance
+    float  shade;    // albedo darkening from fibres and sizing, 0..~0.05
+    float  line;     // printed rule coverage 0..1
 };
+
+SPL_INLINE float3 paperWhite(int kind)
+{
+    if (kind == SPLAT_SURFACE_GRAPH) return srgbToLinear(f3(0.984f, 0.984f, 0.976f));
+    if (kind == SPLAT_SURFACE_WATERCOLOR) return srgbToLinear(f3(0.965f, 0.950f, 0.912f));
+    return srgbToLinear(f3(0.976f, 0.976f, 0.966f));
+}
+
+// Linear reflectance of the bare paper from the stored shade and rule.
+SPL_INLINE float3 paperAlbedo(int kind, float shade, float line)
+{
+    float3 rule = srgbToLinear(f3(0.56f, 0.74f, 0.88f));
+    return lerp(paperWhite(kind) * (1.0f - shade), rule, line);
+}
 
 // Raised paper fibres: short tapered segments scattered over a cell grid,
 // biased towards the machine direction (horizontal).
@@ -328,8 +345,8 @@ SPL_INLINE PaperSample paperFlat(float2 p, float mm)
     PaperSample s;
     s.height = saturate(0.5f + 0.80f * g1 + 0.45f * g2 + 0.12f * g3);
     s.absorb = 1.0f + 0.25f * g3;
-    float3 white = srgbToLinear(f3(0.976f, 0.976f, 0.966f));
-    s.albedo = white * (1.0f - 0.015f * g2);
+    s.shade = 0.015f * g2;
+    s.line = 0.0f;
     return s;
 }
 
@@ -351,10 +368,8 @@ SPL_INLINE PaperSample paperGraph(float2 p, float mm)
     float lx = 1.0f - smoothstep(halfWidth - 0.55f, halfWidth + 0.55f, gp.x);
     float ly = 1.0f - smoothstep(halfWidth - 0.55f, halfWidth + 0.55f, gp.y);
     float line = max(lx, ly) * (0.80f + 0.25f * gl);
-
-    float3 white = srgbToLinear(f3(0.984f, 0.984f, 0.976f));
-    float3 rule  = srgbToLinear(f3(0.56f, 0.74f, 0.88f));
-    s.albedo = lerp(white * (1.0f - 0.02f * fib), rule, saturate(line) * 0.85f);
+    s.shade = 0.02f * fib;
+    s.line = saturate(line) * 0.85f;
     return s;
 }
 
@@ -375,9 +390,18 @@ SPL_INLINE PaperSample paperWatercolor(float2 p, float mm)
             + 0.20f * dome2 + 0.30f * g2 + 0.16f * g1;
     s.height = saturate(h);
     s.absorb = 0.88f + 0.65f * big + 0.55f * (0.5f - h) + 0.30f * g2;
-    float3 white = srgbToLinear(f3(0.965f, 0.950f, 0.912f));
-    s.albedo = white * (1.0f - 0.022f * g2 - 0.01f * big);
+    s.shade = 0.022f * g2 + 0.01f * big;
+    s.line = 0.0f;
     return s;
+}
+
+// Uneven sizing (-1..1): blotches a few millimetres across where the paper
+// takes water and pigment a little differently.
+SPL_INLINE float paperSizing(int kind, float2 p, float mm)
+{
+    float scale = kind == SPLAT_SURFACE_WATERCOLOR ? 3.2f : (kind == SPLAT_SURFACE_GRAPH ? 1.8f : 2.6f);
+    float n = fbm(p / (scale * mm), 3, 131U) + 0.35f * fbm(p / (0.7f * mm), 2, 137U);
+    return clamp(n * 2.2f, -1.0f, 1.0f);
 }
 
 SPL_INLINE PaperSample paperSample(int kind, float2 p, float mm)
@@ -392,6 +416,31 @@ SPL_INLINE PaperSample paperSample(int kind, float2 p, float mm)
 // ---------------------------------------------------------------------------
 
 SPL_INLINE float3 graphiteColor() { return f3(0.0040f, 0.0043f, 0.0052f); }
+
+// Pencil colour is kept as optical density so overlapping colours mix
+// (an amount-weighted mean of densities, i.e. a geometric mean of colours).
+SPL_INLINE float3 leadDensity(float3 c)
+{
+    float3 cc = clamp(c, float3(0.003f), float3(1.0f));
+    return -log(cc);
+}
+
+SPL_INLINE float3 leadColor(float3 density) { return exp(-max(density, float3(0.0f))); }
+
+// Density of the pencil laid at a point after `added` more of colour
+// density `d` joins `before` of colour density `old`.
+SPL_INLINE float3 leadMix(float3 old, float before, float3 d, float added)
+{
+    float total = max(before, 0.0f) + max(added, 0.0f);
+    if (total <= 1e-6f) return d;
+    return (old * max(before, 0.0f) + d * max(added, 0.0f)) / total;
+}
+
+// Burnished sheen belongs to graphite, not to coloured wax leads.
+SPL_INLINE float leadSheen(float3 density)
+{
+    return saturate((min(density.x, min(density.y, density.z)) - 2.0f) / 2.5f);
+}
 
 SPL_INLINE float graphiteCoverage(float g)
 {
@@ -435,9 +484,45 @@ SPL_INLINE float inkTerrain(float paperH, float dryH, float oilV, SplatSurfacePa
 SPL_INLINE float inkWaterMultiplier(float wash) { return 0.52f + 2.65f * wash; }
 SPL_INLINE float inkPigmentLoad(float wash) { return 0.075f + 0.925f * sq(1.0f - wash); }
 
+// Liquid a brush carries (0..1): stock ink or clear water, whichever the
+// sliders ask for more of. Load sets how much of that liquid is ink.
+SPL_INLINE float inkLiquid(SplatToolParams T) { return max(saturate(T.load), saturate(T.water)); }
+SPL_INLINE float inkStockShare(SplatToolParams T)
+{
+    float l = inkLiquid(T);
+    return l > 1e-4f ? saturate(T.load) / l : 0.0f;
+}
+
+// Pigment per unit of water in the brush's own mixture (density units).
+SPL_INLINE float3 inkLoadConcentration(SplatToolParams T)
+{
+    float wash = saturate(T.water);
+    return inkDensity(T.color.xyz) * (inkPigmentLoad(wash) * inkStockShare(T) / inkWaterMultiplier(wash));
+}
+
+// Smooth random value along one dimension (0..1), for hair patterns.
+SPL_INLINE float noise1(float t, uint seed)
+{
+    float i = floor(t);
+    float f = t - i;
+    float a = h01(hashU(uint(int(i) + 4096) * 747796405U + seed));
+    float b = h01(hashU(uint(int(i) + 4097) * 747796405U + seed));
+    return mix(a, b, f * f * (3.0f - 2.0f * f));
+}
+
+// Hairs across a round brush (`across` -1..1): bundles of a few hairs plus
+// single hair lines. Constant along the stroke, so marks run with it.
+SPL_INLINE float inkHairs(float across, float seed, float radius)
+{
+    float t = (0.5f + 0.5f * across) * (5.0f + 0.28f * radius);
+    uint s = uint(seed * 65535.0f);
+    return 0.62f * noise1(t, s) + 0.38f * noise1(t * 2.7f + 31.0f, s + 977U);
+}
+
 struct InkDeposit {
     float water;
-    float pigment;  // stock ink transferred at this brush colour
+    float pigment;  // stock ink transferred into the water, at this brush colour
+    float stain;    // stock ink pressed straight into the paper by the hairs
 };
 
 // Water and pigment a single ink-brush dab adds at canvas point x.
@@ -448,19 +533,23 @@ SPL_INLINE InkDeposit inkBrushDeposit(float2 x, SplatDab d, SplatToolParams T,
     InkDeposit out;
     out.water = 0.0f;
     out.pigment = 0.0f;
+    out.stain = 0.0f;
 
     float p = saturate(d.pressure);
     float wash = saturate(T.water);
-    float charge = sqrt(saturate(d.reservoir)) * T.load;
+    float charge = sqrt(saturate(d.reservoir)) * inkLiquid(T);
     if (charge <= 0.0f) return out;
 
     // A pointed nib flexes under pressure, with the belly trailing the tip.
+    // At its margin the hairs reach a little further onto the paper's high
+    // points, so the edge follows the grain instead of a perfect curve.
     float r = max(T.radius * (0.07f + 0.93f * p * (0.75f + 0.25f * p)), 0.8f);
     float2 rel = x - d.pos;
     float drag = saturate(d.speed / 900.0f);
     float along = (dot(rel, d.dir) / r + 0.20f * drag) / (1.0f + 0.30f * drag);
     float across = (rel.y * d.dir.x - rel.x * d.dir.y) / r;
-    float q = along * along + across * across;
+    float reach = 1.0f + S.edgeTexture * 0.6f * (paperH - 0.5f);
+    float q = (along * along + across * across) / (reach * reach);
     if (q >= 1.0f) return out;
     float prof = sqrt(1.0f - q);
 
@@ -482,16 +571,44 @@ SPL_INLINE InkDeposit inkBrushDeposit(float2 x, SplatDab d, SplatToolParams T,
     float dwell = (7.0f + 23.0f * p) * d.dt;
     float room = saturate(1.0f - existing / (INK_HCAP * (0.48f + wash)));
     float transfer = (travel + dwell) * charge * prof * mask;
+
+    // Brush presence: hairs carry unequal amounts of ink and press some of
+    // it straight into the paper, so the stroke keeps lines running along
+    // it after the water levels out. Less water, stronger lines.
+    float presence = saturate(T.presence);
+    float hair = inkHairs(across, d.seed, T.radius) - 0.5f;
+    float lines = presence * (1.0f - 0.65f * wash);
+
     // Water comes from the belly and fills hollows. Some stock ink stays
     // concentrated along the bristle bundles as fresh water runs past it.
     float hollow = S.tooth * (0.5f - paperH);
-    float belly = 1.0f + wash * (0.25f * hollow - 0.28f * along);
-    float pigment = inkPigmentLoad(wash) * (1.0f + wash * (0.64f * (bundle - 0.5f) + 0.24f * along));
+    float belly = 1.0f + wash * (0.25f * hollow - 0.28f * along) + 0.35f * lines * hair;
+    float pigment = inkPigmentLoad(wash) * inkStockShare(T)
+                  * (1.0f + wash * (0.64f * (bundle - 0.5f) + 0.24f * along))
+                  * max(1.0f + 1.9f * lines * hair, 0.0f);
     out.water = transfer * inkWaterMultiplier(wash) * belly * room;
     // A full pool resists additional volume. Loaded hairs can still release
     // concentrated pigment directly into that water without raising the bead.
-    out.pigment = transfer * pigment * mix(0.65f, 1.0f, room);
+    float laid = transfer * pigment * mix(0.65f, 1.0f, room);
+    // Hairs touching the paper (not riding on a deep pool) stain it directly.
+    float pressed = lines * (0.30f + 0.25f * p) * smoothstep(-0.15f, 0.25f, hair) * room;
+    out.stain = laid * pressed;
+    out.pigment = laid - out.stain;
     return out;
+}
+
+// Where an ink brush touches at canvas point x: the nib profile of
+// inkBrushDeposit (0..1), used for mixing with wet ink and dragging paint.
+SPL_INLINE float inkBrushContact(float2 x, SplatDab d, SplatToolParams T)
+{
+    float p = saturate(d.pressure);
+    float r = max(T.radius * (0.07f + 0.93f * p * (0.75f + 0.25f * p)), 0.8f);
+    float2 rel = x - d.pos;
+    float drag = saturate(d.speed / 900.0f);
+    float along = (dot(rel, d.dir) / r + 0.20f * drag) / (1.0f + 0.30f * drag);
+    float across = (rel.y * d.dir.x - rel.x * d.dir.y) / r;
+    float q = along * along + across * across;
+    return q >= 1.0f ? 0.0f : sqrt(1.0f - q);
 }
 
 // ---------------------------------------------------------------------------
@@ -527,6 +644,7 @@ struct InkFine {
     float  dt;     // seconds this cell advances in this pass, 0 = wall
     float  m;      // fibre moisture (coarse field, bilinear)
     float  pore;   // absorbency after sealing by paint and graphite
+    float  grain;  // paper relief 0..1 (fibres and tooth)
     float2 u;      // coarse velocity at this pixel, px / s
 };
 
@@ -540,15 +658,18 @@ SPL_INLINE InkFine inkFineMake(float4 ink, float4 paper, float4 surf, float4 oil
     c.dt = dt;
     c.m = saturate(field.z);
     c.pore = paper.y * (1.0f - surfaceSealing(oil.w, surf.z, surf.x));
+    c.grain = paper.x;
     c.u = field.xy;
     return c;
 }
 
 // Head a dry receiver needs before the meniscus advances onto it. Damp,
-// absorbent fibres lower it.
+// absorbent fibres lower it; fibres and grain catch the meniscus unevenly,
+// which gives the wet edge a fine, irregular texture.
 SPL_INLINE float inkPin(InkFine r, SplatSurfaceParams S)
 {
-    return S.tauDry * (1.0f - 0.90f * r.m) / (0.25f + r.pore);
+    float fibre = max(1.0f + S.edgeTexture * 1.6f * (r.grain - 0.5f), 0.3f);
+    return S.tauDry * (1.0f - 0.90f * r.m) / (0.25f + r.pore) * fibre;
 }
 
 struct InkFlux {
@@ -621,8 +742,11 @@ struct InkLocalOut {
 
 // Absorption, settling, evaporation and dry-out for one cell after the
 // transport fluxes. `shallow` is the shallowest neighbouring film (rim).
+// `sizing` (-1..1) is the paper's uneven sizing at a few millimetres: the
+// film evaporates, soaks in and drops pigment unevenly, so a drying wash
+// mottles instead of fading uniformly.
 SPL_INLINE InkLocalOut inkLocal(float h, float3 p, float shallow, float paperH, float pore, float m,
-                                SplatSurfaceParams S, float dt)
+                                float sizing, SplatSurfaceParams S, float dt)
 {
     InkLocalOut o;
     o.h = max(h, 0.0f);
@@ -630,20 +754,25 @@ SPL_INLINE InkLocalOut inkLocal(float h, float3 p, float shallow, float paperH, 
     o.stainAdd = float3(0.0f);
     o.absorbed = 0.0f;
     if (o.h > 0.0f) {
+        float uneven = S.mottle * clamp(sizing, -1.0f, 1.0f);
         // Pigment travels toward the evaporating meniscus. Some lodges at
-        // this contact line, leaving a tide mark after the bead retreats.
+        // this contact line, leaving a tide mark after the bead retreats;
+        // fibres catch more of it than the gaps between them.
         float rim = saturate((o.h - shallow) / (o.h + 0.015f));
         float space = max(1.0f - m, 0.0f);
-        float absorbed = min(o.h, min(S.capacity * space, S.absorbency * pore * space * dt));
+        float absorbed = min(o.h, min(S.capacity * space,
+                                      S.absorbency * pore * space * dt * max(1.0f + 0.9f * uneven, 0.1f)));
         float valley = saturate(1.0f - paperH);
-        float settle = S.settle * (0.45f + S.granulation * 4.0f * sq(valley))
-                     + S.edgeEvaporation * S.evaporation * 0.85f * rim * rim;
+        float fibre = max(1.0f + S.edgeTexture * 1.2f * (paperH - 0.5f), 0.2f);
+        float settle = S.settle * (0.45f + S.granulation * 4.0f * sq(valley)) * max(1.0f + 1.3f * uneven, 0.1f)
+                     + S.edgeEvaporation * S.evaporation * 0.85f * rim * rim * fibre;
         float trapped = saturate(0.42f * absorbed / o.h + settle * dt / (0.12f + o.h));
         o.stainAdd = o.p * trapped;
         o.p -= o.stainAdd;
         o.absorbed = absorbed;
         o.h -= absorbed;
-        o.h = max(0.0f, o.h - S.evaporation * (1.0f + S.edgeEvaporation * rim) * dt);
+        float evap = S.evaporation * max(1.0f + 1.1f * uneven, 0.2f) * (1.0f + S.edgeEvaporation * rim);
+        o.h = max(0.0f, o.h - evap * dt);
     }
     if (o.h < INK_HMIN) {
         o.stainAdd += o.p;
@@ -866,36 +995,36 @@ struct OilSide {
     float  v;
 };
 
-// Paint, ink and graphite that end up under fresh paint are folded into
+// Paint, ink and pencil that end up under fresh paint are folded into
 // both the base and the wet paint colour, which leaves the composite
-// unchanged at that instant and puts them below the new paint.
+// unchanged at that instant and puts them below the new paint. The base
+// keeps how much paper still shows (its alpha) so the paper can change.
 struct OilBakeOut {
-    float3 base;
+    float4 base;
     float3 oil;
 };
 
-SPL_INLINE OilBakeOut oilBake(float3 base, float3 oilC, float3 inkDens, float g)
+SPL_INLINE OilBakeOut oilBake(float4 base, float3 oilC, float3 inkDens, float g, float3 lead)
 {
     float3 t = exp(-max(inkDens, float3(0.0f)));
     OilBakeOut o;
-    o.base = base * t;
-    o.oil = oilC * t;
     float cg = graphiteCoverage(g);
-    o.base = lerp(o.base, graphiteColor(), cg);
-    o.oil = lerp(o.oil, graphiteColor(), cg);
+    float3 lc = leadColor(lead);
+    o.base = f4(lerp(base.xyz * t, lc, cg), base.w * luminance(t) * (1.0f - cg));
+    o.oil = lerp(oilC * t, lc, cg);
     return o;
 }
 
 // What the brush sees when it lifts paint: the wet paint (already baked
-// with any ink above it) plus a little graphite smeared off the surface.
-SPL_INLINE OilSide oilCanvasForPickup(float3 bakedOil, float oilV, float graphite)
+// with any ink above it) plus a little pencil smeared off the surface.
+SPL_INLINE OilSide oilCanvasForPickup(float3 bakedOil, float oilV, float graphite, float3 lead)
 {
     OilSide s;
     s.c = bakedOil;
     s.v = oilV;
     float gv = max(graphite, 0.0f) * 0.12f;
     if (gv > 0.0f) {
-        s.c = kmMix(s.c, s.v, graphiteColor(), gv);
+        s.c = kmMix(s.c, s.v, leadColor(lead), gv);
         s.v += gv;
     }
     return s;
@@ -978,6 +1107,56 @@ SPL_INLINE InkPair brushInkExchange(float k, float4 canvasInk, float4 brushInk)
     return o;
 }
 
+// Ink brush tip, per brush texel: (pigment, liquid) per unit area, like the
+// canvas ink layer, so the brush and canvas sides of an exchange agree.
+SPL_CONSTANT float INK_BRUSH_VOL    = 1.5f;   // liquid the tip of a full brush holds
+SPL_CONSTANT float INK_BRUSH_MIX    = 0.30f;  // share of the shallower liquid mixed per dab
+SPL_CONSTANT float INK_BRUSH_THIRST = 0.30f;  // surface water a part-empty brush soaks up per dab
+SPL_CONSTANT float INK_BRUSH_FLUSH  = 0.03f;  // tip liquid replaced from the belly per dab
+SPL_CONSTANT float INK_LIFT         = 0.18f;  // settled pigment a clean wet brush lifts per dab
+
+SPL_INLINE float4 inkBrushLoadTexel(SplatToolParams T, float reservoir)
+{
+    float w = INK_BRUSH_VOL * inkLiquid(T) * sqrt(saturate(reservoir));
+    return f4(inkLoadConcentration(T) * w, w);
+}
+
+// Where a wet brush touches wet ink the two liquids mix: pigment moves from
+// the stronger to the weaker. A clean wet brush lifts colour and lays it
+// further along (blending); a loaded brush in its own wet stroke changes
+// little. A brush holding less than its fill also soaks up surface water.
+SPL_INLINE InkPair inkBrushMix(float k, float4 canvasInk, float4 brushInk)
+{
+    float h = max(canvasInk.w, 0.0f);
+    float w = max(brushInk.w, 0.0f);
+    float3 cc = h > 1e-4f ? max(canvasInk.xyz, float3(0.0f)) / h : float3(0.0f);
+    float3 cb = w > 1e-4f ? max(brushInk.xyz, float3(0.0f)) / w : float3(0.0f);
+    float e = saturate(k) * INK_BRUSH_MIX * min(h, w);
+    float thirst = saturate(1.0f - w / INK_BRUSH_VOL);
+    float soak = saturate(k * INK_BRUSH_THIRST * thirst) * h;
+    float3 toBrush = e * (cc - cb) + soak * cc;
+    InkPair o;
+    o.canvas = f4(max(canvasInk.xyz - toBrush, float3(0.0f)), h - soak);
+    o.brush = f4(max(brushInk.xyz + toBrush, float3(0.0f)), w + soak);
+    return o;
+}
+
+// The belly keeps flushing the tip with the brush's own mixture.
+SPL_INLINE float4 inkBrushFlush(float4 brushInk, SplatToolParams T, float reservoir)
+{
+    float f = INK_BRUSH_FLUSH * sqrt(saturate(reservoir)) * inkLiquid(T);
+    return lerp(brushInk, inkBrushLoadTexel(T, reservoir), f);
+}
+
+// Pigment that settled into still-damp fibres can be lifted again by a
+// cleaner, wetter brush; once the paper is dry the stain is fixed.
+SPL_INLINE float3 inkLift(float k, float3 stain, float moisture, float water, SplatToolParams T)
+{
+    if (water <= INK_HWET) return float3(0.0f);
+    float clean = (1.0f - inkStockShare(T)) * saturate(T.water);
+    return max(stain, float3(0.0f)) * saturate(k * INK_LIFT * clean * saturate(moisture));
+}
+
 // Ink pigment worked into wet paint tints it (Beer-Lambert in the paint).
 SPL_INLINE float3 inkTint(float3 paint, float volume, float3 pigment)
 {
@@ -1028,12 +1207,14 @@ SPL_INLINE float4 oilBrushLoadTexel(float2 uv, SplatToolParams T, float seed)
 // ---------------------------------------------------------------------------
 
 struct CompositeIn {
-    float3 base;
+    float4 base;    // rgb = result on white paper, a = paper showing through
+    float3 paper;   // bare paper reflectance (white for a transparent export)
     float3 oilC;
     float  oilV;
     float  dryH;
     float  graphite;
     float  burnish;
+    float3 lead;    // pencil colour density
     float3 stain;
     float3 susp;
     float  water;
@@ -1045,10 +1226,11 @@ struct CompositeIn {
     float  wc; float wl; float wr; float wu; float wd;
 };
 
-SPL_INLINE float3 composite(CompositeIn c, SplatSurfaceParams S, float3 L)
+// Lit linear colour (rgb) and how much of the paper is hidden (a).
+SPL_INLINE float4 composite(CompositeIn c, SplatSurfaceParams S, float3 L)
 {
     // Pigments, bottom to top.
-    float3 col = c.base;
+    float3 col = c.base.xyz + (c.paper - float3(1.0f)) * c.base.w;
     float cov = oilCoverage(c.oilV);
     col = lerp(col, c.oilC, cov);
     float wetness = saturate(c.water * 3.0f);
@@ -1057,19 +1239,22 @@ SPL_INLINE float3 composite(CompositeIn c, SplatSurfaceParams S, float3 L)
     // Damp paper and wet ink look deeper.
     col *= 1.0f - 0.10f * c.moist * (1.0f - cov) - 0.06f * wetness;
     float cg = graphiteCoverage(c.graphite);
-    col = lerp(col, graphiteColor(), cg);
+    col = lerp(col, leadColor(c.lead), cg);
 
-    // Relief lighting from paper grain and paint.
+    // Relief lighting from paper grain and paint. Paint relief is lit more
+    // gently than the paper grain so impasto reads without hard shadows.
+    float paint = saturate((c.oilV + c.dryH) * 2.5f);
     float3 N = normalize(f3(-(c.hr - c.hl) * 0.5f, -(c.hd - c.hu) * 0.5f, 1.0f));
     float diff = dot(N, L) / L.z;
-    float shade = clamp(1.0f + (diff - 1.0f) * 0.85f, 0.45f, 1.6f);
+    float shade = clamp(1.0f + (diff - 1.0f) * mix(0.85f, 0.50f, paint), mix(0.45f, 0.70f, paint),
+                        mix(1.6f, 1.25f, paint));
     col *= shade;
 
     float3 H = normalize(L + f3(0.0f, 0.0f, 1.0f));
     // Wet paint gloss.
-    float paintSpec = pow(max(dot(N, H), 0.0f), 48.0f) * 0.45f * saturate(c.oilV * 4.0f);
+    float paintSpec = pow(max(dot(N, H), 0.0f), 40.0f) * 0.24f * saturate(c.oilV * 4.0f);
     // Burnished graphite sheen.
-    float gSpec = pow(max(dot(N, H), 0.0f), 24.0f) * 0.020f * cg * c.burnish;
+    float gSpec = pow(max(dot(N, H), 0.0f), 24.0f) * 0.020f * cg * c.burnish * leadSheen(c.lead);
     float3 spec = float3(paintSpec + gSpec);
 
     // Water film: glossy highlight where the film curves, plus a faint
@@ -1085,7 +1270,8 @@ SPL_INLINE float3 composite(CompositeIn c, SplatSurfaceParams S, float3 L)
         col *= 1.0f + (wdiff - 1.0f) * 0.35f * wetness;
         spec += float3((ws + 0.04f * rim) * wetness);
     }
-    return col + spec;
+    float hidden = 1.0f - c.base.w * (1.0f - cov) * (1.0f - cg);
+    return f4(col + spec, hidden);
 }
 
 } // namespace splat

@@ -151,4 +151,20 @@ scheduler.reset()
 coarseFlags = Array(repeating: InkScheduler.moist, count: grid.count)
 collect(0, 11.3)
 require(!scheduler.isActive, "reset discards older feedback")
+
+// Ink strokes start mixing once they reach ink that was there before them.
+var origin = TileSet(capacity: grid.count)
+scheduler.markFresh(left, now: 12)
+scheduler.snapshotTracked(into: &origin)
+require(origin.contains(left) && origin.contains(left + 1) && !origin.contains(right),
+        "the pre-stroke snapshot holds wet tiles and their halo only")
+
+// Transparent export: white paper vanishes, a grey glaze keeps its look
+// over white, and opaque white paint stays opaque.
+var px: [UInt8] = [255, 255, 255, 0,  128, 128, 128, 0,  255, 255, 255, 255,  200, 120, 40, 30]
+px.withUnsafeMutableBufferPointer { ImageExport.whiteToAlpha($0.baseAddress!, count: 4) }
+require(px[3] == 0, "untouched paper exports transparent")
+require(px[7] == 127 && Int(px[4]) + 255 - Int(px[7]) == 128, "a glaze over white matches the composite")
+require(px[11] == 255 && px[8] == 255, "white paint stays opaque white")
+require(px[15] == 215 && Int(px[14]) + 255 - Int(px[15]) == 40, "colour is recovered from the darkest channel")
 print("Stroke and tile checks passed")

@@ -61,7 +61,7 @@ void Engine::init(int width, int height, int surfaceKind, float pxPerMM)
     U.surface = SplatDefaultSurface(surfaceKind);
     float3 L = normalize(f3(-0.45f, -0.55f, 0.70f));
     U.light = f4(L, 0.0f);
-    for (Tex4* t : {&paper, &base, &surf, &oil, &ink, &inkNext, &stain}) t->init(W, H);
+    for (Tex4* t : {&paper, &base, &surf, &oil, &ink, &inkNext, &stain, &lead}) t->init(W, H);
     for (Tex4* t : {&cWater, &cPaper, &cField, &cFieldNext}) t->init(CW, CH);
     for (Tex4* t : {&brushA, &brushB, &brushInkA, &brushInkB}) t->init(SPLAT_BRUSH_RES, SPLAT_BRUSH_RES);
     int n = TX * TY;
@@ -71,9 +71,29 @@ void Engine::init(int width, int height, int surfaceKind, float pxPerMM)
     tileDt.assign(n, 0);
     lastSlow = -1e9;
     paperInit();
+    canvasClear();
 }
 
-// k_paperInit + k_coarseInit
+// k_canvasClear + k_coarseClear
+void Engine::canvasClear()
+{
+    float4 z = float4(0.0f);
+    for (Tex4* t : {&surf, &oil, &ink, &inkNext, &stain, &lead}) std::fill(t->d.begin(), t->d.end(), z);
+    std::fill(base.d.begin(), base.d.end(), float4(1.0f));
+    for (Tex4* t : {&cWater, &cField, &cFieldNext}) std::fill(t->d.begin(), t->d.end(), z);
+    std::fill(tileState.begin(), tileState.end(), 0);
+    std::fill(freshUntil.begin(), freshUntil.end(), 0.0);
+}
+
+// Change the paper under the existing layers (Renderer .surface).
+void Engine::setSurface(int surfaceKind)
+{
+    U.surfaceKind = surfaceKind;
+    U.surface = SplatDefaultSurface(surfaceKind);
+    paperInit();
+}
+
+// k_paperInit + k_coarsePaper
 void Engine::paperInit()
 {
     #pragma omp parallel for schedule(dynamic, 8)
@@ -81,12 +101,7 @@ void Engine::paperInit()
         for (int x = 0; x < W; ++x) {
             float2 p = f2(float(x) + 0.5f, float(y) + 0.5f);
             PaperSample s = paperSample(U.surfaceKind, p, U.pxPerMM);
-            paper.write(f4(s.height, s.absorb, 0.0f, 0.0f), x, y);
-            base.write(f4(s.albedo, 1.0f), x, y);
-            float4 z = float4(0.0f);
-            surf.write(z, x, y); oil.write(z, x, y);
-            ink.write(z, x, y); inkNext.write(z, x, y);
-            stain.write(z, x, y);
+            paper.write(toHalf(f4(s.height, s.absorb, s.shade, s.line)), x, y);
         }
     }
     for (int cy = 0; cy < CH; ++cy) {
@@ -101,9 +116,9 @@ void Engine::paperInit()
                     n += 1.0f;
                 }
             }
-            cPaper.write(toHalf(f4(sum / max(n, 1.0f), 0.0f, 0.0f)), cx, cy);
-            float4 z = float4(0.0f);
-            cWater.write(z, cx, cy); cField.write(z, cx, cy); cFieldNext.write(z, cx, cy);
+            float2 centre = (f2(float(cx), float(cy)) + 0.5f) * float(SPLAT_INK_COARSE);
+            float sizing = paperSizing(U.surfaceKind, centre, U.pxPerMM);
+            cPaper.write(toHalf(f4(sum / max(n, 1.0f), sizing, 0.0f)), cx, cy);
         }
     }
 }
@@ -146,7 +161,10 @@ void Engine::pencil(const std::vector<SplatDab>& dabs)
             }
             if (kSum <= 0.0f && bSum <= 0.0f) continue;
             float2 gb = pencilAccumulate(sf.x, sf.y, kSum, bSum);
-            surf.write(f4(gb.x, gb.y, sf.z, sf.w), xx, y);
+            surf.write(toHalf(f4(gb.x, gb.y, sf.z, sf.w)), xx, y);
+            float added = gb.x - max(sf.x, 0.0f);
+            if (added > 0.0f)
+                lead.write(toHalf(f4(leadMix(lead.read(xx, y).xyz, sf.x, leadDensity(U.tool.color.xyz), added), 0.0f)), xx, y);
         }
     }
 }
@@ -166,16 +184,21 @@ void Engine::inkDeposit(const std::vector<SplatDab>& dabs, double now)
             float4 w4 = ink.read(xx, y);
             float paperH = paper.read(xx, y).x;
             float water = w4.w;
-            float addedPigment = 0.0f;
+            float addedPigment = 0.0f, pressed = 0.0f;
             for (const SplatDab& d : dabs) {
                 float2 rel = x - d.pos;
                 if (dot(rel, rel) > reach * reach) continue;
                 InkDeposit dep = inkBrushDeposit(x, d, U.tool, paperH, water, U.surface);
                 water += dep.water;
                 addedPigment += dep.pigment;
+                pressed += dep.stain;
             }
             if (addedPigment > 0.0f || water > w4.w) {
                 ink.write(store16(f4(w4.xyz + density * addedPigment, water), xx, y, 0), xx, y);
+            }
+            if (pressed > 0.0f) {
+                float4 st = stain.read(xx, y);
+                stain.write(store16(f4(st.xyz + density * pressed, st.w), xx, y, 7), xx, y);
             }
         }
     }
@@ -224,8 +247,8 @@ void Engine::inkFine(const std::vector<int>& tiles, std::vector<uint8_t>& flags)
                 float h = me.h - (fl.w + fr.w + fu.w + fd.w);
                 float3 pig = me.p - (fl.p + fr.p + fu.p + fd.p);
                 float shallow = min(min(l.h, r.h), min(up.h, dn.h));
-                float4 pa = paper.read(x, y);
-                InkLocalOut o = inkLocal(h, pig, shallow, pa.x, me.pore, me.m, S, me.dt);
+                float sizing = coarseAt(cPaper, x, y, CW, CH).z;
+                InkLocalOut o = inkLocal(h, pig, shallow, me.grain, me.pore, me.m, sizing, S, me.dt);
                 float4 ol = oil.read(x, y);
                 if (ol.w > 0.0f && o.h > 0.0f) {
                     InkIntoPaint ip = inkIntoPaint(ol.xyz, ol.w, o.p, me.dt);
@@ -346,6 +369,14 @@ static void halo(const Engine& e, int t, std::vector<uint8_t>& set)
         for (int i = std::max(0, x - 1); i <= std::min(e.TX - 1, x + 1); ++i) set[size_t(j * e.TX + i)] = 1;
 }
 
+std::vector<uint8_t> Engine::trackedWithHalo(double now) const
+{
+    std::vector<uint8_t> set(tileState.size(), 0);
+    for (size_t t = 0; t < tileState.size(); ++t)
+        if (tileState[t] != 0 || now < freshUntil[t]) halo(*this, int(t), set);
+    return set;
+}
+
 void Engine::inkFrame(double now)
 {
     const double slowInterval = 0.1, maxFast = 1.0 / 30, maxSlow = 0.25;
@@ -446,16 +477,21 @@ void Engine::inkSimStep(float dt)
 // Brushes that trade paint (and wet ink) with the canvas
 // ---------------------------------------------------------------------------
 
-// k_oilBrushLoad
-void Engine::oilBrushLoad(const SplatDab& first, float load)
+// k_oilBrushLoad. Ink mode: no paint, the tip full of the brush's own liquid.
+void Engine::oilBrushLoad(const SplatDab& first, float load, int mode)
 {
     SplatToolParams T = U.tool;
     T.load = load;
     for (int y = 0; y < SPLAT_BRUSH_RES; ++y) {
         for (int x = 0; x < SPLAT_BRUSH_RES; ++x) {
             float2 uv = (f2(float(x), float(y)) + 0.5f) / float(SPLAT_BRUSH_RES) * 2.0f - 1.0f;
-            brushA.write(oilBrushLoadTexel(uv, T, first.seed), x, y);
-            brushInkA.write(float4(0.0f), x, y);
+            if (mode == SPLAT_EXCHANGE_INK) {
+                brushA.write(float4(0.0f), x, y);
+                brushInkA.write(toHalf(inkBrushLoadTexel(U.tool, 1.0f)), x, y);
+            } else {
+                brushA.write(oilBrushLoadTexel(uv, T, first.seed), x, y);
+                brushInkA.write(float4(0.0f), x, y);
+            }
         }
     }
     oilCarriesInk = false;
@@ -529,12 +565,14 @@ void Engine::brushDab(const SplatDab& dab, int mode, double now)
                 float4 pa = paper.read(p.x, p.y);
                 float4 sf = surf.read(p.x, p.y);
                 float4 ol = oil.read(p.x, p.y);
-                float vol = oilMode ? brush.v : max(brush.v, 0.6f);
-                float k = oilContact(uv, dab, U.tool, pa.x, ol.w + sf.z, vol, U.surface);
+                float k = oilMode ? oilContact(uv, dab, U.tool, pa.x, ol.w + sf.z, brush.v, U.surface)
+                                  : inkBrushContact(x, dab, U.tool);
                 if (k > 0.002f) {
-                    OilBakeOut bk = oilBake(base.read(p.x, p.y).xyz, ol.xyz, stain.read(p.x, p.y).xyz, 0.0f);
-                    OilSide canvas = oilCanvasForPickup(bk.oil, ol.w, sf.x);
-                    brush = oilBrushExchange(k, q, pr, canvas, brush);
+                    if (oilMode || ol.w > 0.0f || brush.v > 0.0f) {
+                        OilBakeOut bk = oilBake(base.read(p.x, p.y), ol.xyz, stain.read(p.x, p.y).xyz, 0.0f, float3(0.0f));
+                        OilSide canvas = oilCanvasForPickup(bk.oil, ol.w, sf.x, lead.read(p.x, p.y).xyz);
+                        brush = oilBrushExchange(k, q, pr, canvas, brush);
+                    }
                     if (oilMode) {
                         carried = brushInkExchange(k, ink.read(p.x, p.y), carried).brush;
                         if (brush.v > 0.0f) {
@@ -542,12 +580,16 @@ void Engine::brushDab(const SplatDab& dab, int mode, double now)
                             brush.c = inkTint(brush.c, brush.v, carried.xyz * share);
                             carried = f4(carried.xyz * (1.0f - share), carried.w);
                         }
+                    } else {
+                        carried = inkBrushMix(k, ink.read(p.x, p.y), carried).brush;
                     }
                 }
             }
             if (oilMode) {
                 float bristle = oilBristles(uv, U.tool.bristles, dab.seed, 1.0f);
                 brush = oilRefill(brush, U.tool.color.xyz, dab.reservoir, bristle);
+            } else {
+                carried = inkBrushFlush(carried, U.tool, dab.reservoir);
             }
             brushB.write(f4(brush.c, brush.v), gx, gy);
             brushInkB.write(toHalf(carried), gx, gy);
@@ -569,13 +611,28 @@ void Engine::brushDab(const SplatDab& dab, int mode, double now)
             float4 pa = paper.read(xx, y);
             float4 sf = surf.read(xx, y);
             float4 ol = oil.read(xx, y);
-            float vol = oilMode ? brush.v : max(brush.v, 0.6f);
-            float k = oilContact(uv, dab, U.tool, pa.x, ol.w + sf.z, vol, U.surface);
+            float k = oilMode ? oilContact(uv, dab, U.tool, pa.x, ol.w + sf.z, brush.v, U.surface)
+                              : inkBrushContact(x, dab, U.tool);
             if (k <= 0.002f) continue;
             float2 q = uv / oilFootprint(pr);
             float4 wet = ink.read(xx, y);
+            float4 st = stain.read(xx, y);
             if (wet.w > 0.0f) touchedWet = true;
-            OilBakeOut bk = oilBake(base.read(xx, y).xyz, ol.xyz, stain.read(xx, y).xyz, sf.x);
+            if (!oilMode) {
+                float3 lifted = inkLift(k, st.xyz, moistureAt(xx, y), wet.w, U.tool);
+                bool lift = lifted.x + lifted.y + lifted.z > 0.0f;
+                if (lift) {
+                    st = f4(st.xyz - lifted, st.w);
+                    wet = f4(wet.xyz + lifted, wet.w);
+                }
+                wet = inkBrushMix(k, wet, sampleBrushInk(brushInkA, uv)).canvas;
+                if (ol.w <= 0.0f && brush.v <= 0.0f) {
+                    if (lift) stain.write(store16(st, xx, y, 7), xx, y);
+                    ink.write(store16(wet, xx, y, 0), xx, y);
+                    continue;
+                }
+            }
+            OilBakeOut bk = oilBake(base.read(xx, y), ol.xyz, st.xyz, sf.x, lead.read(xx, y).xyz);
             OilSide canvas; canvas.c = bk.oil; canvas.v = ol.w;
             float before = canvas.v;
             canvas = oilCanvasExchange(k, q, pr, canvas, brush);
@@ -586,7 +643,7 @@ void Engine::brushDab(const SplatDab& dab, int mode, double now)
                 canvas.c = inkTint(canvas.c, canvas.v, wet.xyz * share);
                 wet = wet * (1.0f - share);
             }
-            base.write(f4(bk.base, 1.0f), xx, y);
+            base.write(toHalf(bk.base), xx, y);
             oil.write(f4(canvas.c, canvas.v), xx, y);
             surf.write(f4(0.0f, sf.y, sf.z, sf.w), xx, y);
             stain.write(float4(0.0f), xx, y);
@@ -616,7 +673,8 @@ void Engine::dryAll()
             if (ol.w > 0.0f) {
                 float4 b = base.read(x, y);
                 float4 sf = surf.read(x, y);
-                base.write(f4(lerp(b.xyz, ol.xyz, oilCoverage(ol.w)), 1.0f), x, y);
+                float cov = oilCoverage(ol.w);
+                base.write(toHalf(f4(lerp(b.xyz, ol.xyz, cov), b.w * (1.0f - cov))), x, y);
                 surf.write(f4(sf.x, sf.y, sf.z + ol.w, sf.w), x, y);
                 oil.write(z, x, y);
             }
@@ -632,14 +690,15 @@ void Engine::dryAll()
     std::fill(freshUntil.begin(), freshUntil.end(), 0.0);
 }
 
-// k_composite (whole canvas)
-void Engine::composite(std::vector<uint8_t>& rgb) const
+// k_composite over the whole canvas. clear = SPLAT_COMPOSITE_CLEAR.
+void Engine::compositeRGBA(std::vector<uint8_t>& rgba, bool clear) const
 {
-    rgb.assign(size_t(W) * H * 3, 0);
+    rgba.assign(size_t(W) * H * 4, 0);
     const SplatSurfaceParams S = U.surface;
     auto heights = [&](int x, int y, float& h, float& w) {
         x = clamp(x, 0, W - 1); y = clamp(y, 0, H - 1);
         float4 pa = paper.read(x, y), sf = surf.read(x, y), ol = oil.read(x, y);
+        if (clear) pa.x = 0.5f;
         h = heightAt(pa, sf, ol, S);
         w = waterSurfaceAt(pa, sf, ol, ink.read(x, y), S);
     };
@@ -647,8 +706,11 @@ void Engine::composite(std::vector<uint8_t>& rgb) const
     for (int y = 0; y < H; ++y) {
         for (int x = 0; x < W; ++x) {
             float4 pa = paper.read(x, y), sf = surf.read(x, y), ol = oil.read(x, y), wt = ink.read(x, y);
+            if (clear) pa.x = 0.5f;
             CompositeIn ci;
-            ci.base = base.read(x, y).xyz;
+            ci.base = base.read(x, y);
+            ci.paper = clear ? float3(1.0f) : paperAlbedo(U.surfaceKind, pa.z, pa.w);
+            ci.lead = lead.read(x, y).xyz;
             ci.oilC = ol.xyz;
             ci.oilV = ol.w;
             ci.dryH = sf.z;
@@ -664,15 +726,38 @@ void Engine::composite(std::vector<uint8_t>& rgb) const
             heights(x + 1, y, ci.hr, ci.wr);
             heights(x, y - 1, ci.hu, ci.wu);
             heights(x, y + 1, ci.hd, ci.wd);
-            float3 lin = splat::composite(ci, S, U.light.xyz);
-            float3 s = linearToSrgb(lin);
+            float4 lit = splat::composite(ci, S, U.light.xyz);
+            float3 s = linearToSrgb(lit.xyz);
             uint h = hash2i(x, y, 7u);
-            float dither = (h01(h) + h01(hashU(h)) - 1.0f) / 255.0f;
+            float dither = clear ? 0.0f : (h01(h) + h01(hashU(h)) - 1.0f) / 255.0f;
             s = clamp(s + float3(dither), float3(0.0f), float3(1.0f));
-            uint8_t* px = &rgb[(size_t(y) * W + x) * 3];
+            uint8_t* px = &rgba[(size_t(y) * W + x) * 4];
             px[0] = uint8_t(s.x * 255.0f + 0.5f);
             px[1] = uint8_t(s.y * 255.0f + 0.5f);
             px[2] = uint8_t(s.z * 255.0f + 0.5f);
+            px[3] = uint8_t((clear ? saturate(lit.w) : 1.0f) * 255.0f + 0.5f);
         }
+    }
+}
+
+void Engine::composite(std::vector<uint8_t>& rgb) const
+{
+    std::vector<uint8_t> rgba;
+    compositeRGBA(rgba, false);
+    rgb.resize(size_t(W) * H * 3);
+    for (size_t i = 0; i < size_t(W) * H; ++i)
+        for (int c = 0; c < 3; ++c) rgb[i * 3 + c] = rgba[i * 4 + c];
+}
+
+// Same conversion as ImageExport.whiteToAlpha (Swift).
+void Engine::compositeClear(std::vector<uint8_t>& rgba) const
+{
+    compositeRGBA(rgba, true);
+    for (size_t i = 0; i < size_t(W) * H; ++i) {
+        uint8_t* px = &rgba[i * 4];
+        int a = std::max(int(px[3]), 255 - std::min(int(px[0]), std::min(int(px[1]), int(px[2]))));
+        int lift = 255 - a;
+        for (int c = 0; c < 3; ++c) px[c] = uint8_t(std::max(int(px[c]) - lift, 0));
+        px[3] = uint8_t(a);
     }
 }

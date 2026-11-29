@@ -1,8 +1,8 @@
 // CanvasViewController.swift
 //
 // Full-screen canvas with a two-row control panel on top:
-//   tool | surface | undo, dry, clear
-//   size | load | water (ink) | colour well + quick swatches
+//   tool | surface | undo, dry, clear, export
+//   size | load | water, presence (ink) | colour well + quick swatches
 
 import MetalKit
 import UIKit
@@ -13,6 +13,7 @@ final class CanvasViewController: UIViewController {
         var radius: Float
         var load: Float
         var water: Float = 0
+        var presence: Float = 0.5
         var color: UIColor
         var sizeRange: ClosedRange<Float>
     }
@@ -29,17 +30,21 @@ final class CanvasViewController: UIViewController {
     private let waterTitle = UILabel()
     private let waterSlider = UISlider()
     private let waterValue = UILabel()
+    private let presenceTitle = UILabel()
+    private let presenceSlider = UISlider()
     private let colorWell = UIColorWell()
     private var swatchButtons: [UIButton] = []
+    private var exportButton = UIButton()
     private let errorLabel = UILabel()
 
     private var currentTool: ToolKind = .ink
     private var currentSurface: SurfaceKind = .flat
 
     private var prefs: [ToolKind: ToolPrefs] = [
-        .ink: ToolPrefs(radius: 14, load: 1.0, color: CanvasViewController.srgb(12, 12, 14), sizeRange: 2...80),
-        .pencil: ToolPrefs(radius: 3.5, load: 1.0, color: .darkGray, sizeRange: 1...24),
-        .oil: ToolPrefs(radius: 40, load: 1.0, color: CanvasViewController.srgb(28, 52, 170), sizeRange: 8...200),
+        .ink: ToolPrefs(radius: 14, load: 1.0, color: CanvasViewController.srgb(12, 12, 14), sizeRange: 2...160),
+        // Graphite by default; any colour gives a coloured pencil.
+        .pencil: ToolPrefs(radius: 3.5, load: 1.0, color: CanvasViewController.srgb(13, 14, 17), sizeRange: 1...24),
+        .oil: ToolPrefs(radius: 40, load: 1.0, color: CanvasViewController.srgb(28, 52, 170), sizeRange: 8...400),
     ]
 
     /// Quick test colours (sRGB): ivory black, sepia, ultramarine,
@@ -96,8 +101,9 @@ final class CanvasViewController: UIViewController {
         let undo = makeButton("Undo", #selector(undoTapped))
         let dry = makeButton("Dry", #selector(dryTapped))
         let clear = makeButton("Clear", #selector(clearTapped))
+        exportButton = makeButton("Export", #selector(exportTapped))
 
-        let row1 = UIStackView(arrangedSubviews: [toolControl, surfaceControl, UIView(), undo, dry, clear])
+        let row1 = UIStackView(arrangedSubviews: [toolControl, surfaceControl, UIView(), undo, dry, clear, exportButton])
         row1.axis = .horizontal
         row1.spacing = 12
         row1.alignment = .center
@@ -125,6 +131,13 @@ final class CanvasViewController: UIViewController {
         waterValue.font = .monospacedDigitSystemFont(ofSize: 15, weight: .regular)
         waterValue.widthAnchor.constraint(equalToConstant: 44).isActive = true
 
+        // Ink: how strongly the hairs mark the stroke.
+        presenceTitle.text = "Presence"
+        presenceSlider.minimumValue = 0
+        presenceSlider.maximumValue = 1
+        presenceSlider.addTarget(self, action: #selector(presenceChanged), for: .valueChanged)
+        preferWidth(presenceSlider, 120, minimum: 70)
+
         colorWell.supportsAlpha = false
         colorWell.title = "Colour"
         colorWell.addTarget(self, action: #selector(colorChanged), for: .valueChanged)
@@ -146,6 +159,7 @@ final class CanvasViewController: UIViewController {
 
         let row2 = UIStackView(arrangedSubviews: [sizeTitle, sizeSlider, sizeValue, loadTitle, loadSlider,
                                                   waterTitle, waterSlider, waterValue,
+                                                  presenceTitle, presenceSlider,
                                                   colorWell] + swatchViews + [UIView()])
         row2.axis = .horizontal
         row2.spacing = 10
@@ -153,6 +167,7 @@ final class CanvasViewController: UIViewController {
         row2.setCustomSpacing(20, after: sizeValue)
         row2.setCustomSpacing(20, after: loadSlider)
         row2.setCustomSpacing(20, after: waterValue)
+        row2.setCustomSpacing(20, after: presenceSlider)
 
         let stack = UIStackView(arrangedSubviews: [row1, row2])
         stack.axis = .vertical
@@ -219,14 +234,8 @@ final class CanvasViewController: UIViewController {
         sizeSlider.value = sliderValue(forRadius: p.radius, range: p.sizeRange)
         loadSlider.value = p.load
         waterSlider.value = p.water
+        presenceSlider.value = p.presence
         colorWell.selectedColor = p.color
-        let usesColour = kind != .pencil
-        colorWell.isEnabled = usesColour
-        colorWell.alpha = usesColour ? 1 : 0.35
-        for b in swatchButtons {
-            b.isEnabled = usesColour
-            b.alpha = usesColour ? 1 : 0.35
-        }
         loadTitle.text = kind == .oil ? "Paint" : "Load"
         loadTitle.isHidden = kind == .pencil
         loadSlider.isHidden = kind == .pencil
@@ -234,6 +243,8 @@ final class CanvasViewController: UIViewController {
         waterTitle.isHidden = !usesWater
         waterSlider.isHidden = !usesWater
         waterValue.isHidden = !usesWater
+        presenceTitle.isHidden = !usesWater
+        presenceSlider.isHidden = !usesWater
         pushTool()
     }
 
@@ -242,7 +253,7 @@ final class CanvasViewController: UIViewController {
         sizeValue.text = String(format: "%.0f px", p.radius * 2)
         waterValue.text = String(format: "%.0f%%", p.water * 100)
         renderer?.tool = ToolState(kind: currentTool, radius: p.radius, load: p.load, water: p.water,
-                                   color: Self.linear(p.color))
+                                   presence: p.presence, color: Self.linear(p.color))
     }
 
     private func sliderValue(forRadius r: Float, range: ClosedRange<Float>) -> Float {
@@ -272,20 +283,11 @@ final class CanvasViewController: UIViewController {
         selectTool(ToolKind(rawValue: toolControl.selectedSegmentIndex) ?? .ink)
     }
 
+    // The paper changes under the existing marks.
     @objc private func surfaceChanged() {
         guard let next = SurfaceKind(rawValue: surfaceControl.selectedSegmentIndex), next != currentSurface else { return }
-        let alert = UIAlertController(title: "New canvas?",
-                                      message: "Changing the surface starts a new, empty canvas.",
-                                      preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { [weak self] _ in
-            guard let self = self else { return }
-            self.surfaceControl.selectedSegmentIndex = self.currentSurface.rawValue
-        })
-        alert.addAction(UIAlertAction(title: "New canvas", style: .destructive) { [weak self] _ in
-            self?.currentSurface = next
-            self?.renderer?.setSurface(next)
-        })
-        present(alert, animated: true)
+        currentSurface = next
+        renderer?.setSurface(next)
     }
 
     @objc private func sizeChanged() {
@@ -298,6 +300,13 @@ final class CanvasViewController: UIViewController {
     @objc private func loadChanged() {
         guard var p = prefs[currentTool] else { return }
         p.load = loadSlider.value
+        prefs[currentTool] = p
+        pushTool()
+    }
+
+    @objc private func presenceChanged() {
+        guard var p = prefs[currentTool] else { return }
+        p.presence = presenceSlider.value
         prefs[currentTool] = p
         pushTool()
     }
@@ -325,4 +334,58 @@ final class CanvasViewController: UIViewController {
     @objc private func undoTapped() { renderer?.undo() }
     @objc private func dryTapped() { renderer?.dryAll() }
     @objc private func clearTapped() { renderer?.clear() }
+
+    // MARK: - Export
+
+    @objc private func exportTapped() {
+        let sheet = UIAlertController(title: "Export", message: nil, preferredStyle: .actionSheet)
+        sheet.addAction(UIAlertAction(title: "JPEG with paper", style: .default) { [weak self] _ in
+            self?.export(transparent: false)
+        })
+        sheet.addAction(UIAlertAction(title: "PNG, transparent", style: .default) { [weak self] _ in
+            self?.export(transparent: true)
+        })
+        sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        sheet.popoverPresentationController?.sourceView = exportButton
+        sheet.popoverPresentationController?.sourceRect = exportButton.bounds
+        present(sheet, animated: true)
+    }
+
+    private func export(transparent: Bool) {
+        exportButton.isEnabled = false
+        renderer?.export(transparent: transparent) { [weak self] data in
+            guard let self = self else { return }
+            self.exportButton.isEnabled = true
+            guard let data = data else {
+                self.showExportFailure()
+                return
+            }
+            let stamp = Self.fileStamp.string(from: Date())
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("Splat \(stamp).\(transparent ? "png" : "jpg")")
+            do {
+                try data.write(to: url)
+            } catch {
+                self.showExportFailure()
+                return
+            }
+            let share = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+            share.popoverPresentationController?.sourceView = self.exportButton
+            share.popoverPresentationController?.sourceRect = self.exportButton.bounds
+            self.present(share, animated: true)
+        }
+    }
+
+    private func showExportFailure() {
+        let alert = UIAlertController(title: "Export failed", message: "The image could not be written.",
+                                      preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default))
+        present(alert, animated: true)
+    }
+
+    private static let fileStamp: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH.mm.ss"
+        return f
+    }()
 }

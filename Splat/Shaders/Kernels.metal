@@ -56,44 +56,50 @@ static inline uint ditherSeed(int2 p, constant SplatUniforms& U)
 }
 
 // ---------------------------------------------------------------------------
-// New canvas: generate paper, clear every layer.
-// Dispatched over the whole canvas.
+// Generate the paper. The other layers are independent of it, so the
+// surface can change under existing work. Dispatched over the whole canvas.
 // ---------------------------------------------------------------------------
 kernel void k_paperInit(constant SplatUniforms& U          [[buffer(BUF_UNIFORMS)]],
                         texture2d<float, access::write> paper  [[texture(TEX_PAPER)]],
-                        texture2d<float, access::write> base   [[texture(TEX_BASE)]],
-                        texture2d<float, access::write> surf   [[texture(TEX_SURF)]],
-                        texture2d<float, access::write> oil    [[texture(TEX_OIL)]],
-                        texture2d<float, access::write> inkA   [[texture(TEX_INK)]],
-                        texture2d<float, access::write> inkB   [[texture(TEX_INK_NEXT)]],
-                        texture2d<float, access::write> stain  [[texture(TEX_STAIN)]],
                         uint2 gid [[thread_position_in_grid]])
 {
     int2 p = splat::toI2(gid);
     if (!insideCanvas(p, U)) return;
     float2 x = splat::toF2(p) + 0.5f;
     splat::PaperSample s = splat::paperSample(U.surfaceKind, x, U.pxPerMM);
+    paper.write(splat::f4(s.height, s.absorb, s.shade, s.line), gid);
+}
+
+// New canvas: clear every layer above the paper. Whole canvas.
+kernel void k_canvasClear(constant SplatUniforms& U          [[buffer(BUF_UNIFORMS)]],
+                          texture2d<float, access::write> base   [[texture(TEX_BASE)]],
+                          texture2d<float, access::write> surf   [[texture(TEX_SURF)]],
+                          texture2d<float, access::write> oil    [[texture(TEX_OIL)]],
+                          texture2d<float, access::write> inkA   [[texture(TEX_INK)]],
+                          texture2d<float, access::write> inkB   [[texture(TEX_INK_NEXT)]],
+                          texture2d<float, access::write> stain  [[texture(TEX_STAIN)]],
+                          texture2d<float, access::write> lead   [[texture(TEX_LEAD)]],
+                          uint2 gid [[thread_position_in_grid]])
+{
+    if (!insideCanvas(splat::toI2(gid), U)) return;
     float4 zero = float4(0.0f);
-    paper.write(splat::f4(s.height, s.absorb, 0.0f, 0.0f), gid);
-    base.write(splat::f4(s.albedo, 1.0f), gid);
+    base.write(float4(1.0f), gid);
     surf.write(zero, gid);
     oil.write(zero, gid);
     inkA.write(zero, gid);
     inkB.write(zero, gid);
     stain.write(zero, gid);
+    lead.write(zero, gid);
 }
 
 // ---------------------------------------------------------------------------
-// New canvas, coarse ink grid: paper means, empty fields.
-// Dispatched over the coarse grid after k_paperInit.
+// Coarse ink grid: paper means and sizing. Dispatched over the coarse grid
+// after k_paperInit.
 // ---------------------------------------------------------------------------
-kernel void k_coarseInit(constant SplatUniforms& U                [[buffer(BUF_UNIFORMS)]],
-                         texture2d<float, access::read> paper      [[texture(TEX_PAPER)]],
-                         texture2d<float, access::write> cpaper    [[texture(TEX_CPAPER)]],
-                         texture2d<float, access::write> cwater    [[texture(TEX_CWATER)]],
-                         texture2d<float, access::write> field     [[texture(TEX_CFIELD)]],
-                         texture2d<float, access::write> fieldNext [[texture(TEX_CFIELD_NEXT)]],
-                         uint2 gid [[thread_position_in_grid]])
+kernel void k_coarsePaper(constant SplatUniforms& U                [[buffer(BUF_UNIFORMS)]],
+                          texture2d<float, access::read> paper      [[texture(TEX_PAPER)]],
+                          texture2d<float, access::write> cpaper    [[texture(TEX_CPAPER)]],
+                          uint2 gid [[thread_position_in_grid]])
 {
     if (int(gid.x) >= U.coarseW || int(gid.y) >= U.coarseH) return;
     float2 sum = float2(0.0f);
@@ -106,14 +112,12 @@ kernel void k_coarseInit(constant SplatUniforms& U                [[buffer(BUF_U
             n += 1.0f;
         }
     }
-    float4 zero = float4(0.0f);
-    cpaper.write(splat::f4(sum / max(n, 1.0f), 0.0f, 0.0f), gid);
-    cwater.write(zero, gid);
-    field.write(zero, gid);
-    fieldNext.write(zero, gid);
+    float2 centre = (splat::toF2(gid) + 0.5f) * float(SPLAT_INK_COARSE);
+    float sizing = splat::paperSizing(U.surfaceKind, centre, U.pxPerMM);
+    cpaper.write(splat::f4(sum / max(n, 1.0f), sizing, 0.0f), gid);
 }
 
-// Dry: empty the coarse fields (fibre moisture and flow). Coarse grid.
+// New canvas or Dry: empty the coarse fields (fibre moisture and flow).
 kernel void k_coarseClear(constant SplatUniforms& U                [[buffer(BUF_UNIFORMS)]],
                           texture2d<float, access::write> cwater    [[texture(TEX_CWATER)]],
                           texture2d<float, access::write> field     [[texture(TEX_CFIELD)]],
@@ -137,6 +141,7 @@ kernel void k_pencil(constant SplatUniforms& U               [[buffer(BUF_UNIFOR
                      texture2d<float, access::read> paper     [[texture(TEX_PAPER)]],
                      texture2d<float, access::read> oil       [[texture(TEX_OIL)]],
                      texture2d<float, access::read_write> surf [[texture(TEX_SURF)]],
+                     texture2d<float, access::read_write> lead [[texture(TEX_LEAD)]],
                      uint2 tg [[threadgroup_position_in_grid]],
                      uint2 tid [[thread_position_in_threadgroup]])
 {
@@ -162,6 +167,11 @@ kernel void k_pencil(constant SplatUniforms& U               [[buffer(BUF_UNIFOR
     if (kSum <= 0.0f && bSum <= 0.0f) return;
     float2 gb = splat::pencilAccumulate(sf.x, sf.y, kSum, bSum);
     surf.write(splat::f4(gb.x, gb.y, sf.z, sf.w), c);
+    float added = gb.x - max(sf.x, 0.0f);
+    if (added > 0.0f) {
+        float3 d = splat::leadMix(lead.read(c).xyz, sf.x, splat::leadDensity(U.tool.color.xyz), added);
+        lead.write(splat::f4(d, 0.0f), c);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -173,6 +183,7 @@ kernel void k_inkDeposit(constant SplatUniforms& U                [[buffer(BUF_U
                          device const uint2* bins                  [[buffer(BUF_TILES)]],
                          texture2d<float, access::read> paper      [[texture(TEX_PAPER)]],
                          texture2d<float, access::read_write> ink  [[texture(TEX_INK)]],
+                         texture2d<float, access::read_write> stain [[texture(TEX_STAIN)]],
                          uint2 tg [[threadgroup_position_in_grid]],
                          uint2 tid [[thread_position_in_threadgroup]])
 {
@@ -186,15 +197,23 @@ kernel void k_inkDeposit(constant SplatUniforms& U                [[buffer(BUF_U
     float paperH = paper.read(c).x;
     float water = wet.w;
     float addedPigment = 0.0f;
+    float pressed = 0.0f;
     for (uint mask = bin.y; mask != 0; mask &= mask - 1u) {
         SplatDab d = dabs[ctz(mask)];
         splat::InkDeposit dep = splat::inkBrushDeposit(x, d, U.tool, paperH, water, U.surface);
         water += dep.water;
         addedPigment += dep.pigment;
+        pressed += dep.stain;
     }
+    float3 density = splat::inkDensity(U.tool.color.xyz);
+    uint seed = ditherSeed(p, U);
     if (addedPigment > 0.0f || water > wet.w) {
-        float3 pigment = wet.xyz + splat::inkDensity(U.tool.color.xyz) * addedPigment;
-        ink.write(splat::halfDither(splat::f4(pigment, water), ditherSeed(p, U)), c);
+        float3 pigment = wet.xyz + density * addedPigment;
+        ink.write(splat::halfDither(splat::f4(pigment, water), seed), c);
+    }
+    if (pressed > 0.0f) {
+        float4 st = stain.read(c);
+        stain.write(splat::halfDither(splat::f4(st.xyz + density * pressed, st.w), seed + 7U), c);
     }
 }
 
@@ -217,6 +236,7 @@ kernel void k_inkFine(constant SplatUniforms& U                     [[buffer(BUF
                       texture2d<float, access::sample> field         [[texture(TEX_CFIELD)]],
                       texture2d<float, access::write> cwater         [[texture(TEX_CWATER)]],
                       texture2d<float, access::read_write> stain     [[texture(TEX_STAIN)]],
+                      texture2d<float, access::sample> cpaper        [[texture(TEX_CPAPER)]],
                       uint2 tg  [[threadgroup_position_in_grid]],
                       uint2 tid [[thread_position_in_threadgroup]])
 {
@@ -256,8 +276,8 @@ kernel void k_inkFine(constant SplatUniforms& U                     [[buffer(BUF
         float h = me.h - (fl.w + fr.w + fu.w + fd.w);
         float3 pig = me.p - (fl.p + fr.p + fu.p + fd.p);
         float shallow = min(min(l.h, r.h), min(up.h, dn.h));
-        float4 pa = paper.read(c);
-        splat::InkLocalOut o = splat::inkLocal(h, pig, shallow, pa.x, me.pore, me.m, U.surface, me.dt);
+        float sizing = coarseAt(cpaper, p, U).z;
+        splat::InkLocalOut o = splat::inkLocal(h, pig, shallow, me.grain, me.pore, me.m, sizing, U.surface, me.dt);
 
         float4 ol = oil.read(c);
         if (ol.w > 0.0f && o.h > 0.0f) {
@@ -422,8 +442,14 @@ kernel void k_oilBrushLoad(constant SplatUniforms& U                   [[buffer(
 {
     if (gid.x >= uint(SPLAT_BRUSH_RES) || gid.y >= uint(SPLAT_BRUSH_RES)) return;
     float2 uv = (splat::toF2(gid) + 0.5f) / float(SPLAT_BRUSH_RES) * 2.0f - 1.0f;
-    brushOut.write(splat::oilBrushLoadTexel(uv, U.tool, U.dab.seed), gid);
-    brushInkOut.write(float4(0.0f), gid);
+    if (U.flags == SPLAT_EXCHANGE_INK) {
+        // Ink brush: no paint, its tip full of its own ink or water.
+        brushOut.write(float4(0.0f), gid);
+        brushInkOut.write(splat::inkBrushLoadTexel(U.tool, 1.0f), gid);
+    } else {
+        brushOut.write(splat::oilBrushLoadTexel(uv, U.tool, U.dab.seed), gid);
+        brushInkOut.write(float4(0.0f), gid);
+    }
 }
 
 // Bilinear read of the ink carried by the brush at brush-space uv.
@@ -471,12 +497,12 @@ static inline splat::OilSide sampleBrush(texture2d<float, access::read> brush, f
 }
 
 // ---------------------------------------------------------------------------
-// Brush dab, brush side: every brush texel trades paint (and, for the oil
-// brush, wet ink) with the canvas point beneath it, then the oil brush is
-// topped up from its belly. U.flags selects SPLAT_EXCHANGE_OIL or _INK (an
-// ink brush dragging through wet paint: no refill, its own ink is laid by
-// k_inkDeposit). Run before k_oilCanvas for the same dab; both read the
-// same old state.
+// Brush dab, brush side: every brush texel trades paint and wet ink with
+// the canvas point beneath it, then the brush is topped up from its belly.
+// U.flags selects SPLAT_EXCHANGE_OIL (oil brush: refills paint, carries
+// ink) or SPLAT_EXCHANGE_INK (ink brush: its tip liquid mixes with wet ink
+// and it drags wet paint; its own fresh ink is laid by k_inkDeposit). Run
+// before k_oilCanvas for the same dab; both read the same old state.
 // ---------------------------------------------------------------------------
 kernel void k_oilBrush(constant SplatUniforms& U                     [[buffer(BUF_UNIFORMS)]],
                        texture2d<float, access::read> paper           [[texture(TEX_PAPER)]],
@@ -489,6 +515,7 @@ kernel void k_oilBrush(constant SplatUniforms& U                     [[buffer(BU
                        texture2d<float, access::write> brushOut       [[texture(TEX_BRUSH_OUT)]],
                        texture2d<float, access::read> brushInkIn      [[texture(TEX_BRUSH_INK_IN)]],
                        texture2d<float, access::write> brushInkOut    [[texture(TEX_BRUSH_INK_OUT)]],
+                       texture2d<float, access::read> lead            [[texture(TEX_LEAD)]],
                        uint2 gid [[thread_position_in_grid]])
 {
     if (gid.x >= uint(SPLAT_BRUSH_RES) || gid.y >= uint(SPLAT_BRUSH_RES)) return;
@@ -510,13 +537,15 @@ kernel void k_oilBrush(constant SplatUniforms& U                     [[buffer(BU
         float4 pa = paper.read(c);
         float4 sf = surf.read(c);
         float4 ol = oil.read(c);
-        float vol = oilMode ? brush.v : max(brush.v, 0.6f);
-        float k = splat::oilContact(uv, U.dab, U.tool, pa.x, ol.w + sf.z, vol, U.surface);
+        float k = oilMode ? splat::oilContact(uv, U.dab, U.tool, pa.x, ol.w + sf.z, brush.v, U.surface)
+                          : splat::inkBrushContact(x, U.dab, U.tool);
         if (k > 0.002f) {
-            // Dry ink and graphite under the paint, as the canvas side bakes them.
-            splat::OilBakeOut bk = splat::oilBake(base.read(c).xyz, ol.xyz, stain.read(c).xyz, 0.0f);
-            splat::OilSide canvas = splat::oilCanvasForPickup(bk.oil, ol.w, sf.x);
-            brush = splat::oilBrushExchange(k, q, pr, canvas, brush);
+            if (oilMode || ol.w > 0.0f || brush.v > 0.0f) {
+                // Dry ink and pencil under the paint, as the canvas side bakes them.
+                splat::OilBakeOut bk = splat::oilBake(base.read(c), ol.xyz, stain.read(c).xyz, 0.0f, float3(0.0f));
+                splat::OilSide canvas = splat::oilCanvasForPickup(bk.oil, ol.w, sf.x, lead.read(c).xyz);
+                brush = splat::oilBrushExchange(k, q, pr, canvas, brush);
+            }
             if (oilMode) {
                 carried = splat::brushInkExchange(k, ink.read(c), carried).brush;
                 // Ink in the bristles works into the paint they hold.
@@ -525,12 +554,16 @@ kernel void k_oilBrush(constant SplatUniforms& U                     [[buffer(BU
                     brush.c = splat::inkTint(brush.c, brush.v, carried.xyz * share);
                     carried = splat::f4(carried.xyz * (1.0f - share), carried.w);
                 }
+            } else {
+                carried = splat::inkBrushMix(k, ink.read(c), carried).brush;
             }
         }
     }
     if (oilMode) {
         float bristle = splat::oilBristles(uv, U.tool.bristles, U.dab.seed, 1.0f);
         brush = splat::oilRefill(brush, U.tool.color.xyz, U.dab.reservoir, bristle);
+    } else {
+        carried = splat::inkBrushFlush(carried, U.tool, U.dab.reservoir);
     }
     brushOut.write(splat::f4(brush.c, brush.v), gid);
     brushInkOut.write(carried, gid);
@@ -538,8 +571,9 @@ kernel void k_oilBrush(constant SplatUniforms& U                     [[buffer(BU
 
 // ---------------------------------------------------------------------------
 // Brush dab, canvas side. Dispatched over the dab's bounding rectangle.
-// Dry ink and graphite end up under fresh paint. Wet ink is dragged by the
-// oil brush, and worked into the paint where much paint is laid.
+// Dry ink and pencil end up under fresh paint. Wet ink is dragged by the
+// oil brush and worked into the paint where much paint is laid; under the
+// ink brush it mixes with the liquid in the tip.
 // ---------------------------------------------------------------------------
 kernel void k_oilCanvas(constant SplatUniforms& U                     [[buffer(BUF_UNIFORMS)]],
                         texture2d<float, access::read> paper           [[texture(TEX_PAPER)]],
@@ -550,6 +584,8 @@ kernel void k_oilCanvas(constant SplatUniforms& U                     [[buffer(B
                         texture2d<float, access::read_write> stain     [[texture(TEX_STAIN)]],
                         texture2d<float, access::read> brushIn         [[texture(TEX_BRUSH_IN)]],
                         texture2d<float, access::read> brushInkIn      [[texture(TEX_BRUSH_INK_IN)]],
+                        texture2d<float, access::read> lead            [[texture(TEX_LEAD)]],
+                        texture2d<float, access::sample> field         [[texture(TEX_CFIELD)]],
                         uint2 gid [[thread_position_in_grid]])
 {
     if (int(gid.x) >= U.rectSize.x || int(gid.y) >= U.rectSize.y) return;
@@ -567,14 +603,32 @@ kernel void k_oilCanvas(constant SplatUniforms& U                     [[buffer(B
     float4 pa = paper.read(c);
     float4 sf = surf.read(c);
     float4 ol = oil.read(c);
-    float vol = oilMode ? brush.v : max(brush.v, 0.6f);
-    float k = splat::oilContact(uv, U.dab, U.tool, pa.x, ol.w + sf.z, vol, U.surface);
+    float k = oilMode ? splat::oilContact(uv, U.dab, U.tool, pa.x, ol.w + sf.z, brush.v, U.surface)
+                      : splat::inkBrushContact(x, U.dab, U.tool);
     if (k <= 0.002f) return;
 
     float pr = saturate(U.dab.pressure);
     float2 q = uv / splat::oilFootprint(pr);
     float4 wet = ink.read(c);
-    splat::OilBakeOut bk = splat::oilBake(base.read(c).xyz, ol.xyz, stain.read(c).xyz, sf.x);
+    float4 st = stain.read(c);
+    uint seed = ditherSeed(p, U);
+    if (!oilMode) {
+        float3 lifted = splat::inkLift(k, st.xyz, coarseAt(field, p, U).z, wet.w, U.tool);
+        bool lift = lifted.x + lifted.y + lifted.z > 0.0f;
+        if (lift) {
+            st = splat::f4(st.xyz - lifted, st.w);
+            wet = splat::f4(wet.xyz + lifted, wet.w);
+        }
+        wet = splat::inkBrushMix(k, wet, sampleBrushInk(brushInkIn, uv)).canvas;
+        if (ol.w <= 0.0f && brush.v <= 0.0f) {
+            if (lift) stain.write(splat::halfDither(st, seed + 7U), c);
+            ink.write(splat::halfDither(wet, seed), c);
+            return;
+        }
+    }
+
+    float4 bs = base.read(c);
+    splat::OilBakeOut bk = splat::oilBake(bs, ol.xyz, st.xyz, sf.x, lead.read(c).xyz);
     splat::OilSide canvas;
     canvas.c = bk.oil;
     canvas.v = ol.w;
@@ -590,11 +644,11 @@ kernel void k_oilCanvas(constant SplatUniforms& U                     [[buffer(B
         wet = wet * (1.0f - share);
     }
 
-    base.write(splat::f4(bk.base, 1.0f), c);
+    base.write(bk.base, c);
     oil.write(splat::f4(canvas.c, canvas.v), c);
     surf.write(splat::f4(0.0f, sf.y, sf.z, sf.w), c);
     stain.write(float4(0.0f), c);
-    ink.write(splat::halfDither(wet, ditherSeed(p, U)), c);
+    ink.write(splat::halfDither(wet, seed), c);
 }
 
 // ---------------------------------------------------------------------------
@@ -621,7 +675,8 @@ kernel void k_dryAll(constant SplatUniforms& U                   [[buffer(BUF_UN
     if (ol.w > 0.0f) {
         float4 b = base.read(gid);
         float4 sf = surf.read(gid);
-        base.write(splat::f4(splat::lerp(b.xyz, ol.xyz, splat::oilCoverage(ol.w)), 1.0f), gid);
+        float cov = splat::oilCoverage(ol.w);
+        base.write(splat::f4(splat::lerp(b.xyz, ol.xyz, cov), b.w * (1.0f - cov)), gid);
         surf.write(splat::f4(sf.x, sf.y, sf.z + ol.w, sf.w), gid);
         oil.write(zero, gid);
     }
@@ -638,6 +693,8 @@ kernel void k_dryAll(constant SplatUniforms& U                   [[buffer(BUF_UN
 // ---------------------------------------------------------------------------
 static inline float2 heights(float4 pa, float4 sf, float4 ol, float4 wet, constant SplatUniforms& U)
 {
+    // A transparent export has no paper grain to light.
+    if (U.flags == SPLAT_COMPOSITE_CLEAR) pa.x = 0.5f;
     return splat::f2(splat::heightAt(pa, sf, ol, U.surface),
                      splat::waterSurfaceAt(pa, sf, ol, wet, U.surface));
 }
@@ -662,6 +719,7 @@ kernel void k_composite(constant SplatUniforms& U               [[buffer(BUF_UNI
                         texture2d<float, access::read> ink       [[texture(TEX_INK)]],
                         texture2d<float, access::sample> field   [[texture(TEX_CFIELD)]],
                         texture2d<float, access::read> stain     [[texture(TEX_STAIN)]],
+                        texture2d<float, access::read> lead      [[texture(TEX_LEAD)]],
                         texture2d<float, access::write> display  [[texture(TEX_DISPLAY)]],
                         uint2 tg  [[threadgroup_position_in_grid]],
                         uint2 tid [[thread_position_in_threadgroup]])
@@ -689,8 +747,11 @@ kernel void k_composite(constant SplatUniforms& U               [[buffer(BUF_UNI
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (!insideCanvas(p, U)) return;
 
+    bool clear = U.flags == SPLAT_COMPOSITE_CLEAR;
     splat::CompositeIn ci;
-    ci.base = base.read(c).xyz;
+    ci.base = base.read(c);
+    ci.paper = clear ? float3(1.0f) : splat::paperAlbedo(U.surfaceKind, pa.z, pa.w);
+    ci.lead = lead.read(c).xyz;
     ci.oilC = ol.xyz;
     ci.oilV = ol.w;
     ci.dryH = sf.z;
@@ -700,19 +761,21 @@ kernel void k_composite(constant SplatUniforms& U               [[buffer(BUF_UNI
     ci.susp = wet.xyz;
     ci.water = wet.w;
     ci.moist = saturate(coarseAt(field, p, U).z);
-    ci.paperH = pa.x;
+    ci.paperH = clear ? 0.5f : pa.x;
     ci.wc = height[i].y;
     ci.hl = height[i - 1].x;     ci.wl = height[i - 1].y;
     ci.hr = height[i + 1].x;     ci.wr = height[i + 1].y;
     ci.hu = height[i - side].x;  ci.wu = height[i - side].y;
     ci.hd = height[i + side].x;  ci.wd = height[i + side].y;
 
-    float3 lin = splat::composite(ci, U.surface, U.light.xyz);
-    float3 srgb = splat::linearToSrgb(lin);
-    // Triangular dither so smooth washes do not band in 8 bits.
+    float4 lit = splat::composite(ci, U.surface, U.light.xyz);
+    float3 srgb = splat::linearToSrgb(lit.xyz);
+    // Triangular dither so smooth washes do not band in 8 bits (not for a
+    // transparent export, where untouched paper must stay exactly white).
     uint h = splat::hash2i(p.x, p.y, 7u);
-    float dither = (splat::h01(h) + splat::h01(splat::hashU(h)) - 1.0f) / 255.0f;
-    display.write(splat::f4(clamp(srgb + float3(dither), float3(0.0f), float3(1.0f)), 1.0f), c);
+    float dither = clear ? 0.0f : (splat::h01(h) + splat::h01(splat::hashU(h)) - 1.0f) / 255.0f;
+    // Alpha: opaque on screen; for an export, how much the paper is hidden.
+    display.write(splat::f4(clamp(srgb + float3(dither), float3(0.0f), float3(1.0f)), clear ? lit.w : 1.0f), c);
 }
 
 // ---------------------------------------------------------------------------
