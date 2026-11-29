@@ -53,6 +53,15 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// Message for the UI if Metal setup failed.
     private(set) var setupError: String?
 
+    // Hooks for the offscreen checks and benchmarks in harness/.
+    /// Called with each command buffer just before it is committed.
+    var willCommit: ((MTLCommandBuffer) -> Void)?
+    /// Never acquire a drawable (no window to present into).
+    var offscreen = false
+    /// Work scheduled by the last submission, in 16 x 16 tiles.
+    private(set) var lastSimulatedTiles = 0
+    private(set) var lastCompositedTiles = 0
+
     // MARK: Metal objects
 
     let device: MTLDevice
@@ -321,6 +330,7 @@ final class Renderer: NSObject, MTKViewDelegate {
 
         flushStrokeDabs()
         dirty.clear()
+        lastCompositedTiles = 0
         var compute: MTLComputeCommandEncoder?
         func encoder() -> MTLComputeCommandEncoder {
             if let existing = compute { return existing }
@@ -401,7 +411,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         compute?.endEncoding()
 
         // Present when dirty. Retry on the next refresh if the drawable is unavailable.
-        if needsPresent {
+        if needsPresent && !offscreen {
             if let rpd = view.currentRenderPassDescriptor, let drawable = view.currentDrawable,
                let pipe = displayPipeline,
                let re = cb.makeRenderCommandEncoder(descriptor: rpd) {
@@ -420,6 +430,8 @@ final class Renderer: NSObject, MTKViewDelegate {
             }
         }
         metrics?.encoded(cb, since: encodeStart, bytes: device.currentAllocatedSize)
+        lastSimulatedTiles = simulated.count
+        willCommit?(cb)
         cb.commit()
     }
 
@@ -663,6 +675,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 count += 1
             }
         }
+        lastCompositedTiles = count
         var u = uniforms()
         u.tileCount = Int32(count)
         setUniforms(enc, u)

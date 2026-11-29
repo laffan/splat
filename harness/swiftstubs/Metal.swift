@@ -52,6 +52,7 @@ public protocol MTLCommandBuffer: AnyObject {
   func makeRenderCommandEncoder(descriptor: MTLRenderPassDescriptor) -> MTLRenderCommandEncoder?
   func present(_ drawable: MTLDrawable)
   func commit()
+  func waitUntilCompleted()
 }
 public protocol MTLCommandQueue: AnyObject { func makeCommandBuffer() -> MTLCommandBuffer? }
 public class MTLTextureDescriptor {
@@ -70,6 +71,8 @@ public protocol MTLDevice: AnyObject {
   func makeRenderPipelineState(descriptor: MTLRenderPipelineDescriptor) throws -> MTLRenderPipelineState
   func makeTexture(descriptor: MTLTextureDescriptor) -> MTLTexture?
   func makeBuffer(length: Int, options: MTLResourceOptions) -> MTLBuffer?
+  func makeLibrary(URL: URL) throws -> MTLLibrary
+  var name: String { get }
   var readWriteTextureSupport: MTLReadWriteTextureTier { get }
 }
 public func MTLCreateSystemDefaultDevice() -> MTLDevice? { nil }

@@ -9,3 +9,5 @@ xcrun -sdk macosx metallib "$out/Splat.air" -o "$out/default.metallib"
 xcrun -sdk macosx swiftc -O -import-objc-header Splat/Engine/Splat-Bridging-Header.h \
     Splat/Engine/*.swift harness/metal_check/main.swift -o "$out/run"
 "$out/run" "$out/default.metallib"
+# Cost of scripted strokes, compared with the commit before the ink rework.
+harness/metal_bench/bench.sh
