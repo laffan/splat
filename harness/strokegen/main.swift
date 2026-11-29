@@ -1,0 +1,350 @@
+// strokegen: drives the app's real StrokeEngine.swift with scripted Apple
+// Pencil input (240 Hz samples, 120 Hz frames) and writes the resulting
+// dab stream for the C++ harness (harness/run.cpp) to paint.
+//
+// Build (Linux):  swiftc -O ../Splat/Engine/StrokeEngine.swift strokegen/main.swift -o build/strokegen
+// Usage:          strokegen <scenario> <out.dabs>
+
+import Foundation
+
+// MARK: - Output
+
+final class DabWriter {
+    var data = Data()
+    func i32(_ v: Int32) { var x = v.littleEndian; withUnsafeBytes(of: &x) { data.append(contentsOf: $0) } }
+    func f32(_ v: Float) { var x = v.bitPattern.littleEndian; withUnsafeBytes(of: &x) { data.append(contentsOf: $0) } }
+    func header(width: Int, height: Int) {
+        data.append(contentsOf: Array("SPLD".utf8))
+        i32(1); i32(Int32(width)); i32(Int32(height))
+    }
+    func frame(time: Float, flags: Int32, tool: BrushConfig, color: SIMD3<Float>, snapshot: Int32, dabs: [Dab]) {
+        i32(0x454D_5246) // "FRME"
+        f32(time); i32(flags); i32(Int32(tool.kind.rawValue))
+        f32(tool.radius); f32(tool.load)
+        f32(color.x); f32(color.y); f32(color.z)
+        i32(snapshot); i32(Int32(dabs.count))
+        for d in dabs {
+            f32(d.pos.x); f32(d.pos.y); f32(d.dir.x); f32(d.dir.y); f32(d.azimuth.x); f32(d.azimuth.y)
+            f32(d.pressure); f32(d.altitude); f32(d.dt); f32(d.ds); f32(d.speed)
+            f32(d.reservoir); f32(d.seed); f32(d.strokeTime); f32(0); f32(0)
+        }
+    }
+}
+
+let FLAG_BEGIN: Int32 = 1, FLAG_END: Int32 = 2, FLAG_DRY: Int32 = 4, FLAG_SNAP: Int32 = 8
+
+func srgbToLinear(_ c: Float) -> Float {
+    c <= 0.04045 ? c / 12.92 : Float(pow(Double((c + 0.055) / 1.055), 2.4))
+}
+func color(_ r: Float, _ g: Float, _ b: Float) -> SIMD3<Float> {
+    SIMD3(srgbToLinear(r / 255), srgbToLinear(g / 255), srgbToLinear(b / 255))
+}
+
+// MARK: - Script
+
+struct StrokeSpec {
+    var tool: ToolKind
+    var radius: Float
+    var load: Float = 1
+    var color: SIMD3<Float> = SIMD3(0, 0, 0)
+    var duration: Double
+    var path: (Float) -> SIMD2<Float>
+    var pressure: (Float) -> Float = { _ in 0.5 }
+    var altitude: (Float) -> Float = { _ in 1.2 }
+    var azimuthAngle: (Float) -> Float = { _ in 0.8 }
+    /// Optional pause: (fraction of the path, seconds held still).
+    var pause: (Float, Double)? = nil
+}
+
+enum Action {
+    case stroke(StrokeSpec)
+    case wait(Double)
+    case snapshot(Int32)
+    case dry
+}
+
+final class Simulator {
+    let w = DabWriter()
+    let engine = StrokeEngine()
+    var time: Double = 1000          // arbitrary clock origin
+    let frameDt = 1.0 / 120.0
+    let sampleDt = 1.0 / 240.0
+    var lastTool = BrushConfig(kind: .pencil, radius: 4, load: 1)
+    var lastColor = SIMD3<Float>(0, 0, 0)
+    var pendingFlags: Int32 = 0
+    var pendingSnap: Int32 = -1
+
+    init(width: Int, height: Int) { w.header(width: width, height: height) }
+
+    func emitFrame() {
+        engine.tick(now: time)
+        let dabs = engine.drainDabs()
+        w.frame(time: Float(time - 1000), flags: pendingFlags, tool: lastTool, color: lastColor,
+                snapshot: pendingSnap, dabs: dabs)
+        pendingFlags = 0
+        pendingSnap = -1
+    }
+
+    func forceFor(_ p: Float) -> Float {
+        // Inverse of StrokeEngine.pressureCurve.
+        0.66 * Float(pow(Double(max(p, 0)), 1.0 / 0.8))
+    }
+
+    func sample(_ s: StrokeSpec, _ t: Float, at time: Double) -> StylusSample {
+        let az = s.azimuthAngle(t)
+        return StylusSample(position: s.path(t), force: forceFor(s.pressure(t)), altitude: s.altitude(t),
+                            azimuth: SIMD2(cos(az), sin(az)), timestamp: time)
+    }
+
+    func run(_ actions: [Action]) {
+        for a in actions {
+            switch a {
+            case .wait(let secs):
+                let frames = Int((secs / frameDt).rounded())
+                for _ in 0..<frames { time += frameDt; emitFrame() }
+            case .snapshot(let id):
+                pendingSnap = id
+                time += frameDt
+                emitFrame()
+            case .dry:
+                pendingFlags |= FLAG_DRY
+                time += frameDt
+                emitFrame()
+            case .stroke(let s):
+                lastTool = BrushConfig(kind: s.tool, radius: s.radius, load: s.load)
+                lastColor = s.color
+                // Timeline of samples: path time plus an optional pause.
+                let pauseDur = s.pause?.1 ?? 0
+                let total = s.duration + pauseDur
+                var st: Double = 0
+                var nextFrame = time + frameDt
+                engine.begin(sample(s, 0, at: time), config: lastTool)
+                pendingFlags |= FLAG_BEGIN
+                while st < total {
+                    st += sampleDt
+                    let now = time + sampleDt
+                    // map elapsed time to path fraction, holding still in the pause
+                    var pathTime = st
+                    if let (frac, dur) = s.pause {
+                        let pStart = Double(frac) * s.duration
+                        if st > pStart { pathTime = st > pStart + dur ? st - dur : pStart }
+                    }
+                    let t = Float(min(pathTime / s.duration, 1))
+                    time = now
+                    // While paused, the Pencil sends no new samples.
+                    let paused: Bool = {
+                        guard let (frac, dur) = s.pause else { return false }
+                        let pStart = Double(frac) * s.duration
+                        return st > pStart + sampleDt && st <= pStart + dur
+                    }()
+                    if !paused { engine.add(sample(s, t, at: now)) }
+                    if time >= nextFrame - 1e-9 { emitFrame(); nextFrame += frameDt }
+                }
+                engine.end(nil)
+                pendingFlags |= FLAG_END
+                time += frameDt
+                emitFrame()
+            }
+        }
+    }
+}
+
+// MARK: - Scenarios
+
+let W = 1400, H = 900
+
+func line(_ a: SIMD2<Float>, _ b: SIMD2<Float>) -> (Float) -> SIMD2<Float> { { t in a + (b - a) * t } }
+func wave(_ a: SIMD2<Float>, _ b: SIMD2<Float>, amp: Float, cycles: Float) -> (Float) -> SIMD2<Float> {
+    { t in
+        let p = a + (b - a) * t
+        let d = b - a
+        let n = SIMD2<Float>(-d.y, d.x) / max(simd_length_f(d), 1e-3)
+        return p + n * (amp * sin(t * cycles * 2 * .pi))
+    }
+}
+func zigzag(origin: SIMD2<Float>, width: Float, height: Float, rows: Int) -> (Float) -> SIMD2<Float> {
+    { t in
+        let r = t * Float(rows)
+        let i = min(Int(r), rows - 1)
+        let f = r - Float(i)
+        let x = (i % 2 == 0) ? f * width : (1 - f) * width
+        let y = (Float(i) + f) / Float(rows) * height
+        return origin + SIMD2(x, y)
+    }
+}
+
+func ramp(_ a: Float, _ b: Float) -> (Float) -> Float { { t in a + (b - a) * t } }
+func bell(_ lo: Float, _ hi: Float) -> (Float) -> Float { { t in lo + (hi - lo) * sin(t * .pi) } }
+
+let sepia = color(92, 52, 22)
+let black = color(12, 12, 14)
+let ultramarine = color(28, 52, 170)
+let cadYellow = color(250, 205, 20)
+let cadRed = color(205, 30, 30)
+let white = color(250, 250, 248)
+let phthaloGreen = color(10, 110, 80)
+
+func inkScenario() -> [Action] {
+    let R: Float = 14
+    return [
+        .stroke(StrokeSpec(tool: .ink, radius: R, color: black, duration: 1.4,
+                           path: wave(SIMD2(80, 120), SIMD2(1320, 120), amp: 40, cycles: 1.5),
+                           pressure: { t in 0.15 + 0.8 * sin(min(t * 1.3, 1) * .pi * 0.5) * (1 - 0.6 * t * t) })),
+        .stroke(StrokeSpec(tool: .ink, radius: R, color: black, duration: 0.14,
+                           path: line(SIMD2(100, 330), SIMD2(420, 220)), pressure: bell(0.2, 0.8))),
+        .stroke(StrokeSpec(tool: .ink, radius: 10, color: black, duration: 1.0,
+                           path: line(SIMD2(500, 300), SIMD2(900, 300)), pressure: { _ in 0.55 },
+                           pause: (0.5, 0.8))),
+        .stroke(StrokeSpec(tool: .ink, radius: 18, color: sepia, duration: 0.9,
+                           path: line(SIMD2(1000, 200), SIMD2(1300, 420)), pressure: bell(0.4, 0.9))),
+        .stroke(StrokeSpec(tool: .ink, radius: 18, color: ultramarine, duration: 0.9,
+                           path: line(SIMD2(1300, 220), SIMD2(1000, 420)), pressure: bell(0.4, 0.9))),
+        .stroke(StrokeSpec(tool: .ink, radius: 16, load: 0.35, color: black, duration: 0.6,
+                           path: wave(SIMD2(80, 560), SIMD2(1320, 600), amp: 25, cycles: 1), pressure: bell(0.5, 0.85))),
+        .snapshot(0),
+        .stroke(StrokeSpec(tool: .ink, radius: 12, color: sepia, duration: 0.8,
+                           path: line(SIMD2(200, 700), SIMD2(700, 700)), pressure: bell(0.4, 0.8))),
+        .wait(3.5),
+        .stroke(StrokeSpec(tool: .ink, radius: 12, color: ultramarine, duration: 0.6,
+                           path: line(SIMD2(450, 620), SIMD2(450, 820)), pressure: bell(0.4, 0.8))),
+        .stroke(StrokeSpec(tool: .ink, radius: 6, color: black, duration: 1.2,
+                           path: wave(SIMD2(800, 760), SIMD2(1320, 760), amp: 50, cycles: 2.5), pressure: bell(0.2, 0.6))),
+        .snapshot(1),
+        .wait(9.0),
+        .snapshot(2),
+    ]
+}
+
+func pencilScenario() -> [Action] {
+    let R: Float = 3.5
+    var a: [Action] = [
+        .stroke(StrokeSpec(tool: .pencil, radius: R, duration: 1.6,
+                           path: line(SIMD2(60, 60), SIMD2(1340, 60)), pressure: ramp(0.05, 1.0))),
+        .stroke(StrokeSpec(tool: .pencil, radius: R, duration: 1.2,
+                           path: wave(SIMD2(60, 130), SIMD2(1340, 130), amp: 20, cycles: 3), pressure: { _ in 0.25 })),
+    ]
+    // hatching patch
+    for i in 0..<26 {
+        let x = 80 + Float(i) * 9
+        a.append(.stroke(StrokeSpec(tool: .pencil, radius: R, duration: 0.12,
+                                    path: line(SIMD2(x, 220), SIMD2(x + 60, 420)), pressure: bell(0.2, 0.5))))
+    }
+    a += [
+        // side-of-lead shading
+        .stroke(StrokeSpec(tool: .pencil, radius: R, duration: 3.0,
+                           path: zigzag(origin: SIMD2(420, 220), width: 260, height: 200, rows: 18),
+                           pressure: { _ in 0.45 }, altitude: { _ in 0.42 }, azimuthAngle: { _ in 2.4 })),
+        // heavy, burnished
+        .stroke(StrokeSpec(tool: .pencil, radius: R, duration: 3.0,
+                           path: zigzag(origin: SIMD2(760, 220), width: 240, height: 200, rows: 30),
+                           pressure: { _ in 0.95 })),
+        .stroke(StrokeSpec(tool: .pencil, radius: R, duration: 3.0,
+                           path: zigzag(origin: SIMD2(760, 220), width: 240, height: 200, rows: 30),
+                           pressure: { _ in 0.95 })),
+        // light tone, many passes
+        .stroke(StrokeSpec(tool: .pencil, radius: R, duration: 3.0,
+                           path: zigzag(origin: SIMD2(1060, 220), width: 260, height: 200, rows: 34),
+                           pressure: { _ in 0.18 })),
+    ]
+    // pressure steps
+    for i in 0..<8 {
+        let p = 0.1 + Float(i) * 0.125
+        let y = 500 + Float(i) * 45
+        a.append(.stroke(StrokeSpec(tool: .pencil, radius: R, duration: 0.6,
+                                    path: line(SIMD2(80, y), SIMD2(600, y)), pressure: { _ in p })))
+    }
+    a.append(.stroke(StrokeSpec(tool: .pencil, radius: 2, duration: 1.5,
+                                path: wave(SIMD2(700, 560), SIMD2(1320, 820), amp: 60, cycles: 3), pressure: bell(0.2, 0.7))))
+    a.append(.snapshot(0))
+    return a
+}
+
+func oilScenario() -> [Action] {
+    let R: Float = 38
+    return [
+        .stroke(StrokeSpec(tool: .oil, radius: R, color: ultramarine, duration: 1.0,
+                           path: line(SIMD2(100, 150), SIMD2(900, 170)), pressure: bell(0.45, 0.75))),
+        .stroke(StrokeSpec(tool: .oil, radius: R, color: cadYellow, duration: 0.8,
+                           path: line(SIMD2(500, 40), SIMD2(520, 330)), pressure: bell(0.45, 0.8))),
+        .stroke(StrokeSpec(tool: .oil, radius: R, color: cadRed, duration: 0.9,
+                           path: line(SIMD2(100, 420), SIMD2(700, 420)), pressure: bell(0.5, 0.8))),
+        .stroke(StrokeSpec(tool: .oil, radius: R, color: white, duration: 0.7,
+                           path: line(SIMD2(380, 380), SIMD2(800, 470)), pressure: bell(0.5, 0.8))),
+        .stroke(StrokeSpec(tool: .oil, radius: R, load: 0, color: white, duration: 0.8,
+                           path: line(SIMD2(250, 260), SIMD2(800, 80)), pressure: bell(0.4, 0.7))),
+        .stroke(StrokeSpec(tool: .oil, radius: 26, load: 0.5, color: phthaloGreen, duration: 1.6,
+                           path: wave(SIMD2(80, 620), SIMD2(1340, 640), amp: 40, cycles: 1), pressure: bell(0.5, 0.75))),
+        .stroke(StrokeSpec(tool: .oil, radius: R, load: 0.45, color: cadRed, duration: 0.8,
+                           path: line(SIMD2(100, 800), SIMD2(800, 800)), pressure: { _ in 0.15 })),
+        .stroke(StrokeSpec(tool: .oil, radius: 60, color: cadYellow, duration: 1.0,
+                           path: wave(SIMD2(950, 300), SIMD2(1300, 500), amp: 60, cycles: 1), pressure: bell(0.5, 0.9))),
+        .stroke(StrokeSpec(tool: .oil, radius: 60, color: ultramarine, duration: 1.0,
+                           path: wave(SIMD2(950, 500), SIMD2(1300, 300), amp: 60, cycles: 1), pressure: bell(0.5, 0.9))),
+        .snapshot(0),
+    ]
+}
+
+func mixedScenario() -> [Action] {
+    var a: [Action] = []
+    // pencil sketch
+    for i in 0..<5 {
+        let y = 150 + Float(i) * 120
+        a.append(.stroke(StrokeSpec(tool: .pencil, radius: 3, duration: 1.0,
+                                    path: wave(SIMD2(80, y), SIMD2(1320, y + 40), amp: 30, cycles: 1.2), pressure: { _ in 0.7 })))
+    }
+    a += [
+        // ink over pencil
+        .stroke(StrokeSpec(tool: .ink, radius: 16, color: sepia, duration: 1.2,
+                           path: line(SIMD2(200, 80), SIMD2(300, 820)), pressure: bell(0.4, 0.9))),
+        .wait(4.0),
+        // oil over ink + pencil
+        .stroke(StrokeSpec(tool: .oil, radius: 45, color: cadYellow, duration: 1.2,
+                           path: line(SIMD2(120, 400), SIMD2(1000, 420)), pressure: bell(0.5, 0.8))),
+        // pencil over the wet paint
+        .stroke(StrokeSpec(tool: .pencil, radius: 3, duration: 0.8,
+                           path: wave(SIMD2(500, 330), SIMD2(900, 480), amp: 30, cycles: 2), pressure: { _ in 0.8 })),
+        // ink over the paint
+        .stroke(StrokeSpec(tool: .ink, radius: 10, color: ultramarine, duration: 0.8,
+                           path: line(SIMD2(700, 300), SIMD2(760, 560)), pressure: bell(0.4, 0.9))),
+        // a second oil stroke dragging through ink, pencil and yellow
+        .stroke(StrokeSpec(tool: .oil, radius: 40, color: cadRed, duration: 1.0,
+                           path: line(SIMD2(1100, 300), SIMD2(600, 560)), pressure: bell(0.5, 0.8))),
+        .wait(8.0),
+        .snapshot(0),
+    ]
+    return a
+}
+
+func paperTestScenario() -> [Action] {
+    var a: [Action] = []
+    let pressures: [Float] = [0.12, 0.3, 0.55, 0.9]
+    for (i, p) in pressures.enumerated() {
+        let x = 40 + Float(i) * 170
+        a.append(.stroke(StrokeSpec(tool: .pencil, radius: 3.5, duration: 2.5,
+                                    path: zigzag(origin: SIMD2(x, 40), width: 140, height: 160, rows: 24),
+                                    pressure: { _ in p })))
+        a.append(.stroke(StrokeSpec(tool: .pencil, radius: 3.5, duration: 2.5,
+                                    path: zigzag(origin: SIMD2(x, 240), width: 140, height: 160, rows: 8),
+                                    pressure: { _ in p }, altitude: { _ in 0.45 }, azimuthAngle: { _ in 2.4 })))
+    }
+    a.append(.snapshot(0))
+    return a
+}
+
+// MARK: - main
+
+let args = CommandLine.arguments
+guard args.count >= 3 else {
+    print("usage: strokegen <ink|pencil|oil|mixed> <out.dabs>")
+    exit(1)
+}
+let sim = Simulator(width: W, height: H)
+switch args[1] {
+case "ink": sim.run(inkScenario())
+case "pencil": sim.run(pencilScenario())
+case "oil": sim.run(oilScenario())
+case "mixed": sim.run(mixedScenario())
+case "papertest": sim.run(paperTestScenario())
+default: print("unknown scenario"); exit(1)
+}
+try sim.w.data.write(to: URL(fileURLWithPath: args[2]))

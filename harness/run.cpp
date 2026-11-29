@@ -1,0 +1,123 @@
+// run.cpp - replays a dab stream from strokegen through the CPU engine,
+// frame by frame exactly as Renderer.swift schedules GPU work, and writes
+// PPM snapshots.
+//
+// Usage: run <in.dabs> <surface 0|1|2> <out-prefix>
+
+#include "engine.h"
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+#include <algorithm>
+#include <cstdlib>
+
+static bool readAll(const char* path, std::vector<uint8_t>& out)
+{
+    FILE* f = fopen(path, "rb");
+    if (!f) return false;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    out.resize(size_t(n));
+    size_t got = fread(out.data(), 1, size_t(n), f);
+    fclose(f);
+    return got == size_t(n);
+}
+
+struct Reader {
+    const std::vector<uint8_t>& b;
+    size_t o = 0;
+    bool more() const { return o < b.size(); }
+    int32_t i32() { int32_t v; memcpy(&v, &b[o], 4); o += 4; return v; }
+    float f32() { float v; memcpy(&v, &b[o], 4); o += 4; return v; }
+};
+
+static void writePPM(const std::string& path, int W, int H, const std::vector<uint8_t>& rgb)
+{
+    FILE* f = fopen(path.c_str(), "wb");
+    fprintf(f, "P6 %d %d 255\n", W, H);
+    fwrite(rgb.data(), 1, rgb.size(), f);
+    fclose(f);
+}
+
+int main(int argc, char** argv)
+{
+    if (argc < 4) { fprintf(stderr, "usage: run <in.dabs> <surface> <out-prefix>\n"); return 1; }
+    std::vector<uint8_t> buf;
+    if (!readAll(argv[1], buf)) { fprintf(stderr, "cannot read %s\n", argv[1]); return 1; }
+    int surface = atoi(argv[2]);
+    std::string prefix = argv[3];
+
+    Reader r{buf};
+    if (memcmp(buf.data(), "SPLD", 4) != 0) { fprintf(stderr, "bad magic\n"); return 1; }
+    r.o = 4;
+    r.i32();
+    int W = r.i32(), H = r.i32();
+
+    Engine e;
+    e.init(W, H, surface, 264.0f / 25.4f);
+
+    const float frameDt = 1.0f / 120.0f;
+    int frames = 0;
+    std::vector<SplatDab> dabs;
+    while (r.more()) {
+        int32_t tag = r.i32();
+        if (tag != 0x454D5246) { fprintf(stderr, "bad frame tag\n"); return 1; }
+        float time = r.f32(); (void)time;
+        int32_t flags = r.i32();
+        int32_t tool = r.i32();
+        float radius = r.f32(), load = r.f32();
+        float cr = r.f32(), cg = r.f32(), cb = r.f32();
+        int32_t snap = r.i32();
+        int32_t count = r.i32();
+        dabs.resize(size_t(count));
+        for (int i = 0; i < count; ++i) {
+            SplatDab& d = dabs[size_t(i)];
+            d.pos = simd_float2{r.f32(), r.f32()};
+            d.dir = simd_float2{r.f32(), r.f32()};
+            d.azimuth = simd_float2{r.f32(), r.f32()};
+            d.pressure = r.f32(); d.altitude = r.f32(); d.dt = r.f32(); d.ds = r.f32();
+            d.speed = r.f32(); d.reservoir = r.f32(); d.seed = r.f32(); d.strokeTime = r.f32();
+            d.pad0 = r.f32(); d.pad1 = r.f32();
+        }
+
+        e.U.tool.kind = tool;
+        e.U.tool.radius = radius;
+        e.U.tool.load = load;
+        e.U.tool.color = simd_float4{cr, cg, cb, 1.0f};
+        e.U.tool.bristles = std::max(16.0f, std::min(radius * 0.5f, 80.0f));
+
+        if (flags & 4) e.dryAll();
+
+        if (tool == SPLAT_TOOL_PENCIL) {
+            e.pencil(dabs);
+        } else if (tool == SPLAT_TOOL_INK) {
+            e.inkDeposit(dabs);
+        } else if (tool == SPLAT_TOOL_OIL) {
+            if ((flags & 1) && !dabs.empty()) e.oilBrushLoad(dabs[0]);
+            for (const SplatDab& d : dabs) e.oilDab(d);
+        }
+        // Two ink substeps per 120 Hz frame, as on the device.
+        for (int s = 0; s < 2; ++s) e.inkSimStep(frameDt * 0.5f);
+
+        ++frames;
+        if (getenv("SPLAT_STATS") && frames % 30 == 0) {
+            float maxH = 0, sumH = 0, maxM = 0; long wetN = 0;
+            for (int y = 0; y < e.H; ++y) for (int x = 0; x < e.W; ++x) {
+                float h = e.inkA.read(x, y).w, m = e.moistA.read(x, y).x;
+                if (h > 0) { wetN++; sumH += h; maxH = std::max(maxH, h); }
+                maxM = std::max(maxM, m);
+            }
+            fprintf(stderr, "f%5d wet=%7ld meanH=%.3f maxH=%.3f maxM=%.3f\n", frames, wetN, wetN ? sumH / wetN : 0.0f, maxH, maxM);
+        }
+        if (snap >= 0) {
+            std::vector<uint8_t> rgb;
+            e.composite(rgb);
+            std::string path = prefix + "_" + std::to_string(snap) + ".ppm";
+            writePPM(path, W, H, rgb);
+            fprintf(stderr, "frame %d: wrote %s\n", frames, path.c_str());
+        }
+    }
+    return 0;
+}

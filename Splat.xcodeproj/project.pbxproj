@@ -1,0 +1,313 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		207538BE6BE4B562A8EB9320 /* SplatApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 401B313243642A3CE492071A /* SplatApp.swift */; };
+		080609668DFF3AB32D60D35F /* CanvasViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4A55BFF019DB56F1CDD968CE /* CanvasViewController.swift */; };
+		4E551943381EE753AFD9A99A /* CanvasView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 624329FAC2E21455963B6E81 /* CanvasView.swift */; };
+		808166C5BAB9450FD4D8EF6C /* StrokeEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2058E1A942335CEAFFB3935C /* StrokeEngine.swift */; };
+		B6E43FAA3ED6AC93D2E7D04B /* Renderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 24B9228D2791A03BBB08A3BA /* Renderer.swift */; };
+		A7E195D21058EE6BD8FA46DA /* Kernels.metal in Sources */ = {isa = PBXBuildFile; fileRef = 7835597F8ACC46E1082F43E0 /* Kernels.metal */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		401B313243642A3CE492071A /* SplatApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SplatApp.swift"; sourceTree = "<group>"; };
+		4A55BFF019DB56F1CDD968CE /* CanvasViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "CanvasViewController.swift"; sourceTree = "<group>"; };
+		624329FAC2E21455963B6E81 /* CanvasView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "CanvasView.swift"; sourceTree = "<group>"; };
+		2058E1A942335CEAFFB3935C /* StrokeEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "StrokeEngine.swift"; sourceTree = "<group>"; };
+		24B9228D2791A03BBB08A3BA /* Renderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Renderer.swift"; sourceTree = "<group>"; };
+		F902DAB156B6ABF2E1450A78 /* Splat-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "Splat-Bridging-Header.h"; sourceTree = "<group>"; };
+		E4915314BDB2AC8B972859F0 /* SplatTypes.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "SplatTypes.h"; sourceTree = "<group>"; };
+		F768F89F497FEC5EEFA4C210 /* SplatCompat.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "SplatCompat.h"; sourceTree = "<group>"; };
+		71144275721C3BC307DC6C10 /* SplatCore.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "SplatCore.h"; sourceTree = "<group>"; };
+		7835597F8ACC46E1082F43E0 /* Kernels.metal */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.metal; path = "Kernels.metal"; sourceTree = "<group>"; };
+		BF3E85D27AB3F5D183A2A628 /* Splat.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Splat.app; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		424153ED3CD079DB4DB459AF /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		518DA81DB9B99529C0C0AEBE = {
+			isa = PBXGroup;
+			children = (
+				284162AC06FBFB6458D13476 /* Splat */,
+				2F3A6B1E78F896718625FF06 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		2F3A6B1E78F896718625FF06 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				BF3E85D27AB3F5D183A2A628 /* Splat.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		284162AC06FBFB6458D13476 /* Splat */ = {
+			isa = PBXGroup;
+			children = (
+				D1D0524B025E57AFFF263442 /* App */,
+				D9EE146D61DB24F0808A7F5E /* Engine */,
+				951F2DC6E7FD8987C1EAD216 /* Shaders */,
+			);
+			path = Splat;
+			sourceTree = "<group>";
+		};
+		D1D0524B025E57AFFF263442 /* App */ = {
+			isa = PBXGroup;
+			children = (
+				401B313243642A3CE492071A /* SplatApp.swift */,
+				4A55BFF019DB56F1CDD968CE /* CanvasViewController.swift */,
+				624329FAC2E21455963B6E81 /* CanvasView.swift */,
+			);
+			path = App;
+			sourceTree = "<group>";
+		};
+		D9EE146D61DB24F0808A7F5E /* Engine */ = {
+			isa = PBXGroup;
+			children = (
+				2058E1A942335CEAFFB3935C /* StrokeEngine.swift */,
+				24B9228D2791A03BBB08A3BA /* Renderer.swift */,
+				F902DAB156B6ABF2E1450A78 /* Splat-Bridging-Header.h */,
+			);
+			path = Engine;
+			sourceTree = "<group>";
+		};
+		951F2DC6E7FD8987C1EAD216 /* Shaders */ = {
+			isa = PBXGroup;
+			children = (
+				E4915314BDB2AC8B972859F0 /* SplatTypes.h */,
+				F768F89F497FEC5EEFA4C210 /* SplatCompat.h */,
+				71144275721C3BC307DC6C10 /* SplatCore.h */,
+				7835597F8ACC46E1082F43E0 /* Kernels.metal */,
+			);
+			path = Shaders;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		583FDD7D109072EB70C37094 /* Splat */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = F2F62AAE534BA46EC59716F3 /* Build configuration list for PBXNativeTarget "Splat" */;
+			buildPhases = (
+				7A70D71C385290AF96BF1031 /* Sources */,
+				424153ED3CD079DB4DB459AF /* Frameworks */,
+				285BB1C1430063331E9F5DD0 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = Splat;
+			productName = Splat;
+			productReference = BF3E85D27AB3F5D183A2A628 /* Splat.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		46F86FAA6BBF9AC94A7E4595 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1500;
+				LastUpgradeCheck = 1500;
+				TargetAttributes = {
+					583FDD7D109072EB70C37094 = {
+						CreatedOnToolsVersion = 15.0;
+					};
+				};
+			};
+			buildConfigurationList = 7EF2517A8FE63F4681EC5EEA /* Build configuration list for PBXProject "Splat" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = 518DA81DB9B99529C0C0AEBE;
+			productRefGroup = 2F3A6B1E78F896718625FF06 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				583FDD7D109072EB70C37094 /* Splat */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		285BB1C1430063331E9F5DD0 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		7A70D71C385290AF96BF1031 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				207538BE6BE4B562A8EB9320 /* SplatApp.swift in Sources */,
+				080609668DFF3AB32D60D35F /* CanvasViewController.swift in Sources */,
+				4E551943381EE753AFD9A99A /* CanvasView.swift in Sources */,
+				808166C5BAB9450FD4D8EF6C /* StrokeEngine.swift in Sources */,
+				B6E43FAA3ED6AC93D2E7D04B /* Renderer.swift in Sources */,
+				A7E195D21058EE6BD8FA46DA /* Kernels.metal in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		969595A508627F35A110362C /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = "NO";
+				CLANG_ENABLE_MODULES = "YES";
+				CLANG_ENABLE_OBJC_ARC = "YES";
+				COPY_PHASE_STRIP = "NO";
+				DEBUG_INFORMATION_FORMAT = "dwarf";
+				ENABLE_STRICT_OBJC_MSGSEND = "YES";
+				ENABLE_TESTABILITY = "YES";
+				ENABLE_USER_SCRIPT_SANDBOXING = "YES";
+				GCC_C_LANGUAGE_STANDARD = "gnu17";
+				GCC_DYNAMIC_NO_PIC = "NO";
+				GCC_OPTIMIZATION_LEVEL = "0";
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"DEBUG=1",
+					"$(inherited)",
+				);
+				IPHONEOS_DEPLOYMENT_TARGET = "17.0";
+				MTL_ENABLE_DEBUG_INFO = "INCLUDE_SOURCE";
+				MTL_FAST_MATH = "YES";
+				ONLY_ACTIVE_ARCH = "YES";
+				SDKROOT = "iphoneos";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+			name = Debug;
+		};
+		4C95F91A6D5CD87BB5DB8FDD /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = "NO";
+				CLANG_ENABLE_MODULES = "YES";
+				CLANG_ENABLE_OBJC_ARC = "YES";
+				COPY_PHASE_STRIP = "NO";
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = "NO";
+				ENABLE_STRICT_OBJC_MSGSEND = "YES";
+				ENABLE_USER_SCRIPT_SANDBOXING = "YES";
+				GCC_C_LANGUAGE_STANDARD = "gnu17";
+				IPHONEOS_DEPLOYMENT_TARGET = "17.0";
+				MTL_ENABLE_DEBUG_INFO = "NO";
+				MTL_FAST_MATH = "YES";
+				SDKROOT = "iphoneos";
+				SWIFT_COMPILATION_MODE = "wholemodule";
+				VALIDATE_PRODUCT = "YES";
+			};
+			name = Release;
+		};
+		A3FD2624D90AA76C1E18FB70 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = "Automatic";
+				CURRENT_PROJECT_VERSION = "1";
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = "YES";
+				INFOPLIST_KEY_CFBundleDisplayName = "Splat";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = "YES";
+				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = "YES";
+				INFOPLIST_KEY_UILaunchScreen_Generation = "YES";
+				INFOPLIST_KEY_UIStatusBarHidden = "YES";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				IPHONEOS_DEPLOYMENT_TARGET = "17.0";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = "0.1";
+				PRODUCT_BUNDLE_IDENTIFIER = "org.splatpaint.splat";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = "NO";
+				SWIFT_EMIT_LOC_STRINGS = "YES";
+				SWIFT_OBJC_BRIDGING_HEADER = "Splat/Engine/Splat-Bridging-Header.h";
+				SWIFT_VERSION = "5.0";
+				TARGETED_DEVICE_FAMILY = "2";
+			};
+			name = Debug;
+		};
+		CB4CAEBFF1A865FD02635BC0 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = "Automatic";
+				CURRENT_PROJECT_VERSION = "1";
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = "YES";
+				INFOPLIST_KEY_CFBundleDisplayName = "Splat";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = "YES";
+				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = "YES";
+				INFOPLIST_KEY_UILaunchScreen_Generation = "YES";
+				INFOPLIST_KEY_UIStatusBarHidden = "YES";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				IPHONEOS_DEPLOYMENT_TARGET = "17.0";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = "0.1";
+				PRODUCT_BUNDLE_IDENTIFIER = "org.splatpaint.splat";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = "NO";
+				SWIFT_EMIT_LOC_STRINGS = "YES";
+				SWIFT_OBJC_BRIDGING_HEADER = "Splat/Engine/Splat-Bridging-Header.h";
+				SWIFT_VERSION = "5.0";
+				TARGETED_DEVICE_FAMILY = "2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		7EF2517A8FE63F4681EC5EEA /* Build configuration list for PBXProject "Splat" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				969595A508627F35A110362C /* Debug */,
+				4C95F91A6D5CD87BB5DB8FDD /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		F2F62AAE534BA46EC59716F3 /* Build configuration list for PBXNativeTarget "Splat" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A3FD2624D90AA76C1E18FB70 /* Debug */,
+				CB4CAEBFF1A865FD02635BC0 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 46F86FAA6BBF9AC94A7E4595 /* Project object */;
+}

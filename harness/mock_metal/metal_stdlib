@@ -1,0 +1,63 @@
+// Mock <metal_stdlib>: just enough Metal Shading Language surface, with the
+// same (strict) signatures as Metal, for clang to type-check Kernels.metal
+// and SplatCore.h on Linux. It is never executed.
+#pragma once
+#include <simd/simd.h>
+
+#define kernel
+#define vertex
+#define fragment
+#define constant const
+#define device
+#define thread
+#define threadgroup static
+
+typedef unsigned int uint;
+typedef unsigned char uchar;
+typedef simd_float2 float2;
+typedef simd_float3 float3;
+typedef simd_float4 float4;
+typedef simd_int2 int2;
+typedef simd_int4 int4;
+typedef simd_uint2 uint2;
+typedef unsigned int uint3 __attribute__((ext_vector_type(3)));
+
+namespace metal {
+
+enum class access { read, write, read_write, sample };
+enum class filter { nearest, linear };
+enum class address { clamp_to_edge, repeat };
+struct sampler { constexpr sampler(filter, address) {} };
+
+template <typename T, access A = access::sample> struct texture2d;
+template <access A> struct texture2d<float, A> {
+    float4 read(uint2 coord, uint lod = 0) const;
+    void write(float4 v, uint2 coord, uint lod = 0) const;
+    float4 sample(sampler s, float2 coord) const;
+    uint get_width() const;
+    uint get_height() const;
+};
+
+struct atomic_uint { unsigned int v; };
+enum memory_order { memory_order_relaxed };
+void atomic_store_explicit(atomic_uint* a, uint v, memory_order o);
+uint atomic_load_explicit(atomic_uint* a, memory_order o);
+enum class mem_flags { mem_none, mem_threadgroup, mem_device };
+void threadgroup_barrier(mem_flags f);
+
+#define MOCK_S1(F) float F(float x);
+#define MOCK_V1(F) MOCK_S1(F) float2 F(float2 x); float3 F(float3 x); float4 F(float4 x);
+#define MOCK_V2(F) float F(float a, float b); float2 F(float2 a, float2 b); float3 F(float3 a, float3 b); float4 F(float4 a, float4 b);
+#define MOCK_V3(F) float F(float a, float b, float c); float2 F(float2 a, float2 b, float2 c); float3 F(float3 a, float3 b, float3 c); float4 F(float4 a, float4 b, float4 c);
+MOCK_V1(exp) MOCK_V1(exp2) MOCK_V1(log) MOCK_V1(log2) MOCK_V1(sqrt) MOCK_V1(rsqrt)
+MOCK_V1(sin) MOCK_V1(cos) MOCK_V1(floor) MOCK_V1(ceil) MOCK_V1(round) MOCK_V1(abs)
+MOCK_V1(fract) MOCK_V1(saturate) MOCK_V1(sign)
+MOCK_V2(pow) MOCK_V2(min) MOCK_V2(max) MOCK_V2(step) MOCK_V2(fmod) MOCK_V2(atan2)
+MOCK_V3(clamp) MOCK_V3(mix) MOCK_V3(smoothstep)
+int min(int a, int b); int max(int a, int b); int clamp(int x, int a, int b); int abs(int x);
+uint min(uint a, uint b); uint max(uint a, uint b);
+float dot(float2 a, float2 b); float dot(float3 a, float3 b); float dot(float4 a, float4 b);
+float length(float2 v); float length(float3 v); float distance(float2 a, float2 b);
+float2 normalize(float2 v); float3 normalize(float3 v);
+
+} // namespace metal

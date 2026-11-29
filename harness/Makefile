@@ -1,0 +1,47 @@
+# Verification harness for the Splat paint engine (Linux, clang + Swift).
+#
+#   make check     strict syntax/type check of Kernels.metal against a mock
+#                  metal_stdlib (catches C++-level mistakes, not Metal-only rules)
+#   make run       build everything, render all scenarios on all surfaces
+#                  into build/out/*.png
+#
+# SWIFTC defaults to swiftc on PATH.
+
+SWIFTC   ?= swiftc
+CXX      := clang++
+SHADERS  := ../Splat/Shaders
+CXXFLAGS := -std=c++17 -O2 -fopenmp -DSPLAT_HARNESS -flax-vector-conversions=none \
+            -Wall -Wextra -Wno-unused-parameter -I. -I$(SHADERS)
+BUILD    := build
+SCENARIOS := ink pencil oil mixed
+SURFACES  := 0 1 2
+
+.PHONY: all check run clean
+
+all: $(BUILD)/run $(BUILD)/strokegen
+
+$(BUILD):
+	mkdir -p $(BUILD)/out
+
+$(BUILD)/run: run.cpp engine.cpp engine.h $(SHADERS)/SplatCore.h $(SHADERS)/SplatCompat.h $(SHADERS)/SplatTypes.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) run.cpp engine.cpp -o $@
+
+$(BUILD)/strokegen: strokegen/main.swift ../Splat/Engine/StrokeEngine.swift | $(BUILD)
+	$(SWIFTC) -O ../Splat/Engine/StrokeEngine.swift strokegen/main.swift -o $@
+
+check:
+	$(CXX) -std=c++17 -fsyntax-only -x c++ -D__METAL_VERSION__=300 -flax-vector-conversions=none \
+	    -Wall -Wno-unknown-attributes -Wno-unused-function -Imock_metal -I$(SHADERS) $(SHADERS)/Kernels.metal
+	@echo "Kernels.metal: mock compile OK"
+
+run: all
+	@for sc in $(SCENARIOS); do \
+	    $(BUILD)/strokegen $$sc $(BUILD)/$$sc.dabs || exit 1; \
+	    for sf in $(SURFACES); do \
+	        $(BUILD)/run $(BUILD)/$$sc.dabs $$sf $(BUILD)/out/$${sc}_s$$sf || exit 1; \
+	    done; \
+	done
+	python3 topng.py $(BUILD)/out
+
+clean:
+	rm -rf $(BUILD)
