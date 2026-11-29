@@ -29,7 +29,10 @@ public protocol MTLComputeCommandEncoder: MTLCommandEncoder {
   func dispatchThreads(_ threadsPerGrid: MTLSize, threadsPerThreadgroup: MTLSize)
   func dispatchThreadgroups(_ threadgroupsPerGrid: MTLSize, threadsPerThreadgroup: MTLSize)
 }
-public protocol MTLBlitCommandEncoder: MTLCommandEncoder { func copy(from sourceTexture: MTLTexture, to destinationTexture: MTLTexture)
+public protocol MTLBlitCommandEncoder: MTLCommandEncoder {
+  func copy(from sourceBuffer: MTLBuffer, sourceOffset: Int, sourceBytesPerRow: Int, sourceBytesPerImage: Int, sourceSize: MTLSize, to destinationTexture: MTLTexture, destinationSlice: Int, destinationLevel: Int, destinationOrigin: MTLOrigin)
+  func copy(from sourceTexture: MTLTexture, sourceSlice: Int, sourceLevel: Int, sourceOrigin: MTLOrigin, sourceSize: MTLSize, to destinationBuffer: MTLBuffer, destinationOffset: Int, destinationBytesPerRow: Int, destinationBytesPerImage: Int)
+  func copy(from sourceTexture: MTLTexture, to destinationTexture: MTLTexture)
   func copy(from sourceTexture: MTLTexture, sourceSlice: Int, sourceLevel: Int, sourceOrigin: MTLOrigin, sourceSize: MTLSize, to destinationTexture: MTLTexture, destinationSlice: Int, destinationLevel: Int, destinationOrigin: MTLOrigin) }
 public protocol MTLRenderCommandEncoder: MTLCommandEncoder {
   func setRenderPipelineState(_ pipelineState: MTLRenderPipelineState)

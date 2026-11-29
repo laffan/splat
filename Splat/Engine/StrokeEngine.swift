@@ -70,12 +70,14 @@ public final class StrokeEngine {
 
     /// Raw samples not yet fully consumed by the spline (at most 4 kept).
     private var points: [StylusSample] = []
+    private var previousPoint: StylusSample?
     private var pending: [Dab] = []
 
+    private var lastMotionTime: Double = 0
+    private var lastMotionPos = SIMD2<Float>(0, 0)
     private var strokeStart: Double = 0
     private var lastDabTime: Double = 0
     private var lastDabPos = SIMD2<Float>(0, 0)
-    private var hasDab = false
     private var carry: Float = 0            // arc length since the last dab
     private var reservoir: Float = 1
     private var smoothPressure: Float = 0
@@ -110,12 +112,14 @@ public final class StrokeEngine {
     public func begin(_ s: StylusSample, config: BrushConfig) {
         self.config = config
         isActive = true
+        previousPoint = nil
         points = [s]
         pending.removeAll(keepingCapacity: true)
+        lastMotionTime = s.timestamp
+        lastMotionPos = s.position
         strokeStart = s.timestamp
         lastDabTime = s.timestamp
         lastDabPos = s.position
-        hasDab = false
         carry = 0
         reservoir = config.kind == .oil ? config.load : 1
         smoothPressure = StrokeEngine.pressureCurve(s.force)
@@ -135,6 +139,10 @@ public final class StrokeEngine {
                 return
             }
         }
+        if simd_distance_f(lastMotionPos, s.position) >= 0.05 {
+            lastMotionTime = s.timestamp
+            lastMotionPos = s.position
+        }
         points.append(s)
         if points.count > 4 { points.removeFirst(points.count - 4) }
         // Segment p1 -> p2 is final once p3 exists (one sample of latency,
@@ -142,7 +150,7 @@ public final class StrokeEngine {
         if points.count == 4 {
             walkSegment(points[0], points[1], points[2], points[3])
         } else if points.count == 3 {
-            walkSegment(points[0], points[0], points[1], points[2])
+            walkSegment(previousPoint ?? points[0], points[0], points[1], points[2])
         }
     }
 
@@ -150,40 +158,58 @@ public final class StrokeEngine {
         guard isActive else { return }
         if let s = s { add(s) }
         flushTail()
+        // Carry is the distance from the last regularly spaced dab to lift.
+        // Finish broad strokes at the actual tip using only that remainder.
+        if config.kind != .oil, carry > 0.05, let last = points.last {
+            updateDirection(towards: last.position)
+            emitDab(at: last, pressure: smoothPressure,
+                    dt: Float(max(last.timestamp - lastDabTime, 0)), ds: carry)
+        }
         isActive = false
         points.removeAll()
     }
 
-    /// Called once per display frame with the current time.
-    /// * If the pencil has paused, the path is completed up to it (the
-    ///   spline otherwise waits for one more sample).
-    /// * While an ink brush rests on the paper, ink keeps flowing out.
+    /// Commit the latest measured tip position in time for this refresh.
+    /// A stationary ink brush continues to feed its pool between input events.
     public func tick(now: Double) {
-        guard isActive, hasDab else { return }
-        if let last = points.last, now - last.timestamp > 0.012, points.count >= 2 {
-            flushTail()
-        }
+        guard isActive, let last = points.last else { return }
+        if config.kind != .oil || now - last.timestamp > 0.012 { flushTail() }
         guard config.kind == .ink else { return }
+
+        if now - lastMotionTime < 0.012 {
+            // Wide brushes may move less than one spacing for several frames.
+            // Account for that short travel at the tip before lag is visible.
+            if last.timestamp - lastDabTime >= 1.0 / 60.0 && carry > 0.05 {
+                updateDirection(towards: last.position)
+                emitDab(at: last, pressure: smoothPressure, dt: Float(last.timestamp - lastDabTime), ds: carry)
+                carry = 0
+            }
+            return
+        }
+
         let idle = now - lastDabTime
-        guard idle > 1.0 / 120.0, let last = points.last else { return }
+        guard idle >= 1.0 / 240.0 else { return }
         var s = last
-        s.position = lastDabPos
         s.timestamp = now
-        smoothSpeed *= 0.5
-        emitDab(at: s, pressure: smoothPressure, dt: Float(min(idle, 1.0 / 30.0)), ds: 0)
+        smoothSpeed *= Float(exp(-idle * 80))
+        emitDab(at: s, pressure: smoothPressure, dt: Float(min(idle, 1.0 / 15.0)), ds: carry)
+        carry = 0
     }
 
-    /// Walks the not-yet-final last segment with an extrapolated tangent and
-    /// restarts the spline from the newest sample.
     private func flushTail() {
         let n = points.count
         guard n >= 2 else { return }
-        let p0 = points[max(n - 3, 0)]
-        let p1 = points[n - 2]
-        let p2 = points[n - 1]
-        walkSegment(p0, p1, p2, p2)
-        points = [p2]
+        let p1 = points[n - 2], p2 = points[n - 1]
+        let p0 = n >= 3 ? points[n - 3] : (previousPoint ?? p1)
+        var ahead = p2
+        if config.kind != .oil { ahead.position += p2.position - p1.position }
+        walkSegment(p0, p1, p2, ahead)
+        previousPoint = p1
+        points.removeAll(keepingCapacity: true)
+        points.append(p2)
     }
+
+    public var hasPendingDabs: Bool { !pending.isEmpty }
 
     public func drainDabs() -> [Dab] {
         let out = pending
@@ -200,12 +226,15 @@ public final class StrokeEngine {
         let R = config.radius
         switch config.kind {
         case .pencil:
-            return max(0.5, 0.12 * R)
+            // Graphite is deposited per unit distance. Overlap just enough
+            // to keep the narrow point continuous at light pressure.
+            let tipRadius: Float = R * (0.52 + 0.48 * pressure)
+            return max(0.5, 0.52 * tipRadius)
         case .ink:
             // Must follow the brush's pressure -> radius law in SplatCore.h
             // (inkBrushDeposit) so a hairline does not bead.
-            let r = R * (0.07 + 0.93 * Float(pow(Double(max(pressure, 0)), 1.15)))
-            return max(0.5, 0.15 * max(r, 0.8))
+            let r = R * (0.07 + 0.93 * pressure * (0.75 + 0.25 * pressure))
+            return max(0.5, 0.34 * max(r, 0.8))
         case .oil:
             // oilFootprint() in SplatCore.h.
             let f = 0.5 + 0.5 * Float(pow(Double(max(pressure, 0)), 0.65))
@@ -216,7 +245,7 @@ public final class StrokeEngine {
     /// Conservative pixel radius around a dab centre that a dab can touch.
     public static func reach(for config: BrushConfig) -> Float {
         switch config.kind {
-        case .pencil: return config.radius * 1.1 * 4.2 + 3
+        case .pencil: return config.radius * 5.05 + 2
         case .ink: return config.radius * 1.5 + 3
         case .oil: return config.radius * 1.42 + 3
         }
@@ -228,27 +257,46 @@ public final class StrokeEngine {
         let a = p1.position
         let b = p2.position
         let chord = simd_distance_f(a, b)
-        let dtSeg = max(p2.timestamp - p1.timestamp, 1e-4)
+        // Display ticks may already have accounted for time spent pooling
+        // at p1. Resume from the last deposit when that happens.
+        let startTime = max(p1.timestamp, lastDabTime)
+        let dtSeg = max(p2.timestamp - startTime, 0)
 
-        // Pressure is smoothed lightly: Pencil force has a little jitter.
+        // Match the original response at 240 Hz across coalesced input rates.
+        let sampleInterval = max(0, p2.timestamp - p1.timestamp)
         let targetP = StrokeEngine.pressureCurve(p2.force)
         let startP = smoothPressure
-        let endP = startP + (targetP - startP) * 0.6
+        let blend: Float = config.kind == .oil ? 0.6 : Float(-expm1(-220 * sampleInterval))
+        let endP = startP + (targetP - startP) * blend
 
-        let segSpeed = chord / Float(dtSeg)
-        smoothSpeed += (segSpeed - smoothSpeed) * 0.35
+        let segSpeed = chord / Float(max(dtSeg, 1e-4))
+        let speedBlend: Float = config.kind == .oil ? 0.35 : Float(-expm1(-103 * sampleInterval))
+        smoothSpeed += (segSpeed - smoothSpeed) * speedBlend
 
-        if chord < 0.05 {
+        if chord < 1e-5 {
             smoothPressure = endP
             return
         }
 
-        // Sample the centripetal Catmull-Rom curve finely and walk its arc.
-        let steps = max(2, min(64, Int(chord / 0.5)))
+        // Hermite form of the centripetal Catmull-Rom segment. Compute
+        // its tangents once per input sample. Straight, evenly sampled
+        // runs need just one line segment, regardless of stroke speed.
+        let span = chord.squareRoot()
+        let before = max(simd_distance_f(p0.position, a).squareRoot(), 1e-4)
+        let after = max(simd_distance_f(b, p3.position).squareRoot(), 1e-4)
+        let delta = b - a
+        let m1 = span * ((a - p0.position) / before - (b - p0.position) / (before + span)) + delta
+        let m2 = span * ((p3.position - b) / after - (p3.position - a) / (span + after)) + delta
+        let cubic = m1 + m2 - 2 * delta
+        let quadratic = 3 * delta - 2 * m1 - m2
+        // Linear interpolation error is bounded by max |P''| / (8*n*n).
+        // Limit chord error to 1/8 pixel, including at tight turns.
+        let curvature = max(simd_length_f(2 * quadratic), simd_length_f(6 * cubic + 2 * quadratic))
+        let steps = max(1, min(64, Int(ceil(curvature.squareRoot()))))
         var prev = a
         for i in 1...steps {
             let t = Float(i) / Float(steps)
-            let pt = catmullRom(p0.position, a, b, p3.position, t)
+            let pt = i == steps ? b : a + ((cubic * t + quadratic) * t + m1) * t
             let segLen = simd_distance_f(prev, pt)
             if segLen <= 0 { continue }
             var walked: Float = 0
@@ -265,7 +313,7 @@ public final class StrokeEngine {
                 updateDirection(towards: pos)
                 var s = p1
                 s.position = pos
-                s.timestamp = p1.timestamp + Double(tt) * dtSeg
+                s.timestamp = startTime + Double(tt) * dtSeg
                 s.altitude = p1.altitude + (p2.altitude - p1.altitude) * tt
                 s.azimuth = normalizeSafe(p1.azimuth + (p2.azimuth - p1.azimuth) * tt, fallback: p2.azimuth)
                 let dt = Float(max(s.timestamp - lastDabTime, 0))
@@ -310,7 +358,7 @@ public final class StrokeEngine {
         }
         let dab = Dab(pos: s.position,
                       dir: direction,
-                      azimuth: s.azimuth,
+                      azimuth: normalizeSafe(s.azimuth, fallback: SIMD2<Float>(1, 0)),
                       pressure: pressure,
                       altitude: s.altitude,
                       dt: dt,
@@ -320,7 +368,6 @@ public final class StrokeEngine {
                       seed: seed,
                       strokeTime: Float(s.timestamp - strokeStart))
         pending.append(dab)
-        hasDab = true
         lastDabPos = s.position
         lastDabTime = s.timestamp
     }
@@ -339,28 +386,4 @@ public final class StrokeEngine {
 @inline(__always) func normalizeSafe(_ v: SIMD2<Float>, fallback: SIMD2<Float>) -> SIMD2<Float> {
     let l = simd_length_f(v)
     return l > 1e-6 ? v / l : fallback
-}
-
-/// Centripetal Catmull-Rom (alpha = 0.5), which never overshoots or loops
-/// on uneven sample spacing.
-func catmullRom(_ p0: SIMD2<Float>, _ p1: SIMD2<Float>, _ p2: SIMD2<Float>, _ p3: SIMD2<Float>, _ t: Float) -> SIMD2<Float> {
-    func knot(_ a: SIMD2<Float>, _ b: SIMD2<Float>) -> Float {
-        max(simd_distance_f(a, b).squareRoot(), 1e-4)
-    }
-    let t0: Float = 0
-    let t1 = t0 + knot(p0, p1)
-    let t2 = t1 + knot(p1, p2)
-    let t3 = t2 + knot(p2, p3)
-    let tt = t1 + (t2 - t1) * t
-    func lerp(_ a: SIMD2<Float>, _ b: SIMD2<Float>, _ ta: Float, _ tb: Float) -> SIMD2<Float> {
-        let d = tb - ta
-        if d < 1e-6 { return b }
-        return a * ((tb - tt) / d) + b * ((tt - ta) / d)
-    }
-    let a1 = lerp(p0, p1, t0, t1)
-    let a2 = lerp(p1, p2, t1, t2)
-    let a3 = lerp(p2, p3, t2, t3)
-    let b1 = lerp(a1, a2, t0, t2)
-    let b2 = lerp(a2, a3, t1, t3)
-    return lerp(b1, b2, t1, t2)
 }

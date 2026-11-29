@@ -40,7 +40,7 @@ final class CanvasView: MTKView {
         let p = t.preciseLocation(in: self)
         let canvas = renderer?.canvasPoint(fromViewPoint: p, scale: contentScaleFactor) ?? SIMD2<Float>(0, 0)
         var force: Float = 0.35
-        if t.maximumPossibleForce > 0 && t.force > 0 {
+        if t.maximumPossibleForce > 0 && (t.type == .pencil || t.force > 0) {
             force = Float(t.force / t.maximumPossibleForce)
         }
         var altitude = Float.pi / 2

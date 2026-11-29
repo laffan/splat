@@ -2,19 +2,10 @@
 //
 // Owns the canvas textures and schedules the Metal kernels in Kernels.metal.
 //
-// Frame outline (draw(in:)):
-//   1. Wait for a free frame slot; read back which 16x16 tiles were still
-//      wet when that slot's GPU work finished (3 frames ago).
-//   2. Drain dabs from the StrokeEngine.
-//   3. Encode: undo snapshot (blit) -> tool kernels -> ink simulation over
-//      active tiles -> composite of changed tiles -> draw to the view.
-//
-// Wet tiles: the ink simulation only runs where there is water. A tile is
-// active if it was wet in the latest read-back or received ink in the last
-// few frames, plus one ring of neighbouring tiles. Water moves at most one
-// pixel per substep, so a one-tile (16 px) ring covers the read-back latency
-// (3 frames x 4 substeps = 12 px). Inactive tiles are treated as dry by the
-// kernel, which is exactly what they are.
+// Dabs can be presented on every display refresh. Water advances at 60 Hz
+// over wet tiles and a one-tile halo. At most two submissions are in flight,
+// each with at most four one-pixel transport steps, within the 16px halo.
+// The GPU reports wet tiles in dispatch order when a frame slot is reused.
 
 import Metal
 import MetalKit
@@ -84,22 +75,20 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var brushA: MTLTexture!
     private var brushB: MTLTexture!
 
-    private var tilesX = 0
-    private var tilesY = 0
-    private var wetTiles: [UInt8] = []
-    private var recentTiles: [UInt8] = []
+    private var grid: CanvasTiles!
+    private var wet: WetRegion!
+    private var dirty = TileSet(capacity: 0)
+    private var dabBins = DabBins(capacity: 0)
 
-    // MARK: Per-frame resources
-
-    private let maxInFlight = 3
-    private let inFlight = DispatchSemaphore(value: 3)
+    // Two submissions keep the GPU fed without queueing a third refresh
+    // of brush latency. The main thread never waits for a busy slot.
+    private static let frameSlots = 2
+    private let inFlight = DispatchSemaphore(value: Renderer.frameSlots)
     private var slot = 0
-    private var dabBuffers: [MTLBuffer] = []
+    private var lastSimTime: Double?
     private var simListBuffers: [MTLBuffer] = []
     private var compositeListBuffers: [MTLBuffer] = []
-    private var tileMaskBuffers: [MTLBuffer] = []
     private var wetFlagBuffers: [MTLBuffer] = []
-    private var wetFlagsValid: [Bool] = []
 
     // MARK: Strokes
 
@@ -110,33 +99,31 @@ final class Renderer: NSObject, MTKViewDelegate {
         var tool: ToolState
         var dabs: [Dab]
     }
-    private var segments: [Segment] = []
     private var strokeTool: ToolState?
+    private var beginsStroke = false
 
-    // MARK: Commands from the UI
-
-    private var pendingClear = true
-    private var pendingDry = false
-    private var pendingUndo = false
+    // Keep UI commands and stroke boundaries ordered even when they arrive
+    // between the same two GPU submissions.
+    private enum Edit {
+        case stroke(Segment)
+        case clear(SurfaceKind?)
+        case dry
+        case undo
+    }
+    private var edits: [Edit] = [.clear(.flat)]
     private var needsFullComposite = true
     private var needsPresent = true
     private var drawableSize = CGSize.zero
 
     // MARK: Undo
 
-    /// Copy-on-write undo: when a stroke starts, a level opens; before any
-    /// 16x16 tile is changed for the first time while that level is open,
-    /// its current content is copied into the level. Undo copies those tiles
-    /// back. Only touched tiles are copied, so pen-down costs nothing.
+    // Allocate undo storage on the first write to each 64px square.
+    // Width is a multiple of 64 so all texture-to-buffer rows are 256-byte aligned.
+    private let undoBlockSize = 64
     private struct UndoLevel {
-        var textures: [MTLTexture]
-        var saved: [UInt8]   // per tile: 1 = pre-change content stored
-        var wet: [UInt8]     // tiles that may have held water when it opened
+        var blocks: [Int: MTLBuffer] = [:]
     }
     private var undoStack: [UndoLevel] = []
-    private var spareLevels: [UndoLevel] = []
-    /// Each level owns full-size textures (~330 MB at 2732 x 2048) even
-    /// though it only fills the tiles it needs, so keep this small.
     private let maxUndo = 2
 
     // MARK: - Setup
@@ -225,51 +212,37 @@ final class Renderer: NSObject, MTKViewDelegate {
         brushA = makeTexture(.rgba32Float, br, br)
         brushB = makeTexture(.rgba32Float, br, br)
 
-        let tile = Int(SPLAT_TILE_SIZE)
-        tilesX = (w + tile - 1) / tile
-        tilesY = (h + tile - 1) / tile
-        let n = tilesX * tilesY
-        wetTiles = [UInt8](repeating: 0, count: n)
-        recentTiles = [UInt8](repeating: 0, count: n)
-
-        let dabBytes = MemoryLayout<SplatDab>.stride * Int(SPLAT_MAX_DABS)
-        dabBuffers = []
-        simListBuffers = []
-        compositeListBuffers = []
-        tileMaskBuffers = []
-        wetFlagBuffers = []
-        for _ in 0..<maxInFlight {
-            dabBuffers.append(device.makeBuffer(length: dabBytes, options: .storageModeShared)!)
+        grid = CanvasTiles(width: w, height: h, side: Int(SPLAT_TILE_SIZE))
+        let n = grid.count
+        wet = WetRegion(grid: grid, slots: Self.frameSlots)
+        dirty = TileSet(capacity: n)
+        dabBins = DabBins(capacity: n)
+        for _ in 0..<Self.frameSlots {
             simListBuffers.append(device.makeBuffer(length: n * 4, options: .storageModeShared)!)
             compositeListBuffers.append(device.makeBuffer(length: n * 4, options: .storageModeShared)!)
-            tileMaskBuffers.append(device.makeBuffer(length: n, options: .storageModeShared)!)
             wetFlagBuffers.append(device.makeBuffer(length: n, options: .storageModeShared)!)
         }
-        wetFlagsValid = [Bool](repeating: false, count: maxInFlight)
-        pendingClear = true
     }
 
     // MARK: - UI commands
 
-    func setSurface(_ s: SurfaceKind) {
-        surface = s
-        pendingClear = true
+    private func enqueue(_ command: Edit) {
+        if strokes.isActive { strokeEnded(nil) }
+        edits.append(command)
     }
 
-    func clear() { pendingClear = true }
-    func dryAll() { pendingDry = true }
-    func undo() { pendingUndo = true }
-    var canUndo: Bool { !undoStack.isEmpty }
+    func setSurface(_ s: SurfaceKind) { enqueue(.clear(s)) }
+    func clear() { enqueue(.clear(nil)) }
+    func dryAll() { enqueue(.dry) }
+    func undo() { enqueue(.undo) }
 
     // MARK: - Input (main thread)
 
     func strokeBegan(_ s: StylusSample) {
-        // Anything still queued belongs to the previous stroke.
-        flushStrokeDabs()
+        if strokes.isActive { strokeEnded(nil) }
         strokeTool = tool
+        beginsStroke = true
         strokes.begin(s, config: BrushConfig(kind: tool.kind, radius: tool.radius, load: tool.load))
-        segments.append(Segment(begins: true, tool: tool, dabs: []))
-        flushStrokeDabs()
     }
 
     func strokeMoved(_ samples: [StylusSample]) {
@@ -283,13 +256,9 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
 
     private func flushStrokeDabs() {
-        let d = strokes.drainDabs()
-        guard !d.isEmpty else { return }
-        if segments.isEmpty {
-            segments.append(Segment(begins: false, tool: strokeTool ?? tool, dabs: d))
-        } else {
-            segments[segments.count - 1].dabs.append(contentsOf: d)
-        }
+        guard let tool = strokeTool, strokes.hasPendingDabs else { return }
+        edits.append(.stroke(Segment(begins: beginsStroke, tool: tool, dabs: strokes.drainDabs())))
+        beginsStroke = false
     }
 
     /// View point (UIKit points) -> canvas pixel.
@@ -321,87 +290,99 @@ final class Renderer: NSObject, MTKViewDelegate {
         if drawableSize == .zero { drawableSize = view.drawableSize }
         guard ensureCanvas(for: view) else { return }
 
-        strokes.tick(now: CACurrentMediaTime())
-        flushStrokeDabs()
+        let now = CACurrentMediaTime()
+        strokes.tick(now: now)
+        let simDue = simulationDue(at: now)
+        guard !edits.isEmpty || strokes.hasPendingDabs || needsPresent || needsFullComposite ||
+                (wet.hasWater ? simDue : wet.awaitingFeedback) else { return }
 
-        let hasDabs = segments.contains { !$0.dabs.isEmpty || $0.begins }
-        let anyRecent = recentTiles.contains { $0 > 0 }
-        let anyWet = wetTiles.contains { $0 > 0 }
-        let anyFlagsInFlight = wetFlagsValid.contains(true)
-        let work = pendingClear || pendingDry || pendingUndo || hasDabs || anyRecent || anyWet
-            || anyFlagsInFlight || needsFullComposite || needsPresent
-        guard work else { return }
-
-        inFlight.wait()
-        let fi = slot
-        slot = (slot + 1) % maxInFlight
-
-        // 1. What was wet when this slot last finished?
-        harvestWetFlags(slot: fi)
-
+        guard inFlight.wait(timeout: .now()) == .success else { return }
         guard let cb = queue.makeCommandBuffer() else { inFlight.signal(); return }
+        let fi = slot
+        slot = (slot + 1) % Self.frameSlots
+        wet.collect(slot: fi, flags: wetFlagBuffers[fi].contents().assumingMemoryBound(to: UInt8.self))
         let sem = inFlight
         cb.addCompletedHandler { _ in sem.signal() }
 
-        let frameSegments = segments
-        segments.removeAll(keepingCapacity: true)
-        var compositeTiles = [UInt8](repeating: 0, count: tilesX * tilesY)
-        wetFlagsValid[fi] = false
-
-        // 2. Undo bookkeeping (blits) before anything changes.
-        if pendingUndo {
-            pendingUndo = false
-            undoLast(cb)
+        flushStrokeDabs()
+        dirty.clear()
+        var compute: MTLComputeCommandEncoder?
+        func encoder() -> MTLComputeCommandEncoder {
+            if let existing = compute { return existing }
+            let next = cb.makeComputeCommandEncoder()!
+            compute = next
+            return next
         }
-        if pendingClear {
-            spareLevels.append(contentsOf: undoStack)
-            undoStack.removeAll()
+
+        for edit in edits {
+            switch edit {
+            case .undo:
+                compute?.endEncoding()
+                compute = nil
+                undoLast(cb)
+            case .clear(let next):
+                if let next = next { surface = next }
+                undoStack.removeAll()
+                encodeClear(encoder())
+                wet.reset()
+                lastSimTime = nil
+                needsFullComposite = true
+            case .dry:
+                openUndoLevel()
+                saveBlocks(nil, cb: cb, compute: &compute)
+                encodeDryAll(encoder())
+                wet.reset()
+                lastSimTime = nil
+                needsFullComposite = true
+            case .stroke(let segment):
+                if segment.begins { openUndoLevel() }
+                var blocks = Set<Int>()
+                for d in segment.dabs {
+                    let r = grid.contact(d, kind: segment.tool.kind, radius: segment.tool.radius)
+                    if !r.isEmpty {
+                        for y in r.y0 / undoBlockSize...(r.y1 - 1) / undoBlockSize {
+                            for x in r.x0 / undoBlockSize...(r.x1 - 1) / undoBlockSize {
+                                blocks.insert(y * blocksAcross + x)
+                            }
+                        }
+                    }
+                }
+                saveBlocks(blocks, cb: cb, compute: &compute)
+                encodeSegment(segment, enc: encoder())
+            }
+        }
+        edits.removeAll(keepingCapacity: true)
+
+        if wet.hasWater {
+            if let previous = lastSimTime, simulationDue(at: now) {
+                let active = wet.beginStep(slot: fi)
+                let blocks = Set(active.map { tile in
+                    let x = (tile % grid.columns) * grid.side / undoBlockSize
+                    let y = (tile / grid.columns) * grid.side / undoBlockSize
+                    return y * blocksAcross + x
+                })
+                saveBlocks(blocks, cb: cb, compute: &compute)
+                encodeInkSim(encoder(), slot: fi, tiles: active, elapsed: now - previous)
+                for tile in active { dirty.insert(tile) }
+                lastSimTime = now
+            } else if lastSimTime == nil {
+                // Show the fresh deposit immediately. Start its clock at lift
+                // or touchdown even if the dry canvas has been idle for hours.
+                lastSimTime = now
+            }
         } else {
-            saveTilesAboutToChange(frameSegments, cb: cb)
+            lastSimTime = nil
         }
 
-        guard let enc = cb.makeComputeCommandEncoder() else { cb.commit(); return }
-
-        if pendingClear {
-            pendingClear = false
-            encodeClear(enc)
-            for i in wetTiles.indices { wetTiles[i] = 0; recentTiles[i] = 0 }
-            for i in wetFlagsValid.indices { wetFlagsValid[i] = false }
-            needsFullComposite = true
-        }
-        if pendingDry {
-            pendingDry = false
-            encodeDryAll(enc)
-            for i in wetTiles.indices { wetTiles[i] = 0; recentTiles[i] = 0 }
-            needsFullComposite = true
-        }
-
-        // 3. Tools.
-        var dabOffset = 0
-        for seg in frameSegments {
-            encodeSegment(seg, enc: enc, slot: fi, dabOffset: &dabOffset, compositeTiles: &compositeTiles)
-        }
-
-        // 4. Ink simulation over the active tiles.
-        let active = activeTileMask()
-        let simCount = encodeInkSim(enc, slot: fi, active: active)
-        if simCount > 0 { wetFlagsValid[fi] = true }
-        for i in active.indices where active[i] != 0 { compositeTiles[i] = 1 }
-        for i in recentTiles.indices where recentTiles[i] > 0 { recentTiles[i] -= 1 }
-
-        // 5. Composite.
-        var compositeCount = 0
-        if needsFullComposite {
+        if needsFullComposite || !dirty.indices.isEmpty {
+            encodeComposite(encoder(), slot: fi, full: needsFullComposite)
             needsFullComposite = false
-            compositeCount = encodeComposite(enc, slot: fi, mask: nil)
-        } else if compositeTiles.contains(where: { $0 != 0 }) {
-            compositeCount = encodeComposite(enc, slot: fi, mask: compositeTiles)
+            needsPresent = true
         }
-        enc.endEncoding()
+        compute?.endEncoding()
 
         // 6. Present if anything changed on screen (kept pending until a
         //    drawable is actually available).
-        if compositeCount > 0 { needsPresent = true }
         if needsPresent {
             if let rpd = view.currentRenderPassDescriptor, let drawable = view.currentDrawable,
                let pipe = displayPipeline,
@@ -494,44 +475,6 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     // MARK: - Tools
 
-    private struct PixelRect {
-        var x0: Int, y0: Int, x1: Int, y1: Int
-        var width: Int { x1 - x0 }
-        var height: Int { y1 - y0 }
-        var isEmpty: Bool { x1 <= x0 || y1 <= y0 }
-    }
-
-    private func rect(around dabs: ArraySlice<Dab>, reach: Float) -> PixelRect {
-        var r = PixelRect(x0: Int.max, y0: Int.max, x1: Int.min, y1: Int.min)
-        for d in dabs {
-            r.x0 = min(r.x0, Int((d.pos.x - reach).rounded(.down)))
-            r.y0 = min(r.y0, Int((d.pos.y - reach).rounded(.down)))
-            r.x1 = max(r.x1, Int((d.pos.x + reach).rounded(.up)) + 1)
-            r.y1 = max(r.y1, Int((d.pos.y + reach).rounded(.up)) + 1)
-        }
-        r.x0 = max(r.x0, 0)
-        r.y0 = max(r.y0, 0)
-        r.x1 = min(r.x1, canvasWidth)
-        r.y1 = min(r.y1, canvasHeight)
-        return r
-    }
-
-    private func markTiles(_ r: PixelRect, margin: Int, in mask: inout [UInt8], value: UInt8 = 1) {
-        guard !r.isEmpty else { return }
-        let t = Int(SPLAT_TILE_SIZE)
-        let tx0 = max((r.x0 - margin) / t, 0)
-        let ty0 = max((r.y0 - margin) / t, 0)
-        let tx1 = min((r.x1 + margin - 1) / t, tilesX - 1)
-        let ty1 = min((r.y1 + margin - 1) / t, tilesY - 1)
-        guard tx0 <= tx1, ty0 <= ty1 else { return }
-        for ty in ty0...ty1 {
-            for tx in tx0...tx1 {
-                let i = ty * tilesX + tx
-                mask[i] = max(mask[i], value)
-            }
-        }
-    }
-
     private func toSplat(_ d: Dab) -> SplatDab {
         var s = SplatDab()
         s.pos = d.pos
@@ -548,10 +491,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         return s
     }
 
-    private func encodeSegment(_ seg: Segment, enc: MTLComputeCommandEncoder, slot fi: Int,
-                               dabOffset: inout Int, compositeTiles: inout [UInt8]) {
+    private func encodeSegment(_ seg: Segment, enc: MTLComputeCommandEncoder) {
         let t = seg.tool
-        let reach = StrokeEngine.reach(for: BrushConfig(kind: t.kind, radius: t.radius, load: t.load))
 
         if t.kind == .oil && seg.begins {
             // Fresh, clean brush loaded with the current colour.
@@ -565,40 +506,7 @@ final class Renderer: NSObject, MTKViewDelegate {
 
         switch t.kind {
         case .pencil, .ink:
-            // Batched: all of this frame's dabs in one dispatch per chunk.
-            let maxDabs = Int(SPLAT_MAX_DABS)
-            var start = 0
-            while start < seg.dabs.count {
-                let room = maxDabs - dabOffset
-                if room <= 0 { break }
-                let end = min(seg.dabs.count, start + min(room, 512))
-                let chunk = seg.dabs[start..<end]
-                let ptr = dabBuffers[fi].contents().bindMemory(to: SplatDab.self, capacity: maxDabs)
-                for (i, d) in chunk.enumerated() { ptr[dabOffset + i] = toSplat(d) }
-                let r = rect(around: chunk, reach: reach)
-                if !r.isEmpty {
-                    var u = uniforms(tool: t)
-                    u.rectOrigin = SIMD2<Int32>(Int32(r.x0), Int32(r.y0))
-                    u.rectSize = SIMD2<Int32>(Int32(r.width), Int32(r.height))
-                    u.dabCount = Int32(chunk.count)
-                    setUniforms(enc, u)
-                    enc.setBuffer(dabBuffers[fi], offset: dabOffset * MemoryLayout<SplatDab>.stride,
-                                  index: Int(BUF_DABS))
-                    enc.setTexture(paper, index: Int(TEX_PAPER))
-                    if t.kind == .pencil {
-                        enc.setTexture(oil, index: Int(TEX_OIL))
-                        enc.setTexture(surf, index: Int(TEX_SURF))
-                        dispatchRect(enc, "k_pencil", width: r.width, height: r.height)
-                    } else {
-                        enc.setTexture(inkA, index: Int(TEX_INK_IN))
-                        dispatchRect(enc, "k_inkDeposit", width: r.width, height: r.height)
-                        markTiles(r, margin: 0, in: &recentTiles, value: 4)
-                    }
-                    markTiles(r, margin: 2, in: &compositeTiles)
-                }
-                dabOffset += chunk.count
-                start = end
-            }
+            encodeDabTiles(seg, enc: enc)
 
         case .oil:
             // Sequential: each dab trades paint with the result of the last.
@@ -611,7 +519,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             for d in seg.dabs {
                 var u = uniforms(tool: t)
                 u.dab = toSplat(d)
-                let r = rect(around: [d][...], reach: reach)
+                let r = grid.contact(d, kind: t.kind, radius: t.radius)
                 u.rectOrigin = SIMD2<Int32>(Int32(r.x0), Int32(r.y0))
                 u.rectSize = SIMD2<Int32>(Int32(max(r.width, 0)), Int32(max(r.height, 0)))
                 setUniforms(enc, u)
@@ -621,7 +529,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 dispatchRect(enc, "k_oilBrush", width: Int(SPLAT_BRUSH_RES), height: Int(SPLAT_BRUSH_RES))
                 if !r.isEmpty {
                     dispatchRect(enc, "k_oilCanvas", width: r.width, height: r.height)
-                    markTiles(r, margin: 2, in: &compositeTiles)
+                    grid.forEachTile(r, margin: 1) { dirty.insert($0) }
                 }
                 let t = brushA
                 brushA = brushB
@@ -630,106 +538,97 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
     }
 
+    private func encodeDabTiles(_ seg: Segment, enc: MTLComputeCommandEncoder) {
+        let t = seg.tool
+        let isInk = t.kind == .ink
+        setUniforms(enc, uniforms(tool: t))
+        enc.setTexture(paper, index: Int(TEX_PAPER))
+        if isInk {
+            enc.setTexture(inkA, index: Int(TEX_INK_IN))
+        } else {
+            enc.setTexture(oil, index: Int(TEX_OIL))
+            enc.setTexture(surf, index: Int(TEX_SURF))
+        }
+
+        var dabs: [SplatDab] = []
+        var bins: [SIMD2<UInt32>] = []
+        // Each bit selects one dab for this 16x16 tile. The shader visits
+        // set bits from low to high so wet deposition sees earlier dabs.
+        let batchSize = UInt32.bitWidth
+        for start in stride(from: 0, to: seg.dabs.count, by: batchSize) {
+            dabs.removeAll(keepingCapacity: true)
+            bins.removeAll(keepingCapacity: true)
+            for d in seg.dabs[start..<min(start + batchSize, seg.dabs.count)] {
+                let bit = UInt32(1) << dabs.count
+                let r = grid.contact(d, kind: t.kind, radius: t.radius)
+                dabs.append(toSplat(d))
+                grid.forEachTile(r) { dabBins.insert(tile: $0, bit: bit) }
+                grid.forEachTile(r, margin: 1) { dirty.insert($0) }
+            }
+            dabBins.drain { tile, mask in
+                bins.append(SIMD2<UInt32>(grid.packed(tile), mask))
+                if isInk { wet.mark(tile) }
+            }
+            guard !bins.isEmpty else { continue }
+            dabs.withUnsafeBytes {
+                enc.setBytes($0.baseAddress!, length: $0.count, index: Int(BUF_DABS))
+            }
+            bins.withUnsafeBytes { bytes in
+                if bytes.count <= 4096 {
+                    enc.setBytes(bytes.baseAddress!, length: bytes.count, index: Int(BUF_TILES))
+                } else {
+                    // Large sweeps can cross more tiles than setBytes allows.
+                    // The command buffer retains this upload until completion.
+                    let buffer = device.makeBuffer(length: bytes.count, options: .storageModeShared)!
+                    buffer.contents().copyMemory(from: bytes.baseAddress!, byteCount: bytes.count)
+                    enc.setBuffer(buffer, offset: 0, index: Int(BUF_TILES))
+                }
+            }
+            dispatchTiles(enc, isInk ? "k_inkDeposit" : "k_pencil", count: bins.count)
+        }
+    }
+
     // MARK: - Ink simulation
 
-    private func activeTileMask() -> [UInt8] {
-        let n = tilesX * tilesY
-        var seed = [UInt8](repeating: 0, count: n)
-        var any = false
-        for i in 0..<n where wetTiles[i] != 0 || recentTiles[i] != 0 {
-            seed[i] = 1
-            any = true
-        }
-        guard any else { return seed }
-        var out = seed
-        for ty in 0..<tilesY {
-            for tx in 0..<tilesX where seed[ty * tilesX + tx] != 0 {
-                for dy in -1...1 {
-                    let y = ty + dy
-                    if y < 0 || y >= tilesY { continue }
-                    for dx in -1...1 {
-                        let x = tx + dx
-                        if x < 0 || x >= tilesX { continue }
-                        out[y * tilesX + x] = 1
-                    }
-                }
-            }
-        }
-        return out
+    private func simulationDue(at now: Double) -> Bool {
+        guard let last = lastSimTime else { return true }
+        return SplatInkAdvance(now - last).count > 0
     }
 
-    private func harvestWetFlags(slot fi: Int) {
-        let n = tilesX * tilesY
-        guard n > 0 else { return }
-        if wetFlagsValid[fi] {
-            let p = wetFlagBuffers[fi].contents().bindMemory(to: UInt8.self, capacity: n)
-            for i in 0..<n { wetTiles[i] = p[i] }
-        } else {
-            for i in 0..<n { wetTiles[i] = 0 }
-        }
-    }
+    private func encodeInkSim(_ enc: MTLComputeCommandEncoder, slot fi: Int, tiles: [Int], elapsed: Double) {
+        let count = tiles.count
+        guard count > 0 else { return }
+        let list = simListBuffers[fi].contents().assumingMemoryBound(to: UInt32.self)
+        for (i, tile) in tiles.enumerated() { list[i] = grid.packed(tile) }
 
-    /// Returns the number of tiles simulated.
-    private func encodeInkSim(_ enc: MTLComputeCommandEncoder, slot fi: Int, active: [UInt8]) -> Int {
-        let n = tilesX * tilesY
-        let list = simListBuffers[fi].contents().bindMemory(to: UInt32.self, capacity: n)
-        let mask = tileMaskBuffers[fi].contents().bindMemory(to: UInt8.self, capacity: n)
-        let flags = wetFlagBuffers[fi].contents().bindMemory(to: UInt8.self, capacity: n)
-        var count = 0
-        for ty in 0..<tilesY {
-            for tx in 0..<tilesX {
-                let i = ty * tilesX + tx
-                mask[i] = active[i]
-                flags[i] = 0
-                if active[i] != 0 {
-                    list[count] = UInt32(tx) | (UInt32(ty) << 16)
-                    count += 1
-                }
-            }
-        }
-        guard count > 0 else { return 0 }
-
+        let step = SplatInkAdvance(elapsed)
         var u = uniforms()
         u.tileCount = Int32(count)
-        // Two substeps per 120 Hz frame; always an even number so the
-        // authoritative state ends up back in inkA / moistA.
-        let substeps = 2
-        u.dt = (1.0 / 120.0) / Float(substeps)
+        u.dt = step.dt
         setUniforms(enc, u)
         enc.setBuffer(simListBuffers[fi], offset: 0, index: Int(BUF_TILES))
-        enc.setBuffer(tileMaskBuffers[fi], offset: 0, index: Int(BUF_TILE_MASK))
         enc.setBuffer(wetFlagBuffers[fi], offset: 0, index: Int(BUF_WET_FLAGS))
         enc.setTexture(paper, index: Int(TEX_PAPER))
         enc.setTexture(surf, index: Int(TEX_SURF))
         enc.setTexture(oil, index: Int(TEX_OIL))
         enc.setTexture(stain, index: Int(TEX_STAIN))
-        for s in 0..<substeps {
-            let forward = s % 2 == 0
-            enc.setTexture(forward ? inkA : inkB, index: Int(TEX_INK_IN))
-            enc.setTexture(forward ? inkB : inkA, index: Int(TEX_INK_OUT))
-            enc.setTexture(forward ? moistA : moistB, index: Int(TEX_MOIST_IN))
-            enc.setTexture(forward ? moistB : moistA, index: Int(TEX_MOIST_OUT))
+        for _ in 0..<step.count {
+            enc.setTexture(inkA, index: Int(TEX_INK_IN))
+            enc.setTexture(inkB, index: Int(TEX_INK_OUT))
+            enc.setTexture(moistA, index: Int(TEX_MOIST_IN))
+            enc.setTexture(moistB, index: Int(TEX_MOIST_OUT))
             dispatchTiles(enc, "k_inkSim", count: count)
+            swap(&inkA, &inkB)
+            swap(&moistA, &moistB)
         }
-        return count
     }
 
     // MARK: - Composite
 
-    private func encodeComposite(_ enc: MTLComputeCommandEncoder, slot fi: Int, mask: [UInt8]?) -> Int {
-        let n = tilesX * tilesY
-        let list = compositeListBuffers[fi].contents().bindMemory(to: UInt32.self, capacity: n)
-        var count = 0
-        for ty in 0..<tilesY {
-            for tx in 0..<tilesX {
-                let i = ty * tilesX + tx
-                if mask == nil || mask![i] != 0 {
-                    list[count] = UInt32(tx) | (UInt32(ty) << 16)
-                    count += 1
-                }
-            }
-        }
-        guard count > 0 else { return 0 }
+    private func encodeComposite(_ enc: MTLComputeCommandEncoder, slot fi: Int, full: Bool) {
+        let list = compositeListBuffers[fi].contents().assumingMemoryBound(to: UInt32.self)
+        let count = full ? grid.count : dirty.indices.count
+        for i in 0..<count { list[i] = grid.packed(full ? i : dirty.indices[i]) }
         var u = uniforms()
         u.tileCount = Int32(count)
         setUniforms(enc, u)
@@ -743,111 +642,94 @@ final class Renderer: NSObject, MTKViewDelegate {
         enc.setTexture(stain, index: Int(TEX_STAIN))
         enc.setTexture(display, index: Int(TEX_DISPLAY))
         dispatchTiles(enc, "k_composite", count: count)
-        return count
     }
 
     // MARK: - Undo
 
-    private var undoTextures: [MTLTexture] { [base, surf, oil, inkA, moistA, stain] }
+    // Bytes per pixel and order match the private canvas textures above.
+    private var undoLayers: [(texture: MTLTexture, bytes: Int)] {
+        [(base, 8), (surf, 8), (oil, 8), (inkA, 16), (moistA, 4), (stain, 16)]
+    }
+
+    private var blocksAcross: Int { (canvasWidth + undoBlockSize - 1) / undoBlockSize }
+    private var blocksDown: Int { (canvasHeight + undoBlockSize - 1) / undoBlockSize }
 
     private func openUndoLevel() {
-        var level: UndoLevel
-        if undoStack.count >= maxUndo {
-            level = undoStack.removeFirst()
-        } else if let spare = spareLevels.popLast() {
-            level = spare
+        if undoStack.count >= maxUndo { undoStack.removeFirst() }
+        undoStack.append(UndoLevel())
+    }
+
+    /// A nil set selects the whole canvas for the explicit Dry command.
+    private func saveBlocks(_ blocks: Set<Int>?, cb: MTLCommandBuffer, compute: inout MTLComputeCommandEncoder?) {
+        guard !undoStack.isEmpty else { return }
+        let level = undoStack.count - 1
+        var blit: MTLBlitCommandEncoder?
+        let layers = undoLayers
+        func save(_ block: Int) {
+            guard undoStack[level].blocks[block] == nil else { return }
+            if blit == nil {
+                compute?.endEncoding()
+                compute = nil
+                blit = cb.makeBlitCommandEncoder()!
+            }
+            let size = blockRegion(block).size
+            let bytes = layers.reduce(0) { $0 + $1.bytes } * undoBlockSize * size.height
+            let buffer = device.makeBuffer(length: bytes, options: .storageModePrivate)!
+            undoStack[level].blocks[block] = buffer
+            transferBlock(block, buffer: buffer, layers: layers, blit: blit!, restore: false)
+        }
+        if let blocks = blocks {
+            for block in blocks { save(block) }
         } else {
-            level = UndoLevel(textures: undoTextures.map { makeTexture($0.pixelFormat, $0.width, $0.height) },
-                              saved: [], wet: [])
+            for block in 0..<(blocksAcross * blocksDown) { save(block) }
         }
-        level.saved = [UInt8](repeating: 0, count: tilesX * tilesY)
-        var wet = wetTiles
-        for i in wet.indices where recentTiles[i] != 0 { wet[i] = 1 }
-        level.wet = wet
-        undoStack.append(level)
+        blit?.endEncoding()
     }
 
-    /// Saves the tiles this frame's dabs, dry command and ink simulation are
-    /// about to modify, opening a new level where a stroke begins.
-    private func saveTilesAboutToChange(_ frameSegments: [Segment], cb: MTLCommandBuffer) {
-        let n = tilesX * tilesY
-        for seg in frameSegments {
-            if seg.begins { openUndoLevel() }
-            guard !seg.dabs.isEmpty else { continue }
-            let t = seg.tool
-            let reach = StrokeEngine.reach(for: BrushConfig(kind: t.kind, radius: t.radius, load: t.load))
-            let r = rect(around: seg.dabs[...], reach: reach)
-            var touched = [UInt8](repeating: 0, count: n)
-            markTiles(r, margin: 0, in: &touched)
-            if t.kind == .ink {
-                // The simulation must cover the new ink this very frame.
-                markTiles(r, margin: 0, in: &recentTiles, value: 4)
+    private func blockRegion(_ block: Int) -> (origin: MTLOrigin, size: MTLSize) {
+        let x = (block % blocksAcross) * undoBlockSize
+        let y = (block / blocksAcross) * undoBlockSize
+        return (MTLOrigin(x: x, y: y, z: 0),
+                MTLSize(width: min(undoBlockSize, canvasWidth - x),
+                        height: min(undoBlockSize, canvasHeight - y), depth: 1))
+    }
+
+    private func transferBlock(_ block: Int, buffer: MTLBuffer, layers: [(texture: MTLTexture, bytes: Int)],
+                               blit: MTLBlitCommandEncoder, restore: Bool) {
+        let region = blockRegion(block)
+        var offset = 0
+        for layer in layers {
+            let stride = undoBlockSize * layer.bytes
+            let bytes = stride * region.size.height
+            if restore {
+                blit.copy(from: buffer, sourceOffset: offset, sourceBytesPerRow: stride, sourceBytesPerImage: bytes,
+                          sourceSize: region.size, to: layer.texture, destinationSlice: 0, destinationLevel: 0,
+                          destinationOrigin: region.origin)
+            } else {
+                blit.copy(from: layer.texture, sourceSlice: 0, sourceLevel: 0, sourceOrigin: region.origin,
+                          sourceSize: region.size, to: buffer, destinationOffset: offset,
+                          destinationBytesPerRow: stride, destinationBytesPerImage: bytes)
             }
-            saveTiles(touched, cb: cb)
+            offset += bytes
         }
-        if pendingDry {
-            openUndoLevel()
-            saveTiles([UInt8](repeating: 1, count: n), cb: cb)
-        }
-        saveTiles(activeTileMask(), cb: cb)
-    }
-
-    private struct TileRun {
-        var x: Int, y: Int, w: Int, h: Int
-    }
-
-    /// Horizontal runs of tiles selected by `pick`, in pixels.
-    private func runs(where pick: (Int) -> Bool) -> [TileRun] {
-        let t = Int(SPLAT_TILE_SIZE)
-        var out: [TileRun] = []
-        for ty in 0..<tilesY {
-            var tx = 0
-            while tx < tilesX {
-                if pick(ty * tilesX + tx) {
-                    let start = tx
-                    while tx < tilesX && pick(ty * tilesX + tx) { tx += 1 }
-                    let x0 = start * t, y0 = ty * t
-                    out.append(TileRun(x: x0, y: y0, w: min((tx - start) * t, canvasWidth - x0),
-                                       h: min(t, canvasHeight - y0)))
-                } else {
-                    tx += 1
-                }
-            }
-        }
-        return out
-    }
-
-    private func copy(_ runs: [TileRun], from src: [MTLTexture], to dst: [MTLTexture], cb: MTLCommandBuffer) {
-        guard !runs.isEmpty, let blit = cb.makeBlitCommandEncoder() else { return }
-        for (s, d) in zip(src, dst) {
-            for r in runs {
-                let o = MTLOrigin(x: r.x, y: r.y, z: 0)
-                blit.copy(from: s, sourceSlice: 0, sourceLevel: 0, sourceOrigin: o,
-                          sourceSize: MTLSize(width: r.w, height: r.h, depth: 1),
-                          to: d, destinationSlice: 0, destinationLevel: 0, destinationOrigin: o)
-            }
-        }
-        blit.endEncoding()
-    }
-
-    /// Copy-on-write into the open level.
-    private func saveTiles(_ tiles: [UInt8], cb: MTLCommandBuffer) {
-        guard var level = undoStack.popLast() else { return }
-        let todo = runs(where: { tiles[$0] != 0 && level.saved[$0] == 0 })
-        for i in tiles.indices where tiles[i] != 0 { level.saved[i] = 1 }
-        copy(todo, from: undoTextures, to: level.textures, cb: cb)
-        undoStack.append(level)
     }
 
     private func undoLast(_ cb: MTLCommandBuffer) {
         guard let level = undoStack.popLast() else { return }
-        copy(runs(where: { level.saved[$0] != 0 }), from: level.textures, to: undoTextures, cb: cb)
-        spareLevels.append(level)
-        // Restored ink may be wet: simulate it until the GPU reports back.
-        for i in recentTiles.indices where level.saved[i] != 0 || level.wet[i] != 0 {
-            recentTiles[i] = 4
+        let layers = undoLayers
+        let blit = cb.makeBlitCommandEncoder()!
+        let tilesPerBlock = undoBlockSize / grid.side
+        for (block, buffer) in level.blocks {
+            transferBlock(block, buffer: buffer, layers: layers, blit: blit, restore: true)
+            // Recompute every restored texel into the other ping-pong copy
+            // before it can become authoritative again.
+            let tx = (block % blocksAcross) * tilesPerBlock
+            let ty = (block / blocksAcross) * tilesPerBlock
+            for y in ty..<min(grid.rows, ty + tilesPerBlock) {
+                for x in tx..<min(grid.columns, tx + tilesPerBlock) { wet.mark(y * grid.columns + x) }
+            }
         }
-        for i in wetFlagsValid.indices { wetFlagsValid[i] = false }
+        blit.endEncoding()
         needsFullComposite = true
     }
 }

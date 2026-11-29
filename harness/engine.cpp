@@ -61,7 +61,7 @@ Rect Engine::dabRect(const std::vector<SplatDab>& dabs, float reach) const
 void Engine::pencil(const std::vector<SplatDab>& dabs)
 {
     if (dabs.empty()) return;
-    float reach = U.tool.radius * 1.1f * 4.2f + 2.0f;
+    float reach = U.tool.radius * 5.05f + 2.0f;
     Rect r = dabRect(dabs, reach);
     #pragma omp parallel for schedule(dynamic, 4)
     for (int y = r.y0; y < r.y1; ++y) {
@@ -90,6 +90,7 @@ void Engine::pencil(const std::vector<SplatDab>& dabs)
 void Engine::inkDeposit(const std::vector<SplatDab>& dabs)
 {
     if (dabs.empty()) return;
+    float3 density = inkDensity(U.tool.color.xyz);
     float reach = U.tool.radius * 1.5f + 2.0f;
     Rect r = dabRect(dabs, reach);
     #pragma omp parallel for schedule(dynamic, 4)
@@ -104,7 +105,7 @@ void Engine::inkDeposit(const std::vector<SplatDab>& dabs)
             for (const SplatDab& d : dabs) {
                 float2 rel = x - d.pos;
                 if (dot(rel, rel) > reach * reach) continue;
-                InkDeposit dep = inkBrushDeposit(x, d, U.tool, paperH, water, U.surface);
+                InkDeposit dep = inkBrushDeposit(x, d, U.tool, paperH, water, U.surface, density);
                 if (dep.water > 0.0f) {
                     water += dep.water;
                     pig += dep.pigment;
@@ -146,12 +147,7 @@ void Engine::inkSimStep(float dt)
             InkCell nr = cellAt(x + 1, y, me);
             InkCell nu = cellAt(x, y - 1, me);
             InkCell nd = cellAt(x, y + 1, me);
-            auto wetAt = [&](int qx, int qy) -> float {
-                if (!inside(qx, qy)) return 1.0f;
-                return inkA.read(qx, qy).w > INK_HWET ? 1.0f : 0.0f;
-            };
-            float farWet = 0.25f * (wetAt(x - 2, y - 2) + wetAt(x + 2, y - 2) + wetAt(x - 2, y + 2) + wetAt(x + 2, y + 2));
-            InkStepOut o = inkStep(me, nl, nr, nu, nd, farWet, pa.x, pa.y, S, dt);
+            InkStepOut o = inkStep(me, nl, nr, nu, nd, S, dt);
             inkB.write(f4(o.p, o.h), x, y);
             moistB.write(f4(o.m, 0.0f, 0.0f, 0.0f), x, y);
             if (o.stainAdd.x + o.stainAdd.y + o.stainAdd.z > 0.0f) {

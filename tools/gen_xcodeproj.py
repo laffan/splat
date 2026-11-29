@@ -17,7 +17,7 @@ DEPLOYMENT = "17.0"
 
 GROUPS = [
     ("App", ["SplatApp.swift", "CanvasViewController.swift", "CanvasView.swift"]),
-    ("Engine", ["StrokeEngine.swift", "Renderer.swift", "Splat-Bridging-Header.h"]),
+    ("Engine", ["StrokeEngine.swift", "CanvasTiles.swift", "Renderer.swift", "Splat-Bridging-Header.h"]),
     ("Shaders", ["SplatTypes.h", "SplatCompat.h", "SplatCore.h", "Kernels.metal"]),
 ]
 

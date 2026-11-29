@@ -16,7 +16,7 @@ BUILD    := build
 SCENARIOS := ink wash pencil oil mixed
 SURFACES  := 0 1 2
 
-.PHONY: all check run clean
+.PHONY: all check test run clean
 
 all: $(BUILD)/run $(BUILD)/strokegen
 
@@ -33,6 +33,12 @@ check:
 	$(CXX) -std=c++17 -fsyntax-only -x c++ -D__METAL_VERSION__=300 -flax-vector-conversions=none \
 	    -Wall -Wno-unknown-attributes -Wno-unused-function -Imock_metal -I$(SHADERS) $(SHADERS)/Kernels.metal
 	@echo "Kernels.metal: mock compile OK"
+
+$(BUILD)/media_test: media_test.cpp engine.cpp engine.h $(SHADERS)/SplatCore.h $(SHADERS)/SplatCompat.h $(SHADERS)/SplatTypes.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) media_test.cpp engine.cpp -o $@
+
+test: $(BUILD)/media_test
+	OMP_NUM_THREADS=1 $(BUILD)/media_test
 
 run: all
 	@for sc in $(SCENARIOS); do \

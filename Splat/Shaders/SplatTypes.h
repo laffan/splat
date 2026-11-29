@@ -37,9 +37,6 @@
 // Resolution of the oil brush paint buffer (brush-local space).
 #define SPLAT_BRUSH_RES     128
 
-// Upper bound of dabs submitted in one frame for the batched tools.
-#define SPLAT_MAX_DABS      4096
-
 // Resource binding slots shared by Kernels.metal and Renderer.swift.
 #define TEX_PAPER       0   // r = relief height, g = absorbency
 #define TEX_BASE        1   // rgb = dry reflectance under the wet paint
@@ -56,9 +53,8 @@
 
 #define BUF_UNIFORMS    0
 #define BUF_DABS        1
-#define BUF_TILES       2   // uint per tile: x | (y << 16)
-#define BUF_TILE_MASK   3   // uchar per tile: 1 = simulated this frame
-#define BUF_WET_FLAGS   4   // uchar per tile: written 1 if still wet
+#define BUF_TILES       2   // tile xy packed in a uint; dab kernels pair xy with a dab bit mask
+#define BUF_WET_FLAGS   3   // one byte per dispatched simulation tile
 
 #define SPLAT_KERNEL_FLAG_FULL 1
 
@@ -153,6 +149,28 @@ typedef struct {
 // Default tuning. Used by Swift and by the harness; never by Metal code.
 // ---------------------------------------------------------------------------
 #if !defined(__METAL_VERSION__)
+
+// The display can accept new dabs between fluid updates. Use this clock
+// in both the app and stroke replay so transport and drying advance together.
+typedef struct {
+    int count;
+    float dt;
+} SplatInkFrame;
+
+static inline SplatInkFrame SplatInkAdvance(double elapsed)
+{
+    const double interval = 1.0 / 60.0;
+    SplatInkFrame frame = {0, 0};
+    if (elapsed < interval - 0.001) return frame;
+    // Restart after suspension. Cap shorter stalls to four substeps so the
+    // active-tile halo covers every intermediate front before GPU readback.
+    if (elapsed > 0.25) elapsed = interval;
+    if (elapsed > 4 * interval) elapsed = 4 * interval;
+    frame.count = 1;
+    while (elapsed > frame.count * (interval + 0.001)) ++frame.count;
+    frame.dt = (float)(elapsed / frame.count);
+    return frame;
+}
 
 static inline SplatSurfaceParams SplatDefaultSurface(int kind)
 {

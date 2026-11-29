@@ -58,13 +58,13 @@ int main(int argc, char** argv)
     Engine e;
     e.init(W, H, surface, 264.0f / 25.4f);
 
-    const float frameDt = 1.0f / 120.0f;
+    double lastSimTime = -1;
     int frames = 0;
     std::vector<SplatDab> dabs;
     while (r.more()) {
         int32_t tag = r.i32();
         if (tag != 0x454D5246) { fprintf(stderr, "bad frame tag\n"); return 1; }
-        float time = r.f32(); (void)time;
+        double time = r.f32();
         int32_t flags = r.i32();
         int32_t tool = r.i32();
         float radius = r.f32(), load = r.f32(), water = r.f32();
@@ -99,8 +99,13 @@ int main(int argc, char** argv)
             if ((flags & 1) && !dabs.empty()) e.oilBrushLoad(dabs[0]);
             for (const SplatDab& d : dabs) e.oilDab(d);
         }
-        // Two ink substeps per 120 Hz frame, as on the device.
-        for (int s = 0; s < 2; ++s) e.inkSimStep(frameDt * 0.5f);
+        if (e.wet.empty() || lastSimTime < 0) {
+            lastSimTime = e.wet.empty() ? -1 : time;
+        } else {
+            SplatInkFrame step = SplatInkAdvance(time - lastSimTime);
+            for (int i = 0; i < step.count; ++i) e.inkSimStep(step.dt);
+            if (step.count > 0) lastSimTime = time;
+        }
 
         ++frames;
         if (getenv("SPLAT_STATS") && frames % 30 == 0) {

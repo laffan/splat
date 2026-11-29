@@ -28,15 +28,8 @@ static inline int2 clampToCanvas(int2 p, constant SplatUniforms& U)
     return splat::i2(clamp(p.x, 0, U.canvasSize.x - 1), clamp(p.y, 0, U.canvasSize.y - 1));
 }
 
-static inline uint tileIndexOf(int2 p, constant SplatUniforms& U)
+static inline int2 tilePixel(uint packed, uint2 tid)
 {
-    int tilesX = (U.canvasSize.x + SPLAT_TILE_SIZE - 1) / SPLAT_TILE_SIZE;
-    return uint((p.y / SPLAT_TILE_SIZE) * tilesX + (p.x / SPLAT_TILE_SIZE));
-}
-
-static inline int2 tilePixel(device const uint* tiles, uint2 tg, uint2 tid)
-{
-    uint packed = tiles[tg.x];
     int tx = int(packed & 0xFFFFu);
     int ty = int(packed >> 16);
     return splat::i2(tx * SPLAT_TILE_SIZE + int(tid.x), ty * SPLAT_TILE_SIZE + int(tid.y));
@@ -75,18 +68,20 @@ kernel void k_paperInit(constant SplatUniforms& U          [[buffer(BUF_UNIFORMS
 }
 
 // ---------------------------------------------------------------------------
-// Graphite: all of this frame's pencil dabs at once (deposition is
-// order-independent). Dispatched over the dabs' bounding rectangle.
+// Graphite: one threadgroup per touched tile. Each tile carries a bit
+// mask selecting the dabs whose contact bounds overlap that tile.
 // ---------------------------------------------------------------------------
 kernel void k_pencil(constant SplatUniforms& U               [[buffer(BUF_UNIFORMS)]],
                      device const SplatDab* dabs              [[buffer(BUF_DABS)]],
+                     device const uint2* bins                 [[buffer(BUF_TILES)]],
                      texture2d<float, access::read> paper     [[texture(TEX_PAPER)]],
                      texture2d<float, access::read> oil       [[texture(TEX_OIL)]],
                      texture2d<float, access::read_write> surf [[texture(TEX_SURF)]],
-                     uint2 gid [[thread_position_in_grid]])
+                     uint2 tg [[threadgroup_position_in_grid]],
+                     uint2 tid [[thread_position_in_threadgroup]])
 {
-    if (int(gid.x) >= U.rectSize.x || int(gid.y) >= U.rectSize.y) return;
-    int2 p = U.rectOrigin + splat::toI2(gid);
+    uint2 bin = bins[tg.x];
+    int2 p = tilePixel(bin.x, tid);
     if (!insideCanvas(p, U)) return;
     uint2 c = splat::toU2(p);
     float2 x = splat::toF2(p) + 0.5f;
@@ -95,14 +90,11 @@ kernel void k_pencil(constant SplatUniforms& U               [[buffer(BUF_UNIFOR
     float4 pa = paper.read(c);
     float4 ol = oil.read(c);
     float cover = splat::paintCoverAt(sf, ol);
-    float reach = U.tool.radius * 1.1f * 4.2f + 2.0f;
 
     float kSum = 0.0f;
     float bSum = 0.0f;
-    for (int i = 0; i < U.dabCount; ++i) {
-        SplatDab d = dabs[i];
-        float2 rel = x - d.pos;
-        if (dot(rel, rel) > reach * reach) continue;
+    for (uint mask = bin.y; mask != 0; mask &= mask - 1u) {
+        SplatDab d = dabs[ctz(mask)];
         splat::PencilOut o = splat::pencilDab(x, d, U.tool, pa.x, sf.y, cover, U.surface);
         kSum += o.k;
         bSum += o.burnish;
@@ -113,33 +105,32 @@ kernel void k_pencil(constant SplatUniforms& U               [[buffer(BUF_UNIFOR
 }
 
 // ---------------------------------------------------------------------------
-// Ink brush: add water + pigment for all of this frame's dabs.
-// Dispatched over the dabs' bounding rectangle; writes the current ink
-// state (the "in" texture of the next simulation step) in place.
+// Ink brush: accumulate each tile's dabs in stroke order into the
+// current wet film, including film laid by previous dabs in this batch.
 // ---------------------------------------------------------------------------
 kernel void k_inkDeposit(constant SplatUniforms& U                [[buffer(BUF_UNIFORMS)]],
                          device const SplatDab* dabs               [[buffer(BUF_DABS)]],
+                         device const uint2* bins                  [[buffer(BUF_TILES)]],
                          texture2d<float, access::read> paper      [[texture(TEX_PAPER)]],
                          texture2d<float, access::read_write> ink  [[texture(TEX_INK_IN)]],
-                         uint2 gid [[thread_position_in_grid]])
+                         uint2 tg [[threadgroup_position_in_grid]],
+                         uint2 tid [[thread_position_in_threadgroup]])
 {
-    if (int(gid.x) >= U.rectSize.x || int(gid.y) >= U.rectSize.y) return;
-    int2 p = U.rectOrigin + splat::toI2(gid);
+    uint2 bin = bins[tg.x];
+    int2 p = tilePixel(bin.x, tid);
     if (!insideCanvas(p, U)) return;
     uint2 c = splat::toU2(p);
     float2 x = splat::toF2(p) + 0.5f;
 
     float4 wet = ink.read(c);
     float paperH = paper.read(c).x;
-    float reach = U.tool.radius * 1.5f + 2.0f;
     float water = wet.w;
     float3 pig = wet.xyz;
     bool touched = false;
-    for (int i = 0; i < U.dabCount; ++i) {
-        SplatDab d = dabs[i];
-        float2 rel = x - d.pos;
-        if (dot(rel, rel) > reach * reach) continue;
-        splat::InkDeposit dep = splat::inkBrushDeposit(x, d, U.tool, paperH, water, U.surface);
+    float3 density = splat::inkDensity(U.tool.color.xyz);
+    for (uint mask = bin.y; mask != 0; mask &= mask - 1u) {
+        SplatDab d = dabs[ctz(mask)];
+        splat::InkDeposit dep = splat::inkBrushDeposit(x, d, U.tool, paperH, water, U.surface, density);
         if (dep.water > 0.0f) {
             water += dep.water;
             pig += dep.pigment;
@@ -155,40 +146,8 @@ kernel void k_inkDeposit(constant SplatUniforms& U                [[buffer(BUF_U
 // place and flags tiles that are still wet. Neighbours in inactive tiles
 // are dry by construction (see Renderer.swift, "wet tiles").
 // ---------------------------------------------------------------------------
-static inline splat::InkCell gatherInkCell(int2 q, int2 centre, splat::InkCell centreCell,
-                                           constant SplatUniforms& U,
-                                           device const uchar* tileMask,
-                                           texture2d<float, access::read> paper,
-                                           texture2d<float, access::read> surf,
-                                           texture2d<float, access::read> oil,
-                                           texture2d<float, access::read> inkIn,
-                                           texture2d<float, access::read> moistIn)
-{
-    // Canvas border acts as a wall: a copy of the centre exchanges nothing.
-    if (!insideCanvas(q, U)) return centreCell;
-    uint2 c = splat::toU2(q);
-    float4 pa = paper.read(c);
-    float4 sf = surf.read(c);
-    float4 ol = oil.read(c);
-    if (tileMask[tileIndexOf(q, U)] == 0) {
-        return splat::inkCellDry(pa, sf, ol, U.surface);
-    }
-    return splat::inkCellMake(inkIn.read(c), moistIn.read(c).x, pa, sf, ol, U.surface);
-}
-
-// 1 if the cell at q holds water (cells outside the canvas count as wet so
-// the canvas border does not look like a drying rim).
-static inline float wetAt(int2 q, constant SplatUniforms& U, device const uchar* tileMask,
-                          texture2d<float, access::read> inkIn)
-{
-    if (!insideCanvas(q, U)) return 1.0f;
-    if (tileMask[tileIndexOf(q, U)] == 0) return 0.0f;
-    return inkIn.read(splat::toU2(q)).w > splat::INK_HWET ? 1.0f : 0.0f;
-}
-
 kernel void k_inkSim(constant SplatUniforms& U                   [[buffer(BUF_UNIFORMS)]],
                      device const uint* tiles                     [[buffer(BUF_TILES)]],
-                     device const uchar* tileMask                 [[buffer(BUF_TILE_MASK)]],
                      device uchar* wetFlags                       [[buffer(BUF_WET_FLAGS)]],
                      texture2d<float, access::read> paper         [[texture(TEX_PAPER)]],
                      texture2d<float, access::read> surf          [[texture(TEX_SURF)]],
@@ -201,48 +160,42 @@ kernel void k_inkSim(constant SplatUniforms& U                   [[buffer(BUF_UN
                      uint2 tg  [[threadgroup_position_in_grid]],
                      uint2 tid [[thread_position_in_threadgroup]])
 {
+    // Share the five texture reads for a cell among all four neighbours.
+    // The one-pixel border also supplies a no-flux wall at the canvas edge.
+    constexpr uint side = SPLAT_TILE_SIZE + 2;
+    threadgroup splat::InkCell cells[side * side];
     threadgroup atomic_uint tileWet;
-    if (tid.x == 0 && tid.y == 0) atomic_store_explicit(&tileWet, 0u, memory_order_relaxed);
+    uint lane = tid.y * SPLAT_TILE_SIZE + tid.x;
+    if (lane == 0) atomic_store_explicit(&tileWet, 0u, memory_order_relaxed);
+    int2 origin = tilePixel(tiles[tg.x], uint2(0));
+    for (uint i = lane; i < side * side; i += SPLAT_TILE_SIZE * SPLAT_TILE_SIZE) {
+        int2 q = clampToCanvas(origin + splat::i2(int(i % side) - 1, int(i / side) - 1), U);
+        uint2 c = splat::toU2(q);
+        cells[i] = splat::inkCellMake(inkIn.read(c), moistIn.read(c).x, paper.read(c),
+                                      surf.read(c), oil.read(c), U.surface);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    int2 p = tilePixel(tiles, tg, tid);
+    int2 p = origin + splat::toI2(tid);
+    bool wet = false;
     if (insideCanvas(p, U)) {
         uint2 c = splat::toU2(p);
-        float4 pa = paper.read(c);
-        float4 sf = surf.read(c);
-        float4 ol = oil.read(c);
-        splat::InkCell me = splat::inkCellMake(inkIn.read(c), moistIn.read(c).x, pa, sf, ol, U.surface);
-
-        splat::InkCell nl = gatherInkCell(p + splat::i2(-1, 0), p, me, U, tileMask, paper, surf, oil, inkIn, moistIn);
-        splat::InkCell nr = gatherInkCell(p + splat::i2( 1, 0), p, me, U, tileMask, paper, surf, oil, inkIn, moistIn);
-        splat::InkCell nu = gatherInkCell(p + splat::i2( 0,-1), p, me, U, tileMask, paper, surf, oil, inkIn, moistIn);
-        splat::InkCell nd = gatherInkCell(p + splat::i2( 0, 1), p, me, U, tileMask, paper, surf, oil, inkIn, moistIn);
-
-        float farWet = 0.25f * (wetAt(p + splat::i2(-2, -2), U, tileMask, inkIn)
-                              + wetAt(p + splat::i2( 2, -2), U, tileMask, inkIn)
-                              + wetAt(p + splat::i2(-2,  2), U, tileMask, inkIn)
-                              + wetAt(p + splat::i2( 2,  2), U, tileMask, inkIn));
-
-        splat::InkStepOut o = splat::inkStep(me, nl, nr, nu, nd, farWet, pa.x, pa.y, U.surface, U.dt);
-
+        uint i = (tid.y + 1) * side + tid.x + 1;
+        splat::InkStepOut o = splat::inkStep(cells[i], cells[i - 1], cells[i + 1],
+                                             cells[i - side], cells[i + side], U.surface, U.dt);
         inkOut.write(splat::f4(o.p, o.h), c);
         moistOut.write(splat::f4(o.m, 0.0f, 0.0f, 0.0f), c);
         if (o.stainAdd.x + o.stainAdd.y + o.stainAdd.z > 0.0f) {
             float4 st = stain.read(c);
             stain.write(splat::f4(st.xyz + o.stainAdd, st.w), c);
         }
-        if (o.h > 0.0f || o.m > 0.0f) {
-            atomic_store_explicit(&tileWet, 1u, memory_order_relaxed);
-        }
+        wet = o.h > 0.0f || o.m > 0.0f;
     }
-
+    if (simd_any(wet) && simd_is_first()) {
+        atomic_store_explicit(&tileWet, 1u, memory_order_relaxed);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid.x == 0 && tid.y == 0 && atomic_load_explicit(&tileWet, memory_order_relaxed) != 0u) {
-        uint packed = tiles[tg.x];
-        int tilesX = (U.canvasSize.x + SPLAT_TILE_SIZE - 1) / SPLAT_TILE_SIZE;
-        uint idx = (packed >> 16) * uint(tilesX) + (packed & 0xFFFFu);
-        wetFlags[idx] = 1;
-    }
+    if (lane == 0) wetFlags[tg.x] = uchar(atomic_load_explicit(&tileWet, memory_order_relaxed));
 }
 
 // ---------------------------------------------------------------------------
@@ -444,7 +397,7 @@ kernel void k_composite(constant SplatUniforms& U               [[buffer(BUF_UNI
                         uint2 tg  [[threadgroup_position_in_grid]],
                         uint2 tid [[thread_position_in_threadgroup]])
 {
-    int2 p = tilePixel(tiles, tg, tid);
+    int2 p = tilePixel(tiles[tg.x], tid);
     if (!insideCanvas(p, U)) return;
     uint2 c = splat::toU2(p);
 

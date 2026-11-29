@@ -55,6 +55,8 @@ MOCK_V1(fract) MOCK_V1(saturate) MOCK_V1(sign)
 MOCK_V2(pow) MOCK_V2(min) MOCK_V2(max) MOCK_V2(step) MOCK_V2(fmod) MOCK_V2(atan2)
 MOCK_V3(clamp) MOCK_V3(mix) MOCK_V3(smoothstep)
 int min(int a, int b); int max(int a, int b); int clamp(int x, int a, int b); int abs(int x);
+uint ctz(uint x);
+bool simd_any(bool predicate); bool simd_is_first();
 uint min(uint a, uint b); uint max(uint a, uint b);
 float dot(float2 a, float2 b); float dot(float3 a, float3 b); float dot(float4 a, float4 b);
 float length(float2 v); float length(float3 v); float distance(float2 a, float2 b);

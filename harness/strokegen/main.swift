@@ -363,14 +363,27 @@ func washScenario() -> [Action] {
     return a
 }
 
+// Compact matched swatches for before/after and paper comparisons.
+func mediaSwatch(pencil: Bool, water: Float) -> [Action] {
+    let stroke = StrokeSpec(tool: pencil ? .pencil : .ink, radius: pencil ? 9 : 15,
+                            water: water, color: SIMD3<Float>(0.005, 0.022, 0.09), duration: 0.72,
+                            path: { t in SIMD2(14 + 270 * t, 43 - 14 * sin(t * 2.4 * .pi) + 7 * sin(t * 4 * .pi)) },
+                            pressure: { t in pencil ? 0.04 + 0.96 * t : 0.12 + 0.82 * sin(.pi * t) },
+                            altitude: { _ in pencil ? 0.95 : 1.4 }, azimuthAngle: { _ in 2.4 },
+                            pause: pencil ? nil : (0.58, 0.35))
+    if pencil { return [.stroke(stroke), .snapshot(0)] }
+    return [.stroke(stroke), .snapshot(0), .wait(1.5), .snapshot(1), .wait(12), .snapshot(2)]
+}
+
 // MARK: - main
 
 let args = CommandLine.arguments
 guard args.count >= 3 else {
-    print("usage: strokegen <ink|pencil|oil|mixed> <out.dabs>")
+    print("usage: strokegen <ink|wash|pencil|oil|mixed|papertest|swatch> <out.dabs> [pencil|water fraction]")
     exit(1)
 }
-let sim = Simulator(width: W, height: H)
+let swatch = args[1] == "swatch"
+let sim = Simulator(width: swatch ? 300 : W, height: swatch ? 90 : H)
 switch args[1] {
 case "ink": sim.run(inkScenario())
 case "pencil": sim.run(pencilScenario())
@@ -378,6 +391,11 @@ case "oil": sim.run(oilScenario())
 case "mixed": sim.run(mixedScenario())
 case "papertest": sim.run(paperTestScenario())
 case "wash": sim.run(washScenario())
+case "swatch":
+    guard args.count == 4, args[3] == "pencil" || Float(args[3]).map({ (0...1).contains($0) }) == true else {
+        print("swatch needs pencil or water fraction (0...1)"); exit(1)
+    }
+    sim.run(mediaSwatch(pencil: args[3] == "pencil", water: Float(args[3]) ?? 0))
 default: print("unknown scenario"); exit(1)
 }
 try sim.w.data.write(to: URL(fileURLWithPath: args[2]))
