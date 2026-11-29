@@ -184,6 +184,6 @@ final class WetRegion {
         submitted[slot] = tiles
         deposits[slot] = fresh.indices
         fresh.clear()
-        return active.indices
+        return tiles
     }
 }

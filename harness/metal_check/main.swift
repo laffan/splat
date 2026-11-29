@@ -94,4 +94,25 @@ renderer.clear()
 precondition(image() == graph, "clear must follow queued drawing")
 renderer.undo()
 precondition(image(after: 1.0 / 30) == graph, "stale feedback revived a cleared stroke")
-print("Offscreen renderer passed on \(device.name): same-frame strokes, two undos, drying wet ink and oil, surface reset.")
+// Deliver a large graphite scribble before a single refresh. Only the last
+// segment reaches the bottom-right region, after the former 4096-dab cap.
+renderer.tool = ToolState(kind: .pencil, radius: 1.2, load: 1, color: SIMD3(repeating: 0))
+func burstPoint(_ x: Float, _ y: Float, _ tick: Int) -> StylusSample {
+    StylusSample(position: SIMD2(x, y), force: 0.62, altitude: 1.5,
+                 azimuth: SIMD2(1, 0), timestamp: clock + Double(tick) / 240)
+}
+renderer.strokeBegan(burstPoint(8, 9, 0))
+for i in 1...40 {
+    renderer.strokeMoved(burstPoint(i.isMultiple(of: 2) ? 8 : 100, 9, i))
+}
+renderer.strokeEnded(burstPoint(148, 73, 41))
+let burst = image(after: 41.0 / 240)
+var tailVisible = false
+for y in 67..<75 {
+    for x in 134..<149 {
+        let i = 4 * (y * width + x)
+        if Int(graph[i]) - Int(burst[i]) > 40 { tailVisible = true }
+    }
+}
+precondition(tailVisible, "batched GPU input lost the end of a long pencil stroke")
+print("Offscreen renderer passed on \(device.name): same-frame strokes, two undos, drying wet ink and oil, surface reset and a long input burst.")

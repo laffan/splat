@@ -301,6 +301,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
 
     func draw(in view: MTKView, at now: Double) {
+        let encodeStart = metrics == nil ? 0 : CACurrentMediaTime()
         guard setupError == nil else { return }
         if drawableSize == .zero { drawableSize = view.drawableSize }
         guard ensureCanvas(for: view) else { return }
@@ -418,7 +419,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 needsPresent = false
             }
         }
-        metrics?.encoded(cb, since: now, bytes: device.currentAllocatedSize)
+        metrics?.encoded(cb, since: encodeStart, bytes: device.currentAllocatedSize)
         cb.commit()
     }
 
