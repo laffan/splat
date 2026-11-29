@@ -17,28 +17,53 @@ view.isPaused = true
 view.autoResizeDrawable = false
 let width = 151, height = 77  // partial 16px tiles and partial 64px undo blocks
 view.drawableSize = CGSize(width: width, height: height)
-let rowBytes = (width * 4 + 255) / 256 * 256
-let pixels = device.makeBuffer(length: rowBytes * height, options: .storageModeShared)!
-var clock = 1000.0
+// Stylus timestamps share the renderer's clock (strokes are recorded in
+// document time for redraws).
+var clock = CACurrentMediaTime()
 
+/// The composited canvas, RGBA, at its current size (a redraw in progress
+/// is run to completion first).
 func image(after seconds: Double = 0) -> [UInt8] {
     clock += seconds
     renderer.draw(in: view, at: clock)
+    while renderer.isRedrawing { renderer.draw(in: view, at: clock) }
     // Flowing ink recomposites at 30 Hz; show the latest state before reading.
     if renderer.hasDeferredComposite { renderer.draw(in: view, at: clock) }
+    let w = renderer.canvasWidth, h = renderer.canvasHeight
+    let rowBytes = (w * 4 + 255) / 256 * 256
+    let pixels = device.makeBuffer(length: rowBytes * h, options: .storageModeShared)!
     let cb = queue.makeCommandBuffer()!
     let blit = cb.makeBlitCommandEncoder()!
     blit.copy(from: renderer.display, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(),
-              sourceSize: MTLSize(width: width, height: height, depth: 1), to: pixels, destinationOffset: 0,
-              destinationBytesPerRow: rowBytes, destinationBytesPerImage: rowBytes * height)
+              sourceSize: MTLSize(width: w, height: h, depth: 1), to: pixels, destinationOffset: 0,
+              destinationBytesPerRow: rowBytes, destinationBytesPerImage: rowBytes * h)
     blit.endEncoding()
     cb.commit()
     cb.waitUntilCompleted()
     precondition(cb.status == .completed, "Metal readback failed")
     let p = pixels.contents().assumingMemoryBound(to: UInt8.self)
     var data: [UInt8] = []
-    for y in 0..<height { data += UnsafeBufferPointer(start: p + y * rowBytes, count: width * 4) }
+    for y in 0..<h { data += UnsafeBufferPointer(start: p + y * rowBytes, count: w * 4) }
     return data
+}
+
+/// Mean absolute difference per channel (0...255), b averaged 2 x 2 first
+/// when it is twice the size of a.
+func meanDifference(_ a: [UInt8], _ b: [UInt8], downsample: Int = 1) -> Double {
+    let bw = width * downsample
+    var sum = 0.0
+    for y in 0..<height {
+        for x in 0..<width {
+            for c in 0..<3 {
+                var v = 0.0
+                for j in 0..<downsample {
+                    for i in 0..<downsample { v += Double(b[4 * ((y * downsample + j) * bw + x * downsample + i) + c]) }
+                }
+                sum += abs(Double(a[4 * (y * width + x) + c]) - v / Double(downsample * downsample))
+            }
+        }
+    }
+    return sum / Double(width * height * 3)
 }
 
 func stroke(_ tool: ToolKind, _ a: SIMD2<Float>, _ b: SIMD2<Float>) {
@@ -127,6 +152,34 @@ for y in 67..<75 {
     }
 }
 precondition(tailVisible, "batched GPU input lost the end of a long pencil stroke")
+// Redraw from the recorded strokes: at the same size the drawing comes
+// back (timing differs from the live frames, so not bit for bit); at twice
+// the size it matches after a 2 x 2 average.
+renderer.clear()
+let blankFlat = image()
+stroke(.pencil, SIMD2(12, 6), SIMD2(105, 54))
+stroke(.ink, SIMD2(22, 33), SIMD2(149, 60))
+stroke(.oil, SIMD2(140, 42), SIMD2(73, 55))
+for _ in 0..<900 { _ = image(after: 1.0 / 60) }
+let drawn = image()
+precondition(meanDifference(blankFlat, drawn) > 2, "the drawing for the redraw check is missing")
+renderer.load(renderer.document)
+for _ in 0..<900 { _ = image(after: 1.0 / 60) }    // anything still wet dries as before
+let redrawn = image()
+let sameSize = meanDifference(drawn, redrawn)
+precondition(renderer.canvasWidth == width && sameSize < 6, "redraw at the same size differs by \(sameSize)")
+renderer.document.scale = 2
+renderer.load(renderer.document)
+for _ in 0..<900 { _ = image(after: 1.0 / 60) }
+let doubled = image()
+precondition(renderer.canvasWidth == 2 * width && renderer.canvasHeight == 2 * height, "resize did not double the canvas")
+let twice = meanDifference(drawn, doubled, downsample: 2)
+precondition(twice < 10, "redraw at twice the size differs by \(twice) after averaging")
+print("Redraw: \(String(format: "%.2f", sameSize)) levels at the same size, \(String(format: "%.2f", twice)) at 2x (averaged)")
+_ = renderer.newDocument(scale: 1, name: "Check")
+_ = image()
+precondition(renderer.canvasWidth == width, "a new 1x document restores the screen-sized canvas")
+
 // Export: the empty canvas is fully transparent; a pencil mark is not.
 func exported(transparent: Bool) -> Data? {
     var result: Data?
@@ -158,4 +211,4 @@ guard let marked = exported(transparent: true) else { preconditionFailure("PNG e
 precondition(alphaRange(marked).max > 200, "pencil missing from the transparent export")
 renderer.clear()
 
-print("Offscreen renderer passed on \(device.name): same-frame strokes, two undos, drying wet ink and oil, paper changes under existing marks, a long input burst and export.")
+print("Offscreen renderer passed on \(device.name): same-frame strokes, two undos, drying wet ink and oil, paper changes under existing marks, a long input burst, redraws at 1x and 2x and export.")

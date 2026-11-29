@@ -94,9 +94,9 @@ typedef struct {
     float ds;               // pixels travelled since the previous dab
     float speed;            // pixels / second (smoothed)
     float reservoir;        // 0..1 ink left in the brush (ink tool)
-    float seed;             // per-stroke random number 0..1
+    float seed;             // per-stroke random number 0..1 (re-forms the brush)
     float strokeTime;       // seconds since the stroke began
-    float pad0;
+    float travel;           // canvas pixels travelled since the stroke began
     float pad1;
 } SplatDab;                 // 64 bytes
 
@@ -118,7 +118,7 @@ typedef struct {
     float moistureEvap;     // drying rate of water held in the fibres, 1 / s
     float mottle;           // uneven sizing: blotchy evaporation and settling
     float edgeTexture;      // fibre-scale irregularity of a wet front
-    float pad0;
+    float resScale;         // canvas pixels per reference pixel (264 ppi)
     float pad1;
 } SplatSurfaceParams;       // 64 bytes
 
@@ -158,7 +158,9 @@ typedef struct {
     int   flags;            // kernel specific
     int   coarseW;          // coarse ink grid size
     int   coarseH;
-} SplatUniforms;            // 256 bytes
+    simd_float2 paperOrigin; // canvas pixel offset of this canvas on the sheet
+    simd_float2 pad2;
+} SplatUniforms;            // 272 bytes
 
 // ---------------------------------------------------------------------------
 // Uniforms for drawing the composited canvas into the view.
@@ -232,7 +234,7 @@ static inline SplatSurfaceParams SplatDefaultSurface(int kind)
         p.mottle          = 0.75f;
         p.edgeTexture     = 0.50f;
     }
-    p.pad0 = 0.0f;
+    p.resScale = 1.0f;
     p.pad1 = 0.0f;
     return p;
 }

@@ -1,11 +1,16 @@
 // CanvasViewController.swift
 //
-// Full-screen canvas with a two-row control panel on top:
-//   tool | surface | undo, dry, clear, export
+// Full-screen canvas with a three-row control panel on top:
+//   tool | surface | canvas scale (new canvas at n x the screen) | size
+//   undo, dry, clear | resize, crop, documents | export | redraw progress
 //   size | load | water, presence (ink) | colour well + quick swatches
+// Two fingers zoom and pan the view (double-tap with two to fit).
 
 import MetalKit
 import UIKit
+#if os(iOS)
+import os
+#endif
 
 final class CanvasViewController: UIViewController {
 
@@ -36,6 +41,18 @@ final class CanvasViewController: UIViewController {
     private var swatchButtons: [UIButton] = []
     private var exportButton = UIButton()
     private let errorLabel = UILabel()
+
+    // Canvas resolution and documents.
+    private static let scales: [Float] = [1, 1.5, 2, 2.5, 3, 4]
+    private let scaleControl = UISegmentedControl(items: ["1×", "1.5×", "2×", "2.5×", "3×", "4×"])
+    private let canvasLabel = UILabel()
+    private let progressLabel = UILabel()
+    private var editButtons: [UIButton] = []
+    private var resizeButton = UIButton()
+    private var cropButton = UIButton()
+    private var docsButton = UIButton()
+    private var documents: [StrokeDocument] = []
+    private var cropOverlay: CropOverlayView?
 
     private var currentTool: ToolKind = .ink
     private var currentSurface: SurfaceKind = .flat
@@ -78,10 +95,29 @@ final class CanvasViewController: UIViewController {
         cv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         view.addSubview(cv)
         canvasView = cv
+        documents = [r.document]
+        r.onRedrawProgress = { [weak self] p in self?.redrawProgress(p) }
+
+        // Fingers navigate (the Pencil draws).
+        let pinch = UIPinchGestureRecognizer(target: self, action: #selector(pinched(_:)))
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(panned(_:)))
+        pan.minimumNumberOfTouches = 2
+        let fit = UITapGestureRecognizer(target: self, action: #selector(fitTapped))
+        fit.numberOfTouchesRequired = 2
+        fit.numberOfTapsRequired = 2
+        for g in [pinch, pan, fit] as [UIGestureRecognizer] {
+            g.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+            cv.addGestureRecognizer(g)
+        }
 
         buildPanel()
         selectTool(.ink)
         if let e = r.setupError { showError(e) }
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        updateCanvasControls()
     }
 
     // MARK: - Panel
@@ -102,11 +138,31 @@ final class CanvasViewController: UIViewController {
         let dry = makeButton("Dry", #selector(dryTapped))
         let clear = makeButton("Clear", #selector(clearTapped))
         exportButton = makeButton("Export", #selector(exportTapped))
+        resizeButton = makeButton("Resolution Resize", #selector(resizeTapped))
+        cropButton = makeButton("Resolution Crop", #selector(cropTapped))
+        docsButton = makeButton("Documents", nil)
+        docsButton.showsMenuAsPrimaryAction = true
+        editButtons = [undo, dry, clear, resizeButton, cropButton, docsButton, exportButton]
 
-        let row1 = UIStackView(arrangedSubviews: [toolControl, surfaceControl, UIView(), undo, dry, clear, exportButton])
+        // New canvas at a multiple of the screen's resolution.
+        scaleControl.selectedSegmentIndex = 0
+        scaleControl.addTarget(self, action: #selector(scaleChanged), for: .valueChanged)
+        canvasLabel.font = .monospacedDigitSystemFont(ofSize: 13, weight: .regular)
+        progressLabel.font = .monospacedDigitSystemFont(ofSize: 15, weight: .regular)
+
+        let row1 = UIStackView(arrangedSubviews: [toolControl, surfaceControl, scaleControl, canvasLabel, UIView()])
         row1.axis = .horizontal
         row1.spacing = 12
         row1.alignment = .center
+
+        let rowButtons = UIStackView(arrangedSubviews: [undo, dry, clear, resizeButton, cropButton, docsButton,
+                                                        exportButton, progressLabel, UIView()])
+        rowButtons.axis = .horizontal
+        rowButtons.spacing = 10
+        rowButtons.alignment = .center
+        rowButtons.setCustomSpacing(24, after: clear)
+        rowButtons.setCustomSpacing(24, after: docsButton)
+        rowButtons.setCustomSpacing(24, after: exportButton)
 
         let sizeTitle = UILabel()
         sizeTitle.text = "Size"
@@ -169,7 +225,7 @@ final class CanvasViewController: UIViewController {
         row2.setCustomSpacing(20, after: waterValue)
         row2.setCustomSpacing(20, after: presenceSlider)
 
-        let stack = UIStackView(arrangedSubviews: [row1, row2])
+        let stack = UIStackView(arrangedSubviews: [row1, rowButtons, row2])
         stack.axis = .vertical
         stack.spacing = 8
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -206,11 +262,11 @@ final class CanvasViewController: UIViewController {
         v.widthAnchor.constraint(greaterThanOrEqualToConstant: minimum).isActive = true
     }
 
-    private func makeButton(_ title: String, _ action: Selector) -> UIButton {
+    private func makeButton(_ title: String, _ action: Selector?) -> UIButton {
         var config = UIButton.Configuration.gray()
         config.title = title
         let b = UIButton(configuration: config)
-        b.addTarget(self, action: action, for: .touchUpInside)
+        if let action = action { b.addTarget(self, action: action, for: .touchUpInside) }
         return b
     }
 
@@ -330,6 +386,194 @@ final class CanvasViewController: UIViewController {
         colorWell.selectedColor = c
         colorChanged()
     }
+
+    // MARK: - Canvas resolution, redraw, documents
+
+    /// Memory the app may still allocate (iPadOS reports it per process).
+    private var availableMemory: Int {
+        #if os(iOS)
+        return Int(os_proc_available_memory())
+        #else
+        return Int.max
+        #endif
+    }
+
+    /// Whether a canvas of this size fits the GPU and the app's memory.
+    /// Allows a quarter extra for undo snapshots and export.
+    private func canvasFits(width: Int, height: Int) -> Bool {
+        guard let r = renderer, width <= r.maxTextureSide, height <= r.maxTextureSide else { return false }
+        let need = Renderer.canvasBytes(width: width, height: height) * 5 / 4
+        return need <= availableMemory + r.canvasBytes
+    }
+
+    private func updateCanvasControls() {
+        guard let r = renderer else { return }
+        let doc = r.document
+        let size = doc.canvasSize
+        canvasLabel.text = "\(size.width) × \(size.height)"
+        let base = r.baseSize.x > 0 ? r.baseSize : doc.size
+        for (i, s) in Self.scales.enumerated() {
+            let c = StrokeDocument.canvasSize(size: base, scale: s)
+            scaleControl.setEnabled(canvasFits(width: c.width, height: c.height), forSegmentAt: i)
+        }
+        if let i = Self.scales.firstIndex(where: { abs($0 - doc.scale) < 0.001 }), doc.size == base {
+            scaleControl.selectedSegmentIndex = i
+        } else {
+            scaleControl.selectedSegmentIndex = UISegmentedControl.noSegment
+        }
+        // Documents menu: switching redraws the chosen one from its strokes.
+        let actions = documents.enumerated().map { i, d -> UIAction in
+            let c = d.canvasSize
+            return UIAction(title: "\(d.name) — \(c.width) × \(c.height)", state: d === doc ? .on : .off) { [weak self] _ in
+                guard let self = self, let r = self.renderer, d !== r.document else { return }
+                r.load(d)
+                self.afterLoad()
+            }
+        }
+        docsButton.menu = UIMenu(title: "Documents", children: actions)
+    }
+
+    private func afterLoad() {
+        surfaceControl.selectedSegmentIndex = renderer?.document.surface ?? 0
+        currentSurface = SurfaceKind(rawValue: surfaceControl.selectedSegmentIndex) ?? .flat
+        updateCanvasControls()
+    }
+
+    private func redrawProgress(_ p: Double?) {
+        let busy = p != nil
+        for b in editButtons { b.isEnabled = !busy }
+        scaleControl.isEnabled = !busy
+        surfaceControl.isEnabled = !busy
+        progressLabel.text = p.map { String(format: "Redrawing %.0f%%", $0 * 100) }
+        if !busy { updateCanvasControls() }
+    }
+
+    private func replaceCurrentDocument(with doc: StrokeDocument) {
+        if let r = renderer, let i = documents.firstIndex(where: { $0 === r.document }) {
+            documents[i] = doc
+        } else {
+            documents.append(doc)
+        }
+    }
+
+    // A new, empty canvas at the chosen multiple of the screen resolution.
+    @objc private func scaleChanged() {
+        guard let r = renderer, scaleControl.selectedSegmentIndex >= 0 else { return }
+        let scale = Self.scales[scaleControl.selectedSegmentIndex]
+        let start = {
+            let name = r.document.name
+            let doc = r.newDocument(scale: scale, name: name)
+            self.replaceCurrentDocument(with: doc)
+            self.afterLoad()
+        }
+        if r.document.isEmpty { start(); return }
+        let c = StrokeDocument.canvasSize(size: r.baseSize, scale: scale)
+        let alert = UIAlertController(title: "New \(c.width) × \(c.height) canvas?",
+                                      message: "Changing the canvas scale clears the drawing. Resolution Resize redraws it instead.",
+                                      preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { [weak self] _ in self?.updateCanvasControls() })
+        alert.addAction(UIAlertAction(title: "Clear and resize", style: .destructive) { _ in start() })
+        present(alert, animated: true)
+    }
+
+    // Redraw every stroke at a new canvas size (aspect ratio kept).
+    @objc private func resizeTapped() {
+        guard let r = renderer else { return }
+        let doc = r.document
+        let size = doc.canvasSize
+        let alert = UIAlertController(title: "Resolution Resize",
+                                      message: "Every stroke is redrawn at the new size, with brushes, paper and ink scaled to match. The aspect ratio is kept.",
+                                      preferredStyle: .alert)
+        alert.addTextField { f in f.text = "\(size.width)"; f.placeholder = "Width"; f.keyboardType = .numberPad }
+        alert.addTextField { f in f.text = "\(size.height)"; f.placeholder = "Height"; f.keyboardType = .numberPad }
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Redraw", style: .default) { [weak self, weak alert] _ in
+            guard let self = self, let fields = alert?.textFields, fields.count == 2,
+                  let w = Int(fields[0].text ?? ""), let h = Int(fields[1].text ?? ""), w > 0, h > 0 else { return }
+            let scale = doc.scaleToFit(width: w, height: h)
+            let c = StrokeDocument.canvasSize(size: doc.size, scale: scale)
+            guard self.canvasFits(width: c.width, height: c.height) else {
+                self.showMessage("Too large", "A \(c.width) × \(c.height) canvas does not fit this iPad's memory or GPU limits.")
+                return
+            }
+            doc.scale = scale
+            r.load(doc)
+            self.afterLoad()
+        })
+        present(alert, animated: true)
+    }
+
+    @objc private func cropTapped() {
+        guard let r = renderer, let cv = canvasView, cropOverlay == nil else { return }
+        let scale = cv.contentScaleFactor
+        let size = SIMD2<Float>(Float(r.document.canvasSize.width), Float(r.document.canvasSize.height))
+        let topLeft = r.viewPoint(fromCanvasPoint: SIMD2<Float>(0, 0), scale: scale)
+        let bottomRight = r.viewPoint(fromCanvasPoint: size, scale: scale)
+        let canvasRect = CGRect(x: topLeft.x, y: topLeft.y, width: bottomRight.x - topLeft.x,
+                                height: bottomRight.y - topLeft.y).intersection(cv.bounds)
+        let overlay = CropOverlayView(frame: cv.bounds, limit: canvasRect)
+        overlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        overlay.onCancel = { [weak self] in self?.endCrop() }
+        overlay.onCrop = { [weak self] rect in self?.finishCrop(rect, asNew: false) }
+        overlay.onNew = { [weak self] rect in self?.finishCrop(rect, asNew: true) }
+        cv.addSubview(overlay)
+        cropOverlay = overlay
+        for b in editButtons { b.isEnabled = false }
+    }
+
+    private func endCrop() {
+        cropOverlay?.removeFromSuperview()
+        cropOverlay = nil
+        for b in editButtons { b.isEnabled = true }
+    }
+
+    /// Crop: the region becomes the document, its long edge drawn at the
+    /// current canvas's long edge. New: the same, as another document.
+    private func finishCrop(_ rect: CGRect, asNew: Bool) {
+        guard let r = renderer, let cv = canvasView else { return }
+        endCrop()
+        let scale = cv.contentScaleFactor
+        let doc = r.document
+        let a = r.canvasPoint(fromViewPoint: CGPoint(x: rect.minX, y: rect.minY), scale: scale) / doc.scale
+        let b = r.canvasPoint(fromViewPoint: CGPoint(x: rect.maxX, y: rect.maxY), scale: scale) / doc.scale
+        let lo = SIMD2<Float>(max(min(a.x, b.x), 0), max(min(a.y, b.y), 0))
+        let hi = SIMD2<Float>(min(max(a.x, b.x), doc.size.x), min(max(a.y, b.y), doc.size.y))
+        guard hi.x - lo.x >= 4, hi.y - lo.y >= 4 else { return }
+        let size = doc.canvasSize
+        let name = asNew ? "Document \(documents.count + 1)" : doc.name
+        let cropped = doc.cropped(origin: lo, size: hi - lo, longEdge: max(size.width, size.height), name: name)
+        let c = cropped.canvasSize
+        guard canvasFits(width: c.width, height: c.height) else {
+            showMessage("Too large", "A \(c.width) × \(c.height) canvas does not fit this iPad's memory or GPU limits.")
+            return
+        }
+        cropped.elapsed = doc.elapsed
+        if asNew { documents.append(cropped) } else { replaceCurrentDocument(with: cropped) }
+        r.load(cropped)
+        afterLoad()
+    }
+
+    private func showMessage(_ title: String, _ message: String) {
+        let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default))
+        present(alert, animated: true)
+    }
+
+    // MARK: - View navigation
+
+    @objc private func pinched(_ g: UIPinchGestureRecognizer) {
+        guard let cv = canvasView else { return }
+        renderer?.zoom(by: Float(g.scale), around: g.location(in: cv), scale: cv.contentScaleFactor)
+        g.scale = 1
+    }
+
+    @objc private func panned(_ g: UIPanGestureRecognizer) {
+        guard let cv = canvasView else { return }
+        renderer?.pan(by: g.translation(in: cv), scale: cv.contentScaleFactor)
+        g.setTranslation(.zero, in: cv)
+    }
+
+    @objc private func fitTapped() { renderer?.resetView() }
 
     @objc private func undoTapped() { renderer?.undo() }
     @objc private func dryTapped() { renderer?.dryAll() }

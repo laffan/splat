@@ -2,7 +2,11 @@
 // frame by frame exactly as Renderer.swift schedules GPU work, and writes
 // PPM snapshots.
 //
-// Usage: run <in.dabs> <surface 0|1|2> <out-prefix>
+// Usage: run <in.dabs> <surface 0|1|2> <out-prefix> [canvas scale]
+//
+// A canvas scale s renders the same strokes on an s-times denser canvas,
+// as the app does at that resolution: positions, sizes and speeds of the
+// dabs are scaled and the physics runs with resScale = s.
 
 #include "engine.h"
 #include <cstdio>
@@ -43,7 +47,9 @@ static void writePPM(const std::string& path, int W, int H, const std::vector<ui
 
 int main(int argc, char** argv)
 {
-    if (argc < 4) { fprintf(stderr, "usage: run <in.dabs> <surface> <out-prefix>\n"); return 1; }
+    if (argc < 4) { fprintf(stderr, "usage: run <in.dabs> <surface> <out-prefix> [scale]\n"); return 1; }
+    float scale = argc > 4 ? float(atof(argv[4])) : 1.0f;
+    if (!(scale > 0.0f)) scale = 1.0f;
     std::vector<uint8_t> buf;
     if (!readAll(argv[1], buf)) { fprintf(stderr, "cannot read %s\n", argv[1]); return 1; }
     int surface = atoi(argv[2]);
@@ -53,10 +59,10 @@ int main(int argc, char** argv)
     if (memcmp(buf.data(), "SPLD", 4) != 0) { fprintf(stderr, "bad magic\n"); return 1; }
     r.o = 4;
     if (r.i32() != 3) { fprintf(stderr, "dab stream version 3 expected; rerun strokegen\n"); return 1; }
-    int W = r.i32(), H = r.i32();
+    int W = int(r.i32() * scale + 0.5f), H = int(r.i32() * scale + 0.5f);
 
     Engine e;
-    e.init(W, H, surface, 264.0f / 25.4f);
+    e.init(W, H, surface, 264.0f / 25.4f * scale, scale);
 
     int frames = 0;
     std::vector<SplatDab> dabs;
@@ -81,16 +87,17 @@ int main(int argc, char** argv)
             d.azimuth = simd_float2{r.f32(), r.f32()};
             d.pressure = r.f32(); d.altitude = r.f32(); d.dt = r.f32(); d.ds = r.f32();
             d.speed = r.f32(); d.reservoir = r.f32(); d.seed = r.f32(); d.strokeTime = r.f32();
-            d.pad0 = r.f32(); d.pad1 = r.f32();
+            d.travel = r.f32(); d.pad1 = r.f32();
+            d.pos = d.pos * scale; d.ds *= scale; d.speed *= scale; d.travel *= scale;
         }
 
         e.U.tool.kind = tool;
-        e.U.tool.radius = radius;
+        e.U.tool.radius = radius * scale;
         e.U.tool.load = load;
         e.U.tool.water = water;
         e.U.tool.presence = presence;
         e.U.tool.color = simd_float4{cr, cg, cb, 1.0f};
-        e.U.tool.bristles = std::max(16.0f, std::min(radius * 0.5f, 80.0f));
+        e.U.tool.bristles = std::max(16.0f, std::min(radius * 0.5f, 80.0f));   // reference size
 
         if (flags & 4) e.dryAll();
         if (surfaceChange >= 0) e.setSurface(surfaceChange);
@@ -108,7 +115,7 @@ int main(int argc, char** argv)
             }
             e.inkDeposit(dabs, time);
             for (const SplatDab& d : dabs) {
-                Rect r = e.dabRect({d}, radius * 1.42f + 3.0f);
+                Rect r = e.dabRect({d}, radius * scale * 1.42f + 3.0f);
                 for (int y = r.y0; y < r.y1 && !inkMixes; y += 2)
                     for (int x = r.x0; x < r.x1 && !inkMixes; x += 2)
                         inkMixes = e.oil.read(x, y).w > 0.0f || strokeOrigin[size_t(e.tileOf(x, y))];

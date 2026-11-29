@@ -465,6 +465,59 @@ void mottling()
     check(spread[1] > spread[0] * 1.3, "uneven sizing mottles a drying wash");
 }
 
+// Resolution independence: the same ink stroke on a canvas twice as dense
+// (positions, sizes and speeds doubled, physics with resScale 2) dries to
+// the same picture: equal pigment per physical area and, after a 2 x 2
+// average, a similar density field.
+void resolutionMatch()
+{
+    std::vector<float4> fields[2];
+    double total[2]{};
+    for (int k = 0; k < 2; ++k) {
+        float s = k == 0 ? 1.0f : 2.0f;
+        Engine e;
+        e.init(int(120 * s), int(56 * s), SPLAT_SURFACE_FLAT, 264.0f / 25.4f * s, s);
+        e.U.tool.kind = SPLAT_TOOL_INK;
+        e.U.tool.radius = 14 * s;
+        e.U.tool.load = 1;
+        e.U.tool.water = .5f;
+        e.U.tool.presence = .5f;
+        e.U.tool.color = {.05f, .1f, .4f, 1};
+        std::vector<SplatDab> dabs;
+        float travel = 0;
+        for (float x = 12; x <= 108; x += 2) {
+            auto d = contact(x * s, 28 * s, .8f);
+            d.ds = 2 * s;
+            d.dt = 1.0f / 120;
+            d.speed = 240 * s;
+            travel += d.ds;
+            d.travel = travel;
+            dabs.push_back(d);
+        }
+        e.inkDeposit(dabs);
+        for (int i = 0; i < 2400 && e.inkActive(); ++i) e.inkSimStep(1.0f / 60);
+        e.dryAll();
+        fields[k].assign(120 * 56, float4(0.0f));
+        for (int y = 0; y < 56; ++y)
+            for (int x = 0; x < 120; ++x) {
+                float4 m = float4(0.0f);
+                for (int j = 0; j < int(s); ++j)
+                    for (int i = 0; i < int(s); ++i) m += e.stain.read(x * int(s) + i, y * int(s) + j) / (s * s);
+                fields[k][size_t(y) * 120 + x] = m;
+                total[k] += m.x;
+            }
+    }
+    double diff = 0, level = 0;
+    for (size_t i = 0; i < fields[0].size(); ++i) {
+        diff += std::abs(fields[0][i].x - fields[1][i].x);
+        level += fields[0][i].x;
+    }
+    std::printf("2x canvas vs 1x: pigment per area %+.1f%%, field difference %.1f%% of density\n",
+                (total[1] / total[0] - 1) * 100, diff / level * 100);
+    check(std::abs(total[1] / total[0] - 1) < .03, "a denser canvas holds the same pigment per area");
+    check(diff / level < .25, "a denser canvas dries to a similar density field");
+}
+
 } // namespace
 
 int main()
@@ -511,5 +564,6 @@ int main()
     check(washed < marked, "more water softens the hair lines");
     waterBlend();
     mottling();
+    resolutionMatch();
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

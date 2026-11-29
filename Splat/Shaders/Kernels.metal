@@ -65,7 +65,9 @@ kernel void k_paperInit(constant SplatUniforms& U          [[buffer(BUF_UNIFORMS
 {
     int2 p = splat::toI2(gid);
     if (!insideCanvas(p, U)) return;
-    float2 x = splat::toF2(p) + 0.5f;
+    // Paper is generated in sheet coordinates, so a cropped or rescaled
+    // canvas shows the same fibres and sizing at the same physical size.
+    float2 x = splat::toF2(p) + 0.5f + U.paperOrigin;
     splat::PaperSample s = splat::paperSample(U.surfaceKind, x, U.pxPerMM);
     paper.write(splat::f4(s.height, s.absorb, s.shade, s.line), gid);
 }
@@ -112,7 +114,7 @@ kernel void k_coarsePaper(constant SplatUniforms& U                [[buffer(BUF_
             n += 1.0f;
         }
     }
-    float2 centre = (splat::toF2(gid) + 0.5f) * float(SPLAT_INK_COARSE);
+    float2 centre = (splat::toF2(gid) + 0.5f) * float(SPLAT_INK_COARSE) + U.paperOrigin;
     float sizing = splat::paperSizing(U.surfaceKind, centre, U.pxPerMM);
     cpaper.write(splat::f4(sum / max(n, 1.0f), sizing, 0.0f), gid);
 }
@@ -296,7 +298,7 @@ kernel void k_inkFine(constant SplatUniforms& U                     [[buffer(BUF
         // and rim flow in a drying film are fine at the settled rate.
         uint bits = 0u;
         if (o.h > 0.0f) bits |= uint(SPLAT_TILE_WET) | uint(SPLAT_TILE_CHANGED);
-        bool carried = me.h > 0.0f && length(me.u) > splat::INK_FLOWING;
+        bool carried = me.h > 0.0f && length(me.u) > splat::INK_FLOWING * U.surface.resScale;
         bool advanced = me.h <= splat::INK_HWET && o.h > splat::INK_HWET;
         if (carried || advanced) bits |= uint(SPLAT_TILE_FLOWING);
         // A cell that just dried still needs its final stain composited.
@@ -397,10 +399,10 @@ kernel void k_inkCoarse(constant SplatUniforms& U                  [[buffer(BUF_
         float4 w = cwater.read(cq);
         float4 cp = cpaper.read(cq);
         splat::InkCoarse me = splat::inkCoarseMake(w, cp, U.surface);
-        float vl = splat::inkCoarseFace(coarseCell(q + splat::i2(-1, 0), U, tileDt, cwater, cpaper), me);
-        float vr = splat::inkCoarseFace(me, coarseCell(q + splat::i2(1, 0), U, tileDt, cwater, cpaper));
-        float vu = splat::inkCoarseFace(coarseCell(q + splat::i2(0, -1), U, tileDt, cwater, cpaper), me);
-        float vd = splat::inkCoarseFace(me, coarseCell(q + splat::i2(0, 1), U, tileDt, cwater, cpaper));
+        float vl = splat::inkCoarseFace(coarseCell(q + splat::i2(-1, 0), U, tileDt, cwater, cpaper), me, U.surface);
+        float vr = splat::inkCoarseFace(me, coarseCell(q + splat::i2(1, 0), U, tileDt, cwater, cpaper), U.surface);
+        float vu = splat::inkCoarseFace(coarseCell(q + splat::i2(0, -1), U, tileDt, cwater, cpaper), me, U.surface);
+        float vd = splat::inkCoarseFace(me, coarseCell(q + splat::i2(0, 1), U, tileDt, cwater, cpaper), U.surface);
         float2 u = me.frac > 0.0f ? splat::f2(0.5f * (vl + vr), 0.5f * (vu + vd)) : float2(0.0f);
 
         float m = field.read(cq).z;
@@ -538,7 +540,7 @@ kernel void k_oilBrush(constant SplatUniforms& U                     [[buffer(BU
         float4 sf = surf.read(c);
         float4 ol = oil.read(c);
         float k = oilMode ? splat::oilContact(uv, U.dab, U.tool, pa.x, ol.w + sf.z, brush.v, U.surface)
-                          : splat::inkBrushContact(x, U.dab, U.tool);
+                          : splat::inkBrushContact(x, U.dab, U.tool, U.surface);
         if (k > 0.002f) {
             if (oilMode || ol.w > 0.0f || brush.v > 0.0f) {
                 // Dry ink and pencil under the paint, as the canvas side bakes them.
@@ -560,7 +562,8 @@ kernel void k_oilBrush(constant SplatUniforms& U                     [[buffer(BU
         }
     }
     if (oilMode) {
-        float bristle = splat::oilBristles(uv, U.tool.bristles, U.dab.seed, 1.0f);
+        float bristle = splat::oilBristles(uv, U.tool.bristles, U.dab.seed, 1.0f,
+                                           U.dab.travel / max(U.tool.radius, 1.0f));
         brush = splat::oilRefill(brush, U.tool.color.xyz, U.dab.reservoir, bristle);
     } else {
         carried = splat::inkBrushFlush(carried, U.tool, U.dab.reservoir);
@@ -604,7 +607,7 @@ kernel void k_oilCanvas(constant SplatUniforms& U                     [[buffer(B
     float4 sf = surf.read(c);
     float4 ol = oil.read(c);
     float k = oilMode ? splat::oilContact(uv, U.dab, U.tool, pa.x, ol.w + sf.z, brush.v, U.surface)
-                      : splat::inkBrushContact(x, U.dab, U.tool);
+                      : splat::inkBrushContact(x, U.dab, U.tool, U.surface);
     if (k <= 0.002f) return;
 
     float pr = saturate(U.dab.pressure);
@@ -803,5 +806,18 @@ fragment float4 f_display(DisplayVertexOut in                     [[stage_in]],
         return splat::f4(0.17f, 0.17f, 0.18f, 1.0f);
     }
     constexpr sampler s(filter::linear, address::clamp_to_edge);
-    return image.sample(s, cp / D.canvasSize);
+    // A canvas larger than the view is shown smaller than its pixels:
+    // average an n x n grid of bilinear taps over the screen pixel's
+    // footprint instead of skipping canvas pixels (which would alias).
+    float footprint = 1.0f / max(D.scale, 1e-3f);
+    int n = clamp(int(ceil(footprint - 0.01f)), 1, 4);
+    if (n == 1) return image.sample(s, cp / D.canvasSize);
+    float4 acc = float4(0.0f);
+    for (int j = 0; j < n; ++j) {
+        for (int i = 0; i < n; ++i) {
+            float2 o = (splat::f2(float(i), float(j)) + 0.5f) / float(n) - 0.5f;
+            acc += image.sample(s, (cp + o * footprint) / D.canvasSize);
+        }
+    }
+    return acc / float(n * n);
 }

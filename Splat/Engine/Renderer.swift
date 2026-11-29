@@ -16,7 +16,8 @@ import UIKit
 #endif
 import simd
 
-/// Frozen tool parameters for one stroke.
+/// Tool parameters; frozen for each stroke. Sizes are in reference pixels
+/// (264 ppi); `resScale` converts them to canvas pixels.
 struct ToolState {
     var kind: ToolKind
     var radius: Float
@@ -27,11 +28,17 @@ struct ToolState {
     var presence: Float = 0.5
     /// Linear-light RGB.
     var color: SIMD3<Float>
+    /// Canvas pixels per reference pixel, set when a stroke begins.
+    var resScale: Float = 1
+    /// Brush form of this stroke (bristles, hairs, nib); new for each stroke.
+    var seed: Float = 0.5
+
+    var canvasRadius: Float { radius * resScale }
 
     var params: SplatToolParams {
         var p = SplatToolParams()
         p.color = SIMD4<Float>(color, 1)
-        p.radius = radius
+        p.radius = canvasRadius
         p.load = load
         p.kind = Int32(kind.rawValue)
         p.bristles = max(16, min(radius * 0.5, 80))
@@ -43,6 +50,32 @@ struct ToolState {
     /// Liquid the brush holds (ink: stock ink or clear water), which sets
     /// how fast a stroke runs dry.
     var strokeLoad: Float { kind == .ink ? max(load, water) : load }
+
+    var brushConfig: BrushConfig {
+        BrushConfig(kind: kind, radius: canvasRadius, load: strokeLoad, seed: seed)
+    }
+
+    var recorded: RecordedTool {
+        RecordedTool(kind: kind, radius: radius, load: load, water: water, presence: presence,
+                     color: color, seed: seed)
+    }
+
+    init(kind: ToolKind, radius: Float, load: Float, water: Float = 0, presence: Float = 0.5,
+         color: SIMD3<Float>, resScale: Float = 1, seed: Float = 0.5) {
+        self.kind = kind
+        self.radius = radius
+        self.load = load
+        self.water = water
+        self.presence = presence
+        self.color = color
+        self.resScale = resScale
+        self.seed = seed
+    }
+
+    init(_ r: RecordedTool, resScale: Float) {
+        self.init(kind: r.kind, radius: r.radius, load: r.load, water: r.water, presence: r.presence,
+                  color: r.color, resScale: resScale, seed: r.seed)
+    }
 }
 
 enum SurfaceKind: Int, CaseIterable {
@@ -57,6 +90,23 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     var tool = ToolState(kind: .ink, radius: 14, load: 1, color: SIMD3<Float>(0.004, 0.004, 0.005))
     private(set) var surface: SurfaceKind = .flat
+
+    /// The drawing as recorded strokes; the canvas is its rendering.
+    private(set) var document = StrokeDocument(name: "Document 1", size: SIMD2<Float>(0, 0), scale: 1,
+                                               surface: SurfaceKind.flat.rawValue)
+    /// The screen's canvas in reference pixels (landscape): the size of new
+    /// documents. Known once the view is on screen.
+    private(set) var baseSize = SIMD2<Float>(0, 0)
+    // Renderer time of the current document's second 0.
+    private var documentEpoch = CACurrentMediaTime()
+    private var replay: Replay?
+    /// A document is being redrawn from its strokes; input is ignored.
+    var isRedrawing: Bool { replay != nil }
+    /// Redraw progress 0...1, then nil when it has finished (main thread).
+    var onRedrawProgress: ((Double?) -> Void)?
+    // View transform: zoom relative to fit; centre in canvas pixels.
+    private var viewZoom: Float = 1
+    private var viewCenter: SIMD2<Float>?
 
     /// Message for the UI if Metal setup failed.
     private(set) var setupError: String?
@@ -159,6 +209,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         case clear
         case dry
         case undo
+        case load(StrokeDocument)
         case export(transparent: Bool, completion: (Data?) -> Void)
     }
     private var edits: [Edit] = [.surface(.flat), .clear]
@@ -244,10 +295,11 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         #endif
         guard w > 0, h > 0 else { return false }
-        // Landscape canvas the size of the physical display.
-        canvasWidth = max(w, h)
-        canvasHeight = min(w, h)
-        allocateCanvas()
+        // Documents default to a landscape canvas the size of the display.
+        baseSize = SIMD2<Float>(Float(max(w, h)), Float(min(w, h)))
+        if document.size.x <= 0 { document.size = baseSize }
+        let size = document.canvasSize
+        allocateCanvas(width: size.width, height: size.height)
         return true
     }
 
@@ -261,8 +313,14 @@ final class Renderer: NSObject, MTKViewDelegate {
         return t
     }
 
-    private func allocateCanvas() {
-        let w = canvasWidth, h = canvasHeight
+    private func allocateCanvas(width w: Int, height h: Int) {
+        canvasWidth = w
+        canvasHeight = h
+        // Release the previous canvas first (frames in flight keep their own references).
+        paper = nil; base = nil; surf = nil; oil = nil; ink = nil; inkNext = nil
+        stain = nil; lead = nil; display = nil; exportImage = nil; exportList = nil
+        fineListBuffers = []; coarseListBuffers = []; tileDtBuffers = []; tileDtWritten = []
+        compositeListBuffers = []; wetFlagBuffers = []; coarseFlagBuffers = []
         paper = makeTexture(.rgba16Float, w, h)
         base = makeTexture(.rgba16Float, w, h)
         surf = makeTexture(.rgba16Float, w, h)
@@ -313,13 +371,28 @@ final class Renderer: NSObject, MTKViewDelegate {
     // MARK: - UI commands
 
     private func enqueue(_ command: Edit) {
-        if strokes.isActive { strokeEnded(nil) }
+        if strokes.isActive { endStroke(nil) }
         edits.append(command)
     }
 
+    /// Document time (seconds) of a renderer timestamp.
+    private func documentTime(_ t: Double) -> Double { t - documentEpoch }
+
     /// Changes the paper under the existing work.
-    func setSurface(_ s: SurfaceKind) { enqueue(.surface(s)) }
-    func clear() { enqueue(.clear) }
+    func setSurface(_ s: SurfaceKind) {
+        guard replay == nil else { return }
+        if strokes.isActive { strokeEnded(nil) }
+        document.recordSurface(s.rawValue, time: documentTime(CACurrentMediaTime()))
+        enqueue(.surface(s))
+    }
+
+    func clear() {
+        guard replay == nil else { return }
+        if strokes.isActive { strokeEnded(nil) }
+        document.clear()
+        documentEpoch = CACurrentMediaTime()
+        enqueue(.clear)
+    }
 
     /// Renders the canvas once the edits before this call have run. JPEG
     /// includes the paper; `transparent` gives a PNG of the marks alone.
@@ -327,21 +400,92 @@ final class Renderer: NSObject, MTKViewDelegate {
     func export(transparent: Bool, completion: @escaping (Data?) -> Void) {
         enqueue(.export(transparent: transparent, completion: completion))
     }
-    func dryAll() { enqueue(.dry) }
-    func undo() { enqueue(.undo) }
+
+    func dryAll() {
+        guard replay == nil else { return }
+        if strokes.isActive { strokeEnded(nil) }
+        document.recordDry(time: documentTime(CACurrentMediaTime()))
+        enqueue(.dry)
+    }
+
+    func undo() {
+        guard replay == nil else { return }
+        if strokes.isActive { strokeEnded(nil) }
+        document.undo()
+        enqueue(.undo)
+    }
+
+    /// Shows `doc`: reallocates the canvas for its size and redraws its
+    /// strokes (a replay on a simulated clock; see `isRedrawing`). The doc
+    /// becomes the one new strokes are recorded into.
+    func load(_ doc: StrokeDocument) {
+        if strokes.isActive { strokeEnded(nil) }
+        if replay == nil { document.elapsed = documentTime(CACurrentMediaTime()) }
+        replay = nil
+        enqueue(.load(doc))
+    }
+
+    /// A new, empty document of the screen's size at `scale` canvas pixels
+    /// per reference pixel.
+    func newDocument(scale: Float, name: String) -> StrokeDocument {
+        let size = baseSize.x > 0 ? baseSize : document.size
+        let doc = StrokeDocument(name: name, size: size, scale: scale, surface: surface.rawValue)
+        load(doc)
+        return doc
+    }
+
+    /// Bytes of GPU memory a canvas of this size needs (textures only;
+    /// undo grows with the area each saved edit touches).
+    static func canvasBytes(width: Int, height: Int) -> Int {
+        // 8 RGBA16F layers + RGBA8 display + coarse fields (4 x 8 bytes per 16 px).
+        width * height * (8 * 8 + 4 + 2)
+    }
+
+    var canvasBytes: Int { canvasWidth > 0 ? Renderer.canvasBytes(width: canvasWidth, height: canvasHeight) : 0 }
+
+    /// Largest texture side this GPU supports.
+    var maxTextureSide: Int { device.supportsFamily(.apple3) ? 16384 : 8192 }
 
     // MARK: - Input (main thread)
 
     func strokeBegan(_ s: StylusSample) {
+        guard replay == nil else { return }
         if strokes.isActive { strokeEnded(nil) }
-        strokeTool = tool
-        touchdown = s.timestamp
-        strokes.begin(s, config: BrushConfig(kind: tool.kind, radius: tool.radius, load: tool.strokeLoad))
+        var t = tool
+        t.resScale = document.scale
+        t.seed = Float.random(in: 0..<1)     // a freshly formed brush
+        beginStroke(s, tool: t)
+        document.beginStroke(tool: t.recorded, sample: documentSample(s))
     }
 
-    func strokeMoved(_ s: StylusSample) { strokes.add(s) }
+    func strokeMoved(_ s: StylusSample) {
+        guard replay == nil, strokes.isActive else { return }
+        strokes.add(s)
+        document.addSample(documentSample(s))
+    }
 
     func strokeEnded(_ s: StylusSample?) {
+        guard replay == nil else { return }
+        if let s = s, strokes.isActive { document.addSample(documentSample(s)) }
+        document.endStroke()
+        endStroke(s)
+    }
+
+    private func documentSample(_ s: StylusSample) -> StylusSample {
+        var r = s
+        r.position = s.position / document.scale
+        r.timestamp = documentTime(s.timestamp)
+        return r
+    }
+
+    private func beginStroke(_ s: StylusSample, tool t: ToolState) {
+        if strokes.isActive { endStroke(nil) }
+        strokeTool = t
+        touchdown = s.timestamp
+        strokes.begin(s, config: t.brushConfig)
+    }
+
+    private func endStroke(_ s: StylusSample?) {
         strokes.end(s)
         flushStrokeDabs()
         strokeTool = nil
@@ -353,6 +497,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         touchdown = nil
     }
 
+    // MARK: - View transform (pinch zoom, two-finger pan)
+
     /// View point (UIKit points) -> canvas pixel.
     func canvasPoint(fromViewPoint p: CGPoint, scale: CGFloat) -> SIMD2<Float> {
         let m = displayMapping()
@@ -361,12 +507,66 @@ final class Renderer: NSObject, MTKViewDelegate {
         return SIMD2<Float>(x, y)
     }
 
-    /// Canvas -> drawable mapping (aspect fit, centred).
+    /// Canvas pixel -> view point (UIKit points).
+    func viewPoint(fromCanvasPoint c: SIMD2<Float>, scale: CGFloat) -> CGPoint {
+        let m = displayMapping()
+        return CGPoint(x: CGFloat(c.x * m.scale + m.offset.x) / scale, y: CGFloat(c.y * m.scale + m.offset.y) / scale)
+    }
+
+    /// Zoom by `factor` keeping the canvas point under `viewPoint` fixed.
+    func zoom(by factor: Float, around viewPoint: CGPoint, scale: CGFloat) {
+        guard canvasWidth > 0 else { return }
+        let anchor = canvasPoint(fromViewPoint: viewPoint, scale: scale)
+        let before = displayMapping()
+        viewZoom = min(max(viewZoom * factor, 1), 16)
+        let m = displayMapping()
+        // Keep `anchor` under the fingers: shift the centre by the difference.
+        let screen = SIMD2<Float>(Float(viewPoint.x * scale), Float(viewPoint.y * scale))
+        let centre = currentViewCenter()
+        let drift = (screen - (anchor * m.scale + m.offset)) / m.scale
+        _ = before
+        viewCenter = clampCenter(centre - drift)
+        needsPresent = true
+    }
+
+    func pan(by delta: CGPoint, scale: CGFloat) {
+        guard canvasWidth > 0 else { return }
+        let m = displayMapping()
+        let d = SIMD2<Float>(Float(delta.x * scale), Float(delta.y * scale)) / m.scale
+        viewCenter = clampCenter(currentViewCenter() - d)
+        needsPresent = true
+    }
+
+    func resetView() {
+        viewZoom = 1
+        viewCenter = nil
+        needsPresent = true
+    }
+
+    private func currentViewCenter() -> SIMD2<Float> {
+        viewCenter ?? SIMD2<Float>(Float(canvasWidth), Float(canvasHeight)) * 0.5
+    }
+
+    private func clampCenter(_ c: SIMD2<Float>) -> SIMD2<Float> {
+        let dw = Float(drawableSize.width), dh = Float(drawableSize.height)
+        let m = displayMapping()
+        let half = SIMD2<Float>(dw, dh) * 0.5 / m.scale
+        let size = SIMD2<Float>(Float(canvasWidth), Float(canvasHeight))
+        var out = c
+        for i in 0..<2 {
+            out[i] = size[i] <= 2 * half[i] ? size[i] * 0.5 : min(max(c[i], half[i]), size[i] - half[i])
+        }
+        return out
+    }
+
+    /// Canvas -> drawable mapping: aspect fit times the zoom, centred on
+    /// the view centre.
     private func displayMapping() -> (scale: Float, offset: SIMD2<Float>) {
         let dw = Float(drawableSize.width), dh = Float(drawableSize.height)
         guard canvasWidth > 0, dw > 0, dh > 0 else { return (1, SIMD2<Float>(0, 0)) }
-        let s = min(dw / Float(canvasWidth), dh / Float(canvasHeight))
-        let off = SIMD2<Float>((dw - Float(canvasWidth) * s) * 0.5, (dh - Float(canvasHeight) * s) * 0.5)
+        let s = min(dw / Float(canvasWidth), dh / Float(canvasHeight)) * viewZoom
+        let centre = viewCenter ?? SIMD2<Float>(Float(canvasWidth), Float(canvasHeight)) * 0.5
+        let off = SIMD2<Float>(dw, dh) * 0.5 - centre * s
         return (s, off)
     }
 
@@ -381,17 +581,147 @@ final class Renderer: NSObject, MTKViewDelegate {
         draw(in: view, at: CACurrentMediaTime())
     }
 
+    /// One display refresh. While a redraw is running, this advances the
+    /// replay instead (as many simulated frames as fit in a refresh).
     func draw(in view: MTKView, at now: Double) {
-        let encodeStart = metrics == nil ? 0 : CACurrentMediaTime()
         guard setupError == nil else { return }
         if drawableSize == .zero { drawableSize = view.drawableSize }
         guard ensureCanvas(for: view) else { return }
+        if replay != nil {
+            advanceReplay(view)
+        } else {
+            frame(view, now: now, present: true, waitForSlot: false)
+        }
+    }
 
-        strokes.tick(now: now)
+    // MARK: - Redraw from recorded strokes
+
+    private final class Replay {
+        let doc: StrokeDocument
+        let events: [DocumentEvent]
+        let epoch: Double         // renderer time of document second 0
+        let end: Double           // document time the redraw catches up to
+        var next = 0
+        var stroke: RecordedStroke?
+        var sample = 0
+        var clock: Double = 0
+        var lastShown: Double = 0
+        init(doc: StrokeDocument, epoch: Double, end: Double) {
+            self.doc = doc
+            self.events = doc.events.sorted { $0.time < $1.time }
+            self.epoch = epoch
+            self.end = end
+        }
+        var progress: Double {
+            events.isEmpty ? 1 : min(Double(next) / Double(events.count), 1)
+        }
+    }
+
+    /// Simulated frame interval of a redraw (the ink's full-rate step).
+    private static let replayFrame = 1.0 / 60.0
+
+    private func startReplay(_ doc: StrokeDocument) {
+        let now = CACurrentMediaTime()
+        // Simulated times stay in the past of the live clock, so live
+        // scheduling continues normally afterwards.
+        let end = max(doc.elapsed, doc.duration)
+        let r = Replay(doc: doc, epoch: now - end - 120, end: end)
+        if r.events.isEmpty {
+            documentEpoch = now - end
+            return
+        }
+        replay = r
+        onRedrawProgress?(0)
+    }
+
+    private func replaySample(_ s: StylusSample, _ r: Replay) -> StylusSample {
+        var out = s
+        out.position = s.position * r.doc.scale
+        out.timestamp = r.epoch + s.timestamp
+        return out
+    }
+
+    /// Feed recorded input whose time has come, as the Pencil delivered it.
+    private func feedReplay(_ r: Replay, upTo t: Double) {
+        while true {
+            if let s = r.stroke {
+                while r.sample < s.samples.count && s.samples[r.sample].timestamp <= t {
+                    strokes.add(replaySample(s.samples[r.sample], r))
+                    r.sample += 1
+                }
+                if r.sample < s.samples.count { return }
+                endStroke(nil)
+                r.stroke = nil
+                r.next += 1
+                continue
+            }
+            guard r.next < r.events.count, r.events[r.next].time <= t else { return }
+            switch r.events[r.next] {
+            case .stroke(let s):
+                guard let first = s.samples.first else { r.next += 1; continue }
+                beginStroke(replaySample(first, r), tool: ToolState(s.tool, resScale: r.doc.scale))
+                r.stroke = s
+                r.sample = 1
+            case .dry:
+                enqueue(.dry)
+                r.next += 1
+            case .surface(let kind, _):
+                enqueue(.surface(SurfaceKind(rawValue: kind) ?? .flat))
+                r.next += 1
+            }
+        }
+    }
+
+    private func advanceReplay(_ view: MTKView) {
+        let wallStart = CACurrentMediaTime()
+        while let r = replay, CACurrentMediaTime() - wallStart < 0.012 {
+            let busy = r.stroke != nil || !edits.isEmpty || strokes.isActive || strokes.hasPendingDabs ||
+                inkTiles.isActive || !fastCompositeLater.indices.isEmpty
+            if !busy {
+                // Nothing wet or moving: jump to the next recorded event.
+                guard r.next < r.events.count else { finishReplay(); break }
+                r.clock = max(r.clock, r.events[r.next].time - Self.replayFrame)
+            } else if r.next >= r.events.count && r.stroke == nil && r.clock >= r.end {
+                // Caught up with the moment the redraw was asked for; any
+                // ink still wet carries on live.
+                finishReplay()
+                break
+            }
+            r.clock += Self.replayFrame
+            feedReplay(r, upTo: r.clock)
+            strokes.tick(now: r.epoch + r.clock)
+            frame(view, now: r.epoch + r.clock, present: false, waitForSlot: true)
+        }
+        guard let r = replay else { return }
+        let wall = CACurrentMediaTime()
+        if wall - r.lastShown > 0.25 {
+            r.lastShown = wall
+            needsFullComposite = true
+            frame(view, now: r.epoch + r.clock, present: true, waitForSlot: true)
+        }
+        onRedrawProgress?(r.progress)
+    }
+
+    private func finishReplay() {
+        guard let r = replay else { return }
+        replay = nil
+        r.doc.resetUndoToEnd()
+        documentEpoch = CACurrentMediaTime() - max(r.clock, r.doc.duration) - 1
+        needsFullComposite = true
+        needsPresent = true
+        onRedrawProgress?(nil)
+    }
+
+    // MARK: - Frame
+
+    private func frame(_ view: MTKView, now: Double, present: Bool, waitForSlot: Bool) {
+        let encodeStart = metrics == nil ? 0 : CACurrentMediaTime()
+        if replay == nil { strokes.tick(now: now) }
         guard !edits.isEmpty || strokes.hasPendingDabs || needsPresent || needsFullComposite ||
                 inkTiles.isActive || !fastCompositeLater.indices.isEmpty else { return }
 
-        guard inFlight.wait(timeout: .now()) == .success else { metrics?.missedSlot(); return }
+        let timeout: DispatchTime = waitForSlot ? .now() + .milliseconds(250) : .now()
+        guard inFlight.wait(timeout: timeout) == .success else { metrics?.missedSlot(); return }
         guard let cb = queue.makeCommandBuffer() else { inFlight.signal(); return }
         let fi = slot
         slot = (slot + 1) % Self.frameSlots
@@ -412,7 +742,11 @@ final class Renderer: NSObject, MTKViewDelegate {
             return next
         }
 
-        for edit in edits {
+        // Edits may append more edits (a load starting a replay does not);
+        // take the current list.
+        let pending = edits
+        edits.removeAll(keepingCapacity: true)
+        for edit in pending {
             switch edit {
             case .undo:
                 metrics?.touchdowns.removeAll()
@@ -432,6 +766,28 @@ final class Renderer: NSObject, MTKViewDelegate {
                 inkTiles.reset()
                 oilTiles.clear()
                 needsFullComposite = true
+            case .load(let doc):
+                // A new canvas for the document: size, paper, empty layers,
+                // then its strokes are redrawn on the following refreshes.
+                metrics?.touchdowns.removeAll()
+                compute?.endEncoding()
+                compute = nil
+                document = doc
+                surface = SurfaceKind(rawValue: doc.surface) ?? .flat
+                let size = doc.canvasSize
+                if size.width != canvasWidth || size.height != canvasHeight {
+                    allocateCanvas(width: size.width, height: size.height)
+                }
+                undoStack.forEach(recycle)
+                undoStack.removeAll()
+                encodePaper(encoder())
+                encodeClear(encoder())
+                inkTiles.reset()
+                oilTiles.clear()
+                viewZoom = 1
+                viewCenter = nil
+                needsFullComposite = true
+                startReplay(doc)
             case .export(let transparent, let completion):
                 encodeExport(cb, compute: &compute, transparent: transparent, completion: completion)
             case .dry:
@@ -459,7 +815,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 let kinds: [ToolKind] = segment.tool.kind == .ink ? [.ink, .oil] : [segment.tool.kind]
                 for d in segment.dabs {
                     for kind in kinds {
-                        let r = grid.contact(d, kind: kind, radius: segment.tool.radius)
+                        let r = grid.contact(d, kind: kind, radius: segment.tool.canvasRadius)
                         blockGrid.forEachTile(r) { pendingBlocks.insert($0) }
                     }
                 }
@@ -467,7 +823,6 @@ final class Renderer: NSObject, MTKViewDelegate {
                 encodeSegment(segment, enc: encoder(), now: now)
             }
         }
-        edits.removeAll(keepingCapacity: true)
 
         // Ink: fine + coarse passes over the scheduled tiles.
         let plan = inkTiles.plan(now: now, slot: fi)
@@ -480,10 +835,13 @@ final class Renderer: NSObject, MTKViewDelegate {
 
         // Composite: direct edits, tiles stepped at full rate (skipped if
         // the fine pass found them dry and unchanged), and a slice of the
-        // settled tiles stepped on the last slow step.
+        // settled tiles stepped on the last slow step. A redraw composites
+        // only when it shows its progress (then the whole canvas).
         composed.clear()
         var entries: [SIMD2<UInt32>] = []
-        if needsFullComposite {
+        if replay != nil && !present {
+            fastCompositeLater.clear()
+        } else if needsFullComposite {
             for t in 0..<grid.count { entries.append(SIMD2(grid.packed(t), 0)) }
             fastCompositeLater.clear()
         } else {
@@ -518,7 +876,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         compute?.endEncoding()
 
         // Present when dirty. Retry on the next refresh if the drawable is unavailable.
-        if needsPresent && !offscreen {
+        if present && needsPresent && !offscreen {
             if let rpd = view.currentRenderPassDescriptor, let drawable = view.currentDrawable,
                let pipe = displayPipeline,
                let re = cb.makeRenderCommandEncoder(descriptor: rpd) {
@@ -548,13 +906,16 @@ final class Renderer: NSObject, MTKViewDelegate {
         u.canvasSize = SIMD2<Int32>(Int32(canvasWidth), Int32(canvasHeight))
         u.surfaceKind = Int32(surface.rawValue)
         u.dt = 1.0 / 120.0
-        u.pxPerMM = 264.0 / 25.4
+        // Paper, brushes and ink physics follow the document's resolution.
+        u.pxPerMM = 264.0 / 25.4 * document.scale
         u.seed = Float.random(in: 0..<1)
         u.coarseW = Int32(coarseW)
         u.coarseH = Int32(coarseH)
         let L = simd_normalize(SIMD3<Float>(-0.45, -0.55, 0.70))
         u.light = SIMD4<Float>(L, 0)
         u.surface = SplatDefaultSurface(Int32(surface.rawValue))
+        u.surface.resScale = document.scale
+        u.paperOrigin = document.paperOrigin * document.scale
         u.tool = (t ?? tool).params
         return u
     }
@@ -643,6 +1004,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         s.reservoir = d.reservoir
         s.seed = d.seed
         s.strokeTime = d.strokeTime
+        s.travel = d.travel
         return s
     }
 
@@ -653,7 +1015,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             // Fresh brush: oil loaded with the current colour; the ink brush
             // with no paint and its tip full of its own ink (or water).
             var u = uniforms(tool: t)
-            u.dab.seed = StrokeEngine.seed(for: .oil)
+            u.dab.seed = t.seed
             u.flags = t.kind == .ink ? Int32(SPLAT_EXCHANGE_INK) : Int32(SPLAT_EXCHANGE_OIL)
             setUniforms(enc, u)
             enc.setTexture(brushA, index: Int(TEX_BRUSH_OUT))
@@ -677,7 +1039,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             encodeDabTiles(seg, enc: enc, now: now)
             let mixing = seg.dabs.filter { d in
                 if !inkStrokeMixes {
-                    grid.forEachTile(grid.contact(d, kind: .oil, radius: t.radius)) {
+                    grid.forEachTile(grid.contact(d, kind: .oil, radius: t.canvasRadius)) {
                         if inkStrokeOrigin.contains($0) || oilTiles.contains($0) { inkStrokeMixes = true }
                     }
                 }
@@ -708,7 +1070,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             var u = uniforms(tool: t)
             u.flags = mode
             u.dab = toSplat(d)
-            let r = grid.contact(d, kind: .oil, radius: t.radius)
+            let r = grid.contact(d, kind: .oil, radius: t.canvasRadius)
             u.rectOrigin = SIMD2<Int32>(Int32(r.x0), Int32(r.y0))
             u.rectSize = SIMD2<Int32>(Int32(max(r.width, 0)), Int32(max(r.height, 0)))
             setUniforms(enc, u)
@@ -756,7 +1118,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             bins.removeAll(keepingCapacity: true)
             for d in seg.dabs[start..<min(start + batchSize, seg.dabs.count)] {
                 let bit = UInt32(1) << dabs.count
-                let r = grid.contact(d, kind: t.kind, radius: t.radius)
+                let r = grid.contact(d, kind: t.kind, radius: t.canvasRadius)
                 dabs.append(toSplat(d))
                 grid.forEachTile(r) { dabBins.insert(tile: $0, bit: bit) }
                 grid.forEachTile(r, margin: 1) { dirty.insert($0) }

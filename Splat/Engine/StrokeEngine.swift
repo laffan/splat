@@ -47,6 +47,8 @@ public struct Dab {
     public var reservoir: Float
     public var seed: Float
     public var strokeTime: Float
+    /// Canvas pixels travelled since the stroke began.
+    public var travel: Float = 0
 }
 
 public struct BrushConfig {
@@ -55,11 +57,16 @@ public struct BrushConfig {
     public var radius: Float
     /// 0...1 ink / paint load.
     public var load: Float
+    /// Re-forms the brush (bristle clumps, hair pattern, nib shape). The app
+    /// draws a new one for every stroke; the default is a fixed per-tool
+    /// value so scripted harness strokes stay reproducible.
+    public var seed: Float
 
-    public init(kind: ToolKind, radius: Float, load: Float) {
+    public init(kind: ToolKind, radius: Float, load: Float, seed: Float? = nil) {
         self.kind = kind
         self.radius = radius
         self.load = load
+        self.seed = seed ?? StrokeEngine.seed(for: kind)
     }
 }
 
@@ -86,11 +93,11 @@ public final class StrokeEngine {
     private var direction = SIMD2<Float>(1, 0)
     private var hasDirection = false
     private var seed: Float = 0.37
+    private var travel: Float = 0
 
     public init() {}
 
-    /// Per-tool constant seed: a real brush has the same bristles every
-    /// stroke, so its streak pattern stays the same too.
+    /// Fixed per-tool seed, the default for scripted strokes.
     public static func seed(for kind: ToolKind) -> Float {
         switch kind {
         case .ink: return 0.613
@@ -128,7 +135,8 @@ public final class StrokeEngine {
         smoothSpeed = 0
         hasDirection = false
         direction = SIMD2<Float>(1, 0)
-        seed = StrokeEngine.seed(for: config.kind)
+        seed = config.seed
+        travel = 0
         // The very first contact leaves a mark at once.
         emitDab(at: s, pressure: smoothPressure, dt: 1.0 / 240.0, ds: spacing(for: smoothPressure))
     }
@@ -369,6 +377,7 @@ public final class StrokeEngine {
         case .pencil:
             break
         }
+        travel += ds
         let dab = Dab(pos: s.position,
                       dir: direction,
                       azimuth: normalizeSafe(s.azimuth, fallback: SIMD2<Float>(1, 0)),
@@ -379,7 +388,8 @@ public final class StrokeEngine {
                       speed: smoothSpeed,
                       reservoir: reservoir,
                       seed: seed,
-                      strokeTime: Float(s.timestamp - strokeStart))
+                      strokeTime: Float(s.timestamp - strokeStart),
+                      travel: travel)
         pending.append(dab)
         lastDabPos = s.position
         lastDabTime = s.timestamp

@@ -37,8 +37,11 @@ check:
 $(BUILD)/media_test: media_test.cpp engine.cpp engine.h $(SHADERS)/SplatCore.h $(SHADERS)/SplatCompat.h $(SHADERS)/SplatTypes.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) media_test.cpp engine.cpp -o $@
 
-$(BUILD)/stroke_test: stroke_test/main.swift ../Splat/Engine/StrokeEngine.swift ../Splat/Engine/CanvasTiles.swift ../Splat/Engine/ImageExport.swift | $(BUILD)
-	$(SWIFTC) -O ../Splat/Engine/StrokeEngine.swift ../Splat/Engine/CanvasTiles.swift ../Splat/Engine/ImageExport.swift stroke_test/main.swift -o $@
+STROKE_TEST_SRC := ../Splat/Engine/StrokeEngine.swift ../Splat/Engine/CanvasTiles.swift \
+                   ../Splat/Engine/ImageExport.swift ../Splat/Engine/StrokeDocument.swift
+
+$(BUILD)/stroke_test: stroke_test/main.swift $(STROKE_TEST_SRC) | $(BUILD)
+	$(SWIFTC) -O $(STROKE_TEST_SRC) stroke_test/main.swift -o $@
 
 test: $(BUILD)/media_test $(BUILD)/stroke_test
 	$(BUILD)/stroke_test

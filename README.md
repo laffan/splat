@@ -4,8 +4,9 @@ An iPad painting engine (Swift + Metal) aiming for the tactile realism of Art Se
 
 * **Tools:** ink brush, pencil (soft 4B graphite, or any colour), oil / heavy-body acrylic
 * **Surfaces:** flat white (smooth bristol), graph paper (uncoated, ¼" rule), cold-press watercolor paper. The paper can be switched under existing work.
-* **Controls:** size slider (ink up to 320 px, oil up to 800 px across), ink/paint load slider, ink **water** slider (dilution), ink **presence** slider (hair marks), the standard iOS colour picker (UIColorWell, which has an RGB sliders tab), seven quick swatches, undo (2 levels), dry, clear, **export** (JPEG with the paper, or a transparent PNG)
-* **Input:** drawing is Apple Pencil only, read at 240 Hz via coalesced touches. Fingers are ignored.
+* **Controls:** size slider (ink up to 320 px, oil up to 800 px across, in screen pixels), ink/paint load slider, ink **water** slider (dilution), ink **presence** slider (hair marks), the standard iOS colour picker (UIColorWell, which has an RGB sliders tab), seven quick swatches, undo (2 levels), dry, clear, **export** (JPEG with the paper, or a transparent PNG)
+* **Resolution:** canvas scale buttons (1× to 4× the screen's pixels; new canvas), **Resolution Resize** and **Resolution Crop** (redraw the recorded strokes at a new size or for a region), **Documents** (switch between documents made with Crop → New)
+* **Input:** drawing is Apple Pencil only, read at 240 Hz via coalesced touches. Two fingers pinch to zoom and drag to pan; a two-finger double tap fits the canvas again.
 
 Target device: iPad Pro with M1 (2021), iPadOS 17 or later.
 
@@ -41,7 +42,7 @@ The same marks on each paper (the paper was switched after drawing), and the tra
 
 ## How the engine works
 
-Everything is simulated per pixel on the GPU, at the iPad's native resolution (the canvas is the size of the screen in landscape, e.g. 2732 × 2048 on the 12.9").
+Everything is simulated per pixel on the GPU. At 1× the canvas is the size of the screen in landscape (2732 × 2048 on the 12.9"); the scale buttons and Resolution Resize change that (see *Resolution and redraw*).
 
 ### Canvas layers (bottom to top)
 
@@ -88,9 +89,38 @@ The brush has its own 128 × 128 paint buffer in brush space, oriented along the
 1. Each bristle texel trades paint with the canvas beneath it: it deposits a fraction of what it carries and lifts a fraction of the wet paint. Colours mix with a Kubelka–Munk model in the spectral domain (38 wavelengths, method and data from [spectral.js](https://github.com/rvanwijnen/spectral.js), MIT), so blue + yellow makes green and white + red makes pink.
 2. A loaded brush keeps feeding clean paint from its belly until its load runs out. After that it smears, then breaks into dry-brush streaks.
 3. Bristles vary in stiffness and clump, so the stroke has streaks and ragged ends. The sides of the footprint lay down more paint (edge ridges).
+   Every stroke re-forms the brush from a new random seed: a few more or fewer hairs, different stiff ones, its own clumps and a slightly different filbert shape. Along the stroke the clumps part and rejoin every few brush widths, so streaks run with the stroke without repeating one stamp. The ink brush does the same with its hair lines and the width and belly of its point.
 4. Paint volume becomes relief, lit by a fixed light with a wet-paint gloss. Paint is lit more gently than the paper grain (shallower relief, softer shadows, weaker gloss).
 
 Every stroke starts with a clean brush loaded with the current colour (as Fresco's *reload* default). Set **Paint** load to 0 to smear existing paint without adding any. As in Fresco, paint stays wet until you press **Dry**, which bakes it into the base and keeps its relief.
+
+![Five strokes each with one fixed brush form (top) and re-formed per stroke (bottom)](docs/harness/brush-forms.jpg)
+
+### Resolution and redraw
+
+**Reference units.** Brush sizes, the paper's grain and sizing, and the ink's flow rates are defined at 264 ppi (the display). A canvas at scale *s* has *s* canvas pixels per reference pixel: brushes are *s* times wider in pixels, the paper is generated at *s* times the density from the same sheet coordinates, relief heights scale with *s* (so lighting looks the same), and the ink's speeds scale by *s* and its diffusive exchanges (leveling, spill, wicking, dispersion, fibre moisture) by *s*², so a stroke spreads the same physical distance. The per-step stability caps remain, so very deep pools level a little more slowly on a dense canvas.
+
+![The same strokes on a 1× canvas (enlarged) and a 2× canvas](docs/harness/resolution-1x-2x.jpg)
+
+**Canvas scale buttons** start a new, empty canvas at 1×, 1.5×, 2×, 2.5×, 3× or 4× the screen. A scale is disabled when its canvas (plus a quarter for undo and export) would not fit the memory iPadOS still allows the app, or a side would exceed 16384 px (Metal's texture limit on M1-class GPUs). The canvas costs about 70 bytes per pixel (eight 16-bit layers, the display image and the coarse ink grid):
+
+| Scale | 12.9" canvas | Memory | 11" canvas | Memory |
+|---|---|---|---|---|
+| 1× | 2732 × 2048 | 0.39 GB | 2388 × 1668 | 0.28 GB |
+| 1.5× | 4098 × 3072 | 0.88 GB | 3582 × 2502 | 0.63 GB |
+| 2× | 5464 × 4096 | 1.57 GB | 4776 × 3336 | 1.12 GB |
+| 2.5× | 6830 × 5120 | 2.45 GB | 5970 × 4170 | 1.74 GB |
+| 3× | 8196 × 6144 | 3.52 GB | 7164 × 5004 | 2.51 GB |
+| 4× | 10928 × 8192 | 6.27 GB | 9552 × 6672 | 4.46 GB |
+
+iPadOS lets an app use about 5 GB by default on the M1 iPad Pro. The *Increased Memory Limit* entitlement raises that (reported: about 6 GB on 8 GB models, 12 GB on 16 GB models), but Apple does not guarantee the extra memory ([MacRumors](https://www.macrumors.com/2021/09/17/ipados-15-up-to-12gb-ram-high-end-ipad-pro/), [Apple forums](https://developer.apple.com/forums/thread/777370)). The project does not request it, so on the 12.9" expect 3× to be the practical maximum and 4× to stay disabled. Undo snapshots come on top: a wash over the whole 3× canvas could add up to 2.4 GB per saved level.
+
+**Recording.** Every stroke is stored as the Pencil samples that made it (position in reference pixels, force, tilt, time), with its tool settings and brush seed, plus Dry, paper changes and Undo (which removes the stroke, as the canvas does). That record is the document (`StrokeDocument.swift`); the canvas is one rendering of it.
+
+**Redraw.** Resize, Crop, New and switching documents reallocate the canvas and replay the record through the same renderer on a simulated clock: samples arrive at their recorded times, the ink flows and dries between strokes as it did, and idle stretches are skipped. A redraw shows progress and ignores input until it finishes. It reproduces the drawing closely but not bit for bit (frame timing and dithering differ). Its cost is roughly the drawing's active time at the new resolution; strokes far outside a crop are skipped.
+
+* **Resolution Resize** asks for a width and height and redraws at the largest scale that fits both (the aspect ratio is kept).
+* **Resolution Crop** shows a box to move and resize. **Crop** turns the region into the document, drawn so its long edge has as many pixels as the current canvas's long edge (a 2× magnification of a region half as wide, with brushes, paper and ink scaled up to match rather than enlarged pixels). **New** does the same into a new document and keeps the original; **Documents** switches between them (each switch redraws).
 
 ### Stroke latency and rendering
 
@@ -113,15 +143,16 @@ CPU harness (`harness/`), same shared physics as the GPU, 16-bit storage emulate
 |---|---|
 | Upright 4B, pressure 0.2 / 0.5 / 1.0, one pass on Bristol | Mean core sRGB values of 204 / 82 / 23 on a 0–255 scale. |
 | 50 ms ink touch on Bristol, pressure 0.65 | At 0%, 50% and 100% water, the surface film dried in 1.0, 1.9 and 2.3 s (graph paper: 0.5, 1.2, 1.6 s). Dried rim / interior density 1.7 on Bristol, 0.9 on cold-press (pigment settles into the hollows instead). 60 and 120 Hz integration agree within 3%. |
-| Blue tracer in a wet cold-press band | At 250 ms, 39% of the tracer had travelled inside the band; at 1 s, 43%, with another 23% carried past the band's original edge as the wash spread. On a dried band the touch stays inside it and leaves the glaze beneath unchanged. |
-| Hair lines across a dried stroke (second difference of row density, relative) | 0.016 at presence 0, 0.27 at presence 1 with 30% water, 0.21 at presence 1 with 100% water. |
+| Blue tracer in a wet cold-press band | At 250 ms, 38% of the tracer had travelled inside the band; at 1 s, 42%, with another 26% carried past the band's original edge as the wash spread. On a dried band the touch stays inside it and leaves the glaze beneath unchanged. |
+| Hair lines across a dried stroke (second difference of row density, relative) | 0.016 at presence 0, 0.25 at presence 1 with 30% water, 0.16 at presence 1 with 100% water. |
 | Water brush (load 0, water 100%) across a wet stroke | 4% of the stroke's pigment ends up beyond the stroke along the brush path; the total changes by −2.7% (colour kept in the brush tip and flushed). Across a dried stroke the stain is unchanged. |
 | Dried wash on Bristol, variation of 8 × 8 px block means | 5.1% with even sizing, 8.0% with the default uneven sizing. |
 | Transparent export | An empty canvas exports fully transparent; over white the export matches the flat-white composite within one 8-bit level; white paint exports opaque. |
+| The same ink stroke on a 2× canvas (positions, sizes and speeds doubled), averaged 2 × 2 | Pigment per area +0.1%; density field within 9% of the 1× result. Rendered scenes differ by 3–12 sRGB levels on average over the marks, mostly pixel-scale grain. |
 | Ink work for the scripted ink, wash and interaction scenes | 2.0× / 2.5× / 2.1× fewer fine tile-steps than the previous full-rate solver would have run on the same strokes, each step reading about a quarter fewer bytes (16-bit fields, moisture on the coarse grid). 3.4× / 4.1× / 3.5× fewer tile composites (flowing tiles recomposite at 30 Hz, settled ones at 10 Hz). |
 | 65-dab diagonal input burst, 2732 × 2048 canvas | Tile bins schedule 84,992 pixel/dab tests where a rectangular dispatch would schedule 1,819,025. |
 
-GPU timings need Metal hardware. `harness/metal_bench/bench.sh` (run by the CI check) replays broad washes, ink lines, pencil and oil on a 2732 × 2048 canvas and prints per-frame GPU time and scheduled tiles, for the working tree and for a baseline commit, on the same GPU.
+GPU timings need Metal hardware. `harness/metal_bench/bench.sh` (run by the CI check) replays broad washes, ink lines, pencil and oil on a 2732 × 2048 canvas and prints per-frame GPU time and scheduled tiles, for the working tree and for a baseline commit, on the same GPU. It does not yet cover the larger canvas scales; on the iPad, the `SPLAT_PROFILE` trace below works at any scale. Work grows with the pixels a stroke covers: about 4× at 2× and 9× at 3× for the same drawing.
 
 For an M1 trace, use the **Release** configuration and add `SPLAT_PROFILE=1` under **Edit Scheme → Run → Arguments → Environment Variables**. The Xcode console reports one-second windows of p50/p95 CPU encode time, GPU time, Pencil-down to first presentation, refreshes deferred by a busy GPU, and peak sampled Metal allocation. Compare a single thin line, broad side shading and several intersecting wet strokes at the same canvas size. Instruments’ Metal System Trace shows individual dispatches and missed presentations. The frame budgets are 8.3 ms at 120 Hz and 16.7 ms at 60 Hz.
 
@@ -140,6 +171,10 @@ For an M1 trace, use the **Release** configuration and add `SPLAT_PROFILE=1` und
 | Pencil darkness, saturation, tooth response, colour mixing | `GRAPHITE_*` constants, `pencilDab()`, `leadMix()`, `leadSheen()` in `SplatCore.h` |
 | Oil deposit/pickup rates, refill, opacity, relief | `OIL_*` constants, `oilBristles()`, `oilRefill()` in `SplatCore.h` |
 | Relief lighting, gloss | `composite()` in `SplatCore.h` |
+| Brush form per stroke (oil clumps, ink hairs, nib shape) | `oilBristles()`, `oilContact()`, `inkHairs()`, `inkNibCoords()`, `noise1Morph()` in `SplatCore.h` |
+| Resolution scaling of the physics | uses of `S.resScale` in `SplatCore.h` |
+| Canvas scales, memory budget | `scales`, `canvasFits()` in `CanvasViewController.swift`; `Renderer.canvasBytes()` |
+| Redraw pacing | `Renderer.replayFrame`, `advanceReplay()` |
 | Colour-mixing weights | `pigmentConcentration()` in `SplatCore.h` |
 | Pencil pressure curve, dab spacing, brush load drain | `StrokeEngine.swift` |
 | Default sizes, slider ranges, swatches | `CanvasViewController.swift` |
@@ -159,13 +194,15 @@ metal_check/check.sh               # Xcode on a Mac with tier-2 Metal; also runs
 
 On a Mac, the C++ harness needs Homebrew LLVM (`make CXX=$(brew --prefix llvm)/bin/clang++`) for OpenMP. Sample output is in `docs/harness/`.
 
-The iPadOS build workflow compiles the unsigned Release app and links its Metal library with Xcode. Its offscreen renderer check compares actual pixels through two undo levels, wet ink, oil, Dry and canvas changes on a Metal-capable Mac. The physical M1 iPad trace and in-hand Pencil assessment remain open.
+The iPadOS build workflow compiles the unsigned Release app and links its Metal library with Xcode. Its offscreen renderer check compares actual pixels through two undo levels, wet ink, oil, Dry, paper changes, redraws at 1× and 2× and export on a Metal-capable Mac. The physical M1 iPad trace and in-hand Pencil assessment remain open.
 
-To reproduce the small previews, run `build/strokegen swatch build/sample.dabs pencil` or replace `pencil` with a water fraction (and optionally a presence value after it). Use `build/strokegen flow build/flow.dabs` for the wet crossing, `blend` for the water brush and `papers` for the paper switch. Replay any file with `build/run`, a paper index (0–2), and an output prefix; with `SPLAT_EXPORT=1` it also writes the transparent export of each snapshot.
+To reproduce the small previews, run `build/strokegen swatch build/sample.dabs pencil` or replace `pencil` with a water fraction (and optionally a presence value after it). Use `build/strokegen flow build/flow.dabs` for the wet crossing, `blend` for the water brush and `papers` for the paper switch. Replay any file with `build/run`, a paper index (0–2), an output prefix and optionally a canvas scale (e.g. `2` renders the same strokes on a 2× canvas); with `SPLAT_EXPORT=1` it also writes the transparent export of each snapshot. `stamps` shows the per-stroke brush forms. `python3 make_docs.py` composes the images in `docs/harness/` from those renders.
 
 ## Known limitations of this pass
 
-* No zoom/pan, layers, or saving: the canvas is the screen.
+* No layers or saving to disk: documents live in memory for the session.
+* Changing the canvas scale clears the drawing (Resolution Resize redraws it instead).
+* A redraw takes about as long as the drawing was active (strokes plus ink drying), longer at higher resolution.
 * Pencil force estimates are used as first reported. iPadOS's later refined force values (`estimatedPropertiesExpectingUpdates`) and predicted touches are not used, because a stateful wet-media engine can't undo a prediction cheaply.
 * The ink brush ignores tilt.
 * Dried ink is permanent except while the fibres are still damp; there is no re-wetting of fully dry ink.

@@ -510,13 +510,43 @@ SPL_INLINE float noise1(float t, uint seed)
     return mix(a, b, f * f * (3.0f - 2.0f * f));
 }
 
-// Hairs across a round brush (`across` -1..1): bundles of a few hairs plus
-// single hair lines. Constant along the stroke, so marks run with it.
-SPL_INLINE float inkHairs(float across, float seed, float radius)
+// A 1-D pattern that slowly re-forms as the brush travels: every `period`
+// units it blends into a fresh arrangement, so lines run with the stroke
+// but part and rejoin over its length instead of repeating exactly.
+SPL_INLINE float noise1Morph(float t, uint seed, float travel)
 {
-    float t = (0.5f + 0.5f * across) * (5.0f + 0.28f * radius);
+    float k = floor(max(travel, 0.0f));
+    float f = max(travel, 0.0f) - k;
+    f = f * f * (3.0f - 2.0f * f);
+    uint s0 = seed + uint(int(k)) * 2654435761U;
+    return mix(noise1(t, s0), noise1(t, s0 + 2654435761U), f);
+}
+
+// Hairs across a round brush (`across` -1..1): bundles of a few hairs plus
+// single hair lines. `size` is the brush radius in reference pixels;
+// `travel` is in brush radii. Each stroke (seed) forms its own pattern.
+SPL_INLINE float inkHairs(float across, float seed, float size, float travel)
+{
     uint s = uint(seed * 65535.0f);
-    return 0.62f * noise1(t, s) + 0.38f * noise1(t * 2.7f + 31.0f, s + 977U);
+    float count = (5.0f + 0.28f * size) * (0.88f + 0.24f * h01(hashU(s + 7U)));
+    float t = (0.5f + 0.5f * across) * count;
+    float morph = travel / 8.0f;
+    return 0.62f * noise1Morph(t, s, morph) + 0.38f * noise1Morph(t * 2.7f + 31.0f, s + 977U, morph * 1.3f);
+}
+
+// Where a point sits on the ink nib: (along, across) in nib radii. Each
+// stroke's seed sets a slightly different width and belly offset, the way
+// a real brush never forms exactly the same point twice.
+SPL_INLINE float2 inkNibCoords(float2 x, SplatDab d, SplatToolParams T, float resScale, float r)
+{
+    uint s = uint(d.seed * 65535.0f);
+    float width = 0.93f + 0.14f * h01(hashU(s + 41U));
+    float offset = 0.10f * (h01(hashU(s + 43U)) - 0.5f);
+    float2 rel = x - d.pos;
+    float drag = saturate(d.speed / (900.0f * max(resScale, 0.05f)));
+    float along = (dot(rel, d.dir) / r + 0.20f * drag) / (1.0f + 0.30f * drag);
+    float across = (rel.y * d.dir.x - rel.x * d.dir.y) / (r * width) - offset;
+    return f2(along, across);
 }
 
 struct InkDeposit {
@@ -544,10 +574,11 @@ SPL_INLINE InkDeposit inkBrushDeposit(float2 x, SplatDab d, SplatToolParams T,
     // At its margin the hairs reach a little further onto the paper's high
     // points, so the edge follows the grain instead of a perfect curve.
     float r = max(T.radius * (0.07f + 0.93f * p * (0.75f + 0.25f * p)), 0.8f);
-    float2 rel = x - d.pos;
-    float drag = saturate(d.speed / 900.0f);
-    float along = (dot(rel, d.dir) / r + 0.20f * drag) / (1.0f + 0.30f * drag);
-    float across = (rel.y * d.dir.x - rel.x * d.dir.y) / r;
+    float drag = saturate(d.speed / (900.0f * max(S.resScale, 0.05f)));
+    float2 nib = inkNibCoords(x, d, T, S.resScale, r);
+    float along = nib.x;
+    float across = nib.y;
+    float size = T.radius / max(S.resScale, 0.05f);
     float reach = 1.0f + S.edgeTexture * 0.6f * (paperH - 0.5f);
     float q = (along * along + across * across) / (reach * reach);
     if (q >= 1.0f) return out;
@@ -555,7 +586,7 @@ SPL_INLINE InkDeposit inkBrushDeposit(float2 x, SplatDab d, SplatToolParams T,
 
     // Persistent bristle bundles stripe a fast or depleted stroke. The
     // variation also seeds concentration gradients inside a fresh wash.
-    float t = (0.5f + 0.5f * across) * (5.0f + 0.28f * T.radius);
+    float t = (0.5f + 0.5f * across) * (5.0f + 0.28f * size);
     uint seed = uint(d.seed * 65535.0f) + uint(floor(t)) * 747796405U;
     float groove = smoothstep(0.04f, 0.34f, min(fract(t), 1.0f - fract(t)));
     float bundle = mix(0.18f, 0.45f + 0.55f * h01(hashU(seed)), groove);
@@ -576,7 +607,7 @@ SPL_INLINE InkDeposit inkBrushDeposit(float2 x, SplatDab d, SplatToolParams T,
     // it straight into the paper, so the stroke keeps lines running along
     // it after the water levels out. Less water, stronger lines.
     float presence = saturate(T.presence);
-    float hair = inkHairs(across, d.seed, T.radius) - 0.5f;
+    float hair = inkHairs(across, d.seed, size, d.travel / max(T.radius, 1.0f)) - 0.5f;
     float lines = presence * (1.0f - 0.65f * wash);
 
     // Water comes from the belly and fills hollows. Some stock ink stays
@@ -599,15 +630,12 @@ SPL_INLINE InkDeposit inkBrushDeposit(float2 x, SplatDab d, SplatToolParams T,
 
 // Where an ink brush touches at canvas point x: the nib profile of
 // inkBrushDeposit (0..1), used for mixing with wet ink and dragging paint.
-SPL_INLINE float inkBrushContact(float2 x, SplatDab d, SplatToolParams T)
+SPL_INLINE float inkBrushContact(float2 x, SplatDab d, SplatToolParams T, SplatSurfaceParams S)
 {
     float p = saturate(d.pressure);
     float r = max(T.radius * (0.07f + 0.93f * p * (0.75f + 0.25f * p)), 0.8f);
-    float2 rel = x - d.pos;
-    float drag = saturate(d.speed / 900.0f);
-    float along = (dot(rel, d.dir) / r + 0.20f * drag) / (1.0f + 0.30f * drag);
-    float across = (rel.y * d.dir.x - rel.x * d.dir.y) / r;
-    float q = along * along + across * across;
+    float2 nib = inkNibCoords(x, d, T, S.resScale, r);
+    float q = nib.x * nib.x + nib.y * nib.y;
     return q >= 1.0f ? 0.0f : sqrt(1.0f - q);
 }
 
@@ -626,6 +654,13 @@ SPL_INLINE float inkBrushContact(float2 x, SplatDab d, SplatToolParams T)
 //     towards evaporating rims (coffee ring) and paper valleys;
 //   * absorption, evaporation, granulation and dry-out are local.
 // Cells whose tile is not simulated in this pass are walls (dt = 0).
+//
+// Resolution: rates are tuned at the reference density (264 ppi). On a
+// canvas S.resScale times denser, flow speeds (px / s) scale by s and the
+// diffusive exchanges (leveling, spill, wicking, dispersion, fibre
+// moisture) by s^2, so the same physical stroke spreads the same physical
+// distance. The per-step caps that keep the explicit scheme stable stay;
+// where they bind (deep pools), a denser canvas levels more slowly.
 
 SPL_CONSTANT float INK_COURANT  = 0.45f;   // max fine pixels moved per step
 SPL_CONSTANT float INK_LEVEL    = 12.0f;   // free-surface leveling, 1 / s
@@ -686,6 +721,7 @@ SPL_INLINE InkFlux inkFaceFlux(InkFine a, InkFine b, float2 n, SplatSurfaceParam
     f.p = float3(0.0f);
     float dt = min(a.dt, b.dt);
     if (dt <= 0.0f || a.h + b.h <= 0.0f) return f;
+    float s2 = sq(S.resScale);
     bool aWet = a.h > INK_HWET;
     bool bWet = b.h > INK_HWET;
     float headA = a.z + a.h;
@@ -699,7 +735,7 @@ SPL_INLINE InkFlux inkFaceFlux(InkFine a, InkFine b, float2 n, SplatSurfaceParam
 
     if (aWet && bWet) {
         // 2. Surface tension levels the film and feeds evaporating rims.
-        float k = min(INK_LEVEL * dt * inkMobility(min(a.h, b.h)), 0.2f);
+        float k = min(INK_LEVEL * s2 * dt * inkMobility(min(a.h, b.h)), 0.2f);
         w += k * (headA - headB);
     } else if (aWet != bWet) {
         // 3. A deep enough bead spills over its pinned edge; thirsty fibres
@@ -708,8 +744,8 @@ SPL_INLINE InkFlux inkFaceFlux(InkFine a, InkFine b, float2 n, SplatSurfaceParam
         InkFine dry = aWet ? b : a;
         float sgn = aWet ? 1.0f : -1.0f;
         float excess = wet.z + wet.h - dry.z - inkPin(dry, S);
-        float spill = min(INK_SPILL * dt * inkMobility(wet.h), 0.2f) * max(excess, 0.0f);
-        float wick = min(3.0f * S.absorbency * dry.pore * dt, 0.1f) * wet.h;
+        float spill = min(INK_SPILL * s2 * dt * inkMobility(wet.h), 0.2f) * max(excess, 0.0f);
+        float wick = min(3.0f * S.absorbency * dry.pore * s2 * dt, 0.1f) * wet.h;
         w += sgn * (spill + wick);
     }
 
@@ -727,7 +763,7 @@ SPL_INLINE InkFlux inkFaceFlux(InkFine a, InkFine b, float2 n, SplatSurfaceParam
         float budget = max(0.24f - abs(w) / max(donor.h, 1e-6f), 0.0f);
         // Capped well below the budget: faster dispersion would carry the
         // pigment back from the evaporating rim and flatten the tide mark.
-        float rate = min((1.2f + 12.3f * depth / (0.40f + depth)) * dt, min(budget, 0.06f));
+        float rate = min((1.2f + 12.3f * depth / (0.40f + depth)) * s2 * dt, min(budget, 0.06f));
         f.p += rate * depth * (a.p / a.h - b.p / b.h);
     }
     return f;
@@ -820,14 +856,18 @@ SPL_INLINE InkCoarse inkCoarseMake(float4 water, float4 cpaper, SplatSurfacePara
 
 // Velocity (fine px / s) across the face between two coarse cells, a -> b.
 // Only connected water flows at this scale; fronts are handled per pixel.
-SPL_INLINE float inkCoarseFace(InkCoarse a, InkCoarse b)
+// A denser canvas has smaller cells: the head difference across one cell
+// shrinks by s while the speed in pixels must grow by s, hence s^2.
+SPL_INLINE float inkCoarseFace(InkCoarse a, InkCoarse b, SplatSurfaceParams S)
 {
     if (a.frac < 0.05f || b.frac < 0.05f) return 0.0f;
+    float rs = max(S.resScale, 0.05f);
     float d = a.head - b.head;
-    d = sign(d) * max(abs(d) - 0.02f, 0.0f);
+    d = sign(d) * max(abs(d) - 0.02f / rs, 0.0f);
     float up = d > 0.0f ? a.h : b.h;
     float connect = sqrt(min(a.frac, b.frac));
-    return clamp(INK_KCOARSE * d * inkMobility(up) * connect, -INK_UMAX, INK_UMAX);
+    float umax = INK_UMAX * rs;
+    return clamp(INK_KCOARSE * rs * rs * d * inkMobility(up) * connect, -umax, umax);
 }
 
 // Fibre moisture: gains the water absorbed below, spreads through the
@@ -835,7 +875,8 @@ SPL_INLINE float inkCoarseFace(InkCoarse a, InkCoarse b)
 SPL_INLINE float inkMoisture(float m, float ml, float mr, float mu, float md, float absorbedMean,
                              bool water, float pore, SplatSurfaceParams S, float dt)
 {
-    float spread = min(0.22f, S.capillary * 150.0f * pore * dt / float(SPLAT_INK_COARSE * SPLAT_INK_COARSE));
+    float spread = min(0.22f, S.capillary * 150.0f * pore * sq(S.resScale) * dt
+                              / float(SPLAT_INK_COARSE * SPLAT_INK_COARSE));
     float lap = (ml + mr + mu + md) - 4.0f * m;
     float next = m + absorbedMean / S.capacity + spread * lap;
     next -= S.moistureEvap * dt * (water ? 0.15f : 1.0f);
@@ -899,7 +940,8 @@ SPL_INLINE PencilOut pencilDab(float2 x, SplatDab d, SplatToolParams T, float pa
     // The precomputed paper relief supplies clumps and fibres. A much finer
     // stationary grain breaks those into individual graphite contacts. Both
     // stay anchored to the sheet as the tip moves and hatching accumulates.
-    float fleck = h01(hash2i(int(x.x), int(x.y), 277U)) - 0.5f;
+    float2 grainCell = floor(x / max(S.resScale, 0.05f));   // a fixed physical size
+    float fleck = h01(hash2i(int(grainCell.x), int(grainCell.y), 277U)) - 0.5f;
     float tooth = (paperH - 0.50f) * (0.60f + 0.90f * S.tooth)
                 + fleck * (0.20f + 0.22f * S.tooth);
     tooth *= (1.0f - 0.82f * paintCover) * (1.0f - 0.45f * burnish);
@@ -943,21 +985,22 @@ SPL_INLINE float oilFootprint(float pressure)
 
 // Bristle contact pattern in footprint space (q.y across, -1..1).
 // Individual hairs vary in stiffness and length and gather in clumps; at
-// low pressure or load only the stronger ones reach the canvas.
-SPL_INLINE float oilBristles(float2 q, float bristles, float seed, float pressure)
+// low pressure or load only the stronger ones reach the canvas. Each
+// stroke (seed) re-forms the brush: a few more or fewer hairs, different
+// stiff ones, its own clumps. The clumps part and rejoin as the brush
+// travels (`travel` in brush radii), so streaks run with the stroke
+// without repeating the same stamp.
+SPL_INLINE float oilBristles(float2 q, float bristles, float seed, float pressure, float travel)
 {
     float across01 = q.y * 0.5f + 0.5f;
     uint s = uint(seed * 65535.0f);
-    float t = across01 * bristles;
+    float count = bristles * (0.9f + 0.2f * h01(hashU(s + 11U)));
+    float t = across01 * count;
     float idx = floor(t);
     float fr = t - idx;
     float stiff = h01(hashU(uint(int(idx) + 8192) * 747796405U + s));
-    float cpos = across01 * 9.0f;
-    float ci = floor(cpos);
-    float cf = cpos - ci;
-    float c0 = h01(hashU(uint(int(ci) + 512) * 2891336453U + s));
-    float c1 = h01(hashU(uint(int(ci) + 513) * 2891336453U + s));
-    float clump = mix(c0, c1, smoothstep(0.0f, 1.0f, cf));
+    float clumps = 7.0f + 4.0f * h01(hashU(s + 23U));
+    float clump = noise1Morph(across01 * clumps, s + 512U, travel / 6.0f);
     float across = 0.90f + 0.10f * sin(PI_F * fr);
     float strength = 0.42f + 0.22f * stiff + 0.36f * clump;
     float touch = smoothstep(0.0f, 0.35f, strength - 0.80f + pressure * 0.95f);
@@ -973,14 +1016,16 @@ SPL_INLINE float oilContact(float2 uv, SplatDab d, SplatToolParams T, float pape
     float p = saturate(d.pressure);
     float rf = oilFootprint(p);
     float2 q = uv / rf;
-    // Filbert: a little shorter along the stroke than across.
-    float e = sq(q.x / 0.85f) + sq(q.y);
+    // Filbert: a little shorter along the stroke than across, by a slightly
+    // different amount each time the brush is loaded.
+    float aspect = 0.80f + 0.10f * h01(hashU(uint(d.seed * 65535.0f) + 31U));
+    float e = sq(q.x / aspect) + sq(q.y);
     if (e >= 1.0f) return 0.0f;
     float shape = 1.0f - smoothstep(0.90f, 1.0f, sqrt(e));
     // A starving brush splits into clumps: only the stronger bristles still
     // carry paint, so the stroke breaks up instead of fading evenly.
     float carry = p * (0.4f + 0.6f * saturate(brushVol * 1.6f));
-    float bristle = oilBristles(q, T.bristles, d.seed, carry);
+    float bristle = oilBristles(q, T.bristles, d.seed, carry, d.travel / max(T.radius, 1.0f));
     // Light, dry strokes only touch the tops of the tooth; paint on the
     // canvas or on the brush fills the gaps.
     float tooth = 0.5f + (paperH - 0.5f) * S.tooth;
@@ -1178,14 +1223,16 @@ SPL_INLINE float2 pencilAccumulate(float g, float burnish, float kSum, float bSu
     return f2(max(g, g2), b2);
 }
 
+// Heights for lighting, in canvas pixels: a denser canvas has proportionally
+// taller relief per pixel, so slopes (and the lit look) stay the same.
 SPL_INLINE float heightAt(float4 paper, float4 surf, float4 oil, SplatSurfaceParams S)
 {
-    return surfaceHeightPx(paper.x, surf.y, surf.z, oil.w, S);
+    return surfaceHeightPx(paper.x, surf.y, surf.z, oil.w, S) * S.resScale;
 }
 
 SPL_INLINE float waterSurfaceAt(float4 paper, float4 surf, float4 oil, float4 ink, SplatSurfaceParams S)
 {
-    return (inkTerrain(paper.x, surf.z, oil.w, S) + max(ink.w, 0.0f)) * WATER_RELIEF;
+    return (inkTerrain(paper.x, surf.z, oil.w, S) + max(ink.w, 0.0f)) * WATER_RELIEF * S.resScale;
 }
 
 // Paint covering the pencil's tooth (0..1).
@@ -1197,7 +1244,7 @@ SPL_INLINE float paintCoverAt(float4 surf, float4 oil)
 // Initial paint on a freshly loaded brush texel (uv in -1..1 brush space).
 SPL_INLINE float4 oilBrushLoadTexel(float2 uv, SplatToolParams T, float seed)
 {
-    float b = oilBristles(uv, T.bristles, seed, 1.0f);
+    float b = oilBristles(uv, T.bristles, seed, 1.0f, 0.0f);
     float v = OIL_VTARGET * T.load * (0.6f + 0.4f * b);
     return f4(T.color.xyz, v);
 }

@@ -74,5 +74,7 @@ public protocol MTLDevice: AnyObject {
   func makeLibrary(URL: URL) throws -> MTLLibrary
   var name: String { get }
   var readWriteTextureSupport: MTLReadWriteTextureTier { get }
+  func supportsFamily(_ f: MTLGPUFamily) -> Bool
 }
+public enum MTLGPUFamily: Int { case apple1 = 1001, apple2, apple3, apple4, apple5, apple6, apple7 }
 public func MTLCreateSystemDefaultDevice() -> MTLDevice? { nil }

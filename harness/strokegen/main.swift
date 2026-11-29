@@ -26,7 +26,7 @@ final class DabWriter {
         for d in dabs {
             f32(d.pos.x); f32(d.pos.y); f32(d.dir.x); f32(d.dir.y); f32(d.azimuth.x); f32(d.azimuth.y)
             f32(d.pressure); f32(d.altitude); f32(d.dt); f32(d.ds); f32(d.speed)
-            f32(d.reservoir); f32(d.seed); f32(d.strokeTime); f32(0); f32(0)
+            f32(d.reservoir); f32(d.seed); f32(d.strokeTime); f32(d.travel); f32(0)
         }
     }
 }
@@ -48,6 +48,8 @@ struct StrokeSpec {
     var load: Float = 1
     var water: Float = 0
     var presence: Float = 0.5
+    /// Brush form; nil = the fixed per-tool seed (the app draws a new one per stroke).
+    var seed: Float? = nil
     var color: SIMD3<Float> = SIMD3(0, 0, 0)
     var duration: Double
     var path: (Float) -> SIMD2<Float>
@@ -122,7 +124,7 @@ final class Simulator {
                 lastSpec = s
                 // As Renderer: an ink brush holds stock ink or clear water.
                 let config = BrushConfig(kind: s.tool, radius: s.radius,
-                                         load: s.tool == .ink ? max(s.load, s.water) : s.load)
+                                         load: s.tool == .ink ? max(s.load, s.water) : s.load, seed: s.seed)
                 // Timeline of samples: path time plus an optional pause.
                 let pauseDur = s.pause?.1 ?? 0
                 let total = s.duration + pauseDur
@@ -480,6 +482,28 @@ func paperSwitchScenario() -> [Action] {
     return a
 }
 
+/// The same oil and ink strokes, five times each: top rows with one fixed
+/// brush form (the previous behaviour), bottom rows re-formed per stroke.
+func stampScenario() -> [Action] {
+    var a: [Action] = []
+    for row in 0..<2 {
+        for i in 0..<5 {
+            let x = 40 + Float(i) * 150
+            let seed: Float? = row == 0 ? nil : Float(i) * 0.1937 + 0.071
+            a.append(.stroke(StrokeSpec(tool: .oil, radius: 26, load: 0.12, seed: seed, color: ultramarine, duration: 0.9,
+                                        path: line(SIMD2(x, 30 + Float(row) * 280), SIMD2(x + 40, 250 + Float(row) * 280)),
+                                        pressure: bell(0.45, 0.75))))
+            a.append(.stroke(StrokeSpec(tool: .ink, radius: 16, water: 0.15, presence: 1, seed: seed, color: color(30, 30, 34),
+                                        duration: 0.5,
+                                        path: line(SIMD2(x + 70, 30 + Float(row) * 280), SIMD2(x + 110, 250 + Float(row) * 280)),
+                                        pressure: bell(0.5, 0.85))))
+        }
+    }
+    a.append(.wait(10))
+    a.append(.snapshot(0))
+    return a
+}
+
 func flowScenario() -> [Action] {
     let band = StrokeSpec(tool: .ink, radius: 16, water: 0.95, color: color(209, 151, 69),
                           duration: 0.55, path: line(SIMD2(12, 30), SIMD2(148, 31)),
@@ -503,6 +527,7 @@ case "swatch": sim = Simulator(width: 300, height: 90)
 case "flow": sim = Simulator(width: 160, height: 64)
 case "blend": sim = Simulator(width: 640, height: 270)
 case "papers": sim = Simulator(width: 600, height: 230)
+case "stamps": sim = Simulator(width: 800, height: 560)
 default: sim = Simulator(width: W, height: H)
 }
 switch args[1] {
@@ -516,6 +541,7 @@ case "flow": sim.run(flowScenario())
 case "interact": sim.run(interactScenario())
 case "blend": sim.run(blendScenario())
 case "papers": sim.run(paperSwitchScenario())
+case "stamps": sim.run(stampScenario())
 case "swatch":
     guard args.count >= 4, args[3] == "pencil" || Float(args[3]).map({ (0...1).contains($0) }) == true else {
         print("swatch needs pencil or water fraction (0...1)"); exit(1)

@@ -52,7 +52,9 @@ struct Engine {
     bool compositeDue = false;
     double proxyClock = -1;
 
-    void init(int width, int height, int surfaceKind, float pxPerMM);
+    // resScale: canvas pixels per reference (264 ppi) pixel; pxPerMM should
+    // be resScale * 264 / 25.4 for physically consistent paper.
+    void init(int width, int height, int surfaceKind, float pxPerMM, float resScale = 1.0f);
 
     // Kernels
     void paperInit();

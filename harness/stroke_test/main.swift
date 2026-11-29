@@ -167,4 +167,55 @@ require(px[3] == 0, "untouched paper exports transparent")
 require(px[7] == 127 && Int(px[4]) + 255 - Int(px[7]) == 128, "a glaze over white matches the composite")
 require(px[11] == 255 && px[8] == 255, "white paint stays opaque white")
 require(px[15] == 215 && Int(px[14]) + 255 - Int(px[15]) == 40, "colour is recovered from the darkest channel")
+// Each stroke can carry its own brush form; travel accumulates along it.
+let formed = StrokeEngine()
+formed.begin(StylusSample(position: SIMD2(0, 0), force: 0.3, altitude: 1.2, azimuth: SIMD2(1, 0), timestamp: 50),
+             config: BrushConfig(kind: .oil, radius: 20, load: 1, seed: 0.8125))
+for i in 1...40 {
+    formed.add(StylusSample(position: SIMD2(Float(i) * 3, 0), force: 0.3, altitude: 1.2, azimuth: SIMD2(1, 0),
+                            timestamp: 50 + Double(i) / 240))
+}
+formed.end(nil)
+let formedDabs = formed.drainDabs()
+require(formedDabs.allSatisfy { $0.seed == 0.8125 }, "dabs carry the stroke's brush form")
+require(zip(formedDabs, formedDabs.dropFirst()).allSatisfy { $0.travel <= $1.travel } &&
+        abs(formedDabs.last!.travel - 120) < 30, "dabs carry the distance travelled")
+
+// Recorded documents: reference units, undo levels, crop and resize.
+let doc = StrokeDocument(name: "Test", size: SIMD2(2000, 1500), scale: 2, surface: 0)
+require(doc.canvasSize == (4000, 3000), "canvas size is the document size times its scale")
+func docTool(_ seed: Float) -> RecordedTool {
+    RecordedTool(kind: .ink, radius: 10, load: 1, water: 0.3, presence: 0.5, color: SIMD3(0, 0, 0), seed: seed)
+}
+func docSample(_ x: Float, _ y: Float, _ t: Double) -> StylusSample {
+    StylusSample(position: SIMD2(x, y), force: 0.3, altitude: 1.2, azimuth: SIMD2(1, 0), timestamp: t)
+}
+doc.beginStroke(tool: docTool(0.1), sample: docSample(100, 100, 1))
+doc.addSample(docSample(300, 120, 1.2))
+doc.endStroke()
+doc.beginStroke(tool: docTool(0.2), sample: docSample(1500, 1200, 2))
+doc.addSample(docSample(1600, 1250, 2.2))
+doc.endStroke()
+doc.recordSurface(2, time: 3)
+doc.beginStroke(tool: docTool(0.3), sample: docSample(900, 700, 4))
+doc.endStroke()
+require(doc.events.count == 4 && abs(doc.duration - 4) < 1e-9, "strokes and paper changes are recorded")
+doc.undo()
+doc.undo()
+doc.undo()
+require(doc.events.count == 2, "undo removes at most the two latest strokes, as the renderer does")
+if case .stroke(let s) = doc.events[0] { require(s.tool.seed == 0.1, "the oldest stroke stays") }
+require(abs(doc.scaleToFit(width: 6000, height: 6000) - 3) < 1e-6, "resize keeps the aspect ratio")
+doc.beginStroke(tool: docTool(0.4), sample: docSample(1550, 1220, 5))
+doc.endStroke()
+let crop = doc.cropped(origin: SIMD2(1400, 1100), size: SIMD2(400, 300), longEdge: 4000, name: "Crop")
+require(abs(crop.scale - 10) < 1e-5 && crop.canvasSize == (4000, 3000),
+        "a crop's long edge is drawn at the document's long edge")
+require(crop.paperOrigin == SIMD2(1400, 1100), "a crop keeps its place on the paper")
+let kept = crop.events.compactMap { e -> RecordedStroke? in if case .stroke(let s) = e { return s } else { return nil } }
+require(kept.count == 1 && kept[0].samples[0].position == SIMD2(150, 120),
+        "strokes far from the crop are left out; kept ones move into its frame")
+crop.undo()
+require(crop.events.contains { if case .surface = $0 { return true } else { return false } } && crop.events.count == 1,
+        "after a redraw, undo removes the latest strokes")
 print("Stroke and tile checks passed")
