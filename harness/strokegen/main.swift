@@ -375,15 +375,31 @@ func mediaSwatch(pencil: Bool, water: Float) -> [Action] {
     return [.stroke(stroke), .snapshot(0), .wait(1.5), .snapshot(1), .wait(12), .snapshot(2)]
 }
 
+// A loaded blue tip rests inside a freshly painted, dilute amber band.
+// All snapshots after lift run without further deposits.
+func flowScenario() -> [Action] {
+    let band = StrokeSpec(tool: .ink, radius: 16, water: 0.95, color: color(209, 151, 69),
+                          duration: 0.55, path: line(SIMD2(12, 30), SIMD2(148, 31)),
+                          pressure: { _ in 0.80 })
+    let point = StrokeSpec(tool: .ink, radius: 6, water: 0.38, color: ultramarine,
+                           duration: 0.09, path: { _ in SIMD2(87, 29) }, pressure: { _ in 0.75 })
+    return [.stroke(band), .stroke(point), .snapshot(0), .wait(0.24), .snapshot(1),
+            .wait(0.74), .snapshot(2), .wait(10), .snapshot(3)]
+}
+
 // MARK: - main
 
 let args = CommandLine.arguments
 guard args.count >= 3 else {
-    print("usage: strokegen <ink|wash|pencil|oil|mixed|papertest|swatch> <out.dabs> [pencil|water fraction]")
+    print("usage: strokegen <ink|wash|pencil|oil|mixed|papertest|swatch|flow> <out.dabs> [pencil|water fraction]")
     exit(1)
 }
-let swatch = args[1] == "swatch"
-let sim = Simulator(width: swatch ? 300 : W, height: swatch ? 90 : H)
+let sim: Simulator
+switch args[1] {
+case "swatch": sim = Simulator(width: 300, height: 90)
+case "flow": sim = Simulator(width: 160, height: 64)
+default: sim = Simulator(width: W, height: H)
+}
 switch args[1] {
 case "ink": sim.run(inkScenario())
 case "pencil": sim.run(pencilScenario())
@@ -391,6 +407,7 @@ case "oil": sim.run(oilScenario())
 case "mixed": sim.run(mixedScenario())
 case "papertest": sim.run(paperTestScenario())
 case "wash": sim.run(washScenario())
+case "flow": sim.run(flowScenario())
 case "swatch":
     guard args.count == 4, args[3] == "pencil" || Float(args[3]).map({ (0...1).contains($0) }) == true else {
         print("swatch needs pencil or water fraction (0...1)"); exit(1)

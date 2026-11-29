@@ -18,7 +18,10 @@ public protocol MTLFunction: AnyObject {}
 public protocol MTLLibrary: AnyObject { func makeFunction(name: String) -> MTLFunction? }
 public protocol MTLComputePipelineState: AnyObject { var maxTotalThreadsPerThreadgroup: Int { get }; var threadExecutionWidth: Int { get } }
 public protocol MTLRenderPipelineState: AnyObject {}
-public protocol MTLDrawable: AnyObject {}
+public protocol MTLDrawable: AnyObject {
+  var presentedTime: Double { get }
+  func addPresentedHandler(_ block: @escaping (MTLDrawable) -> Void)
+}
 public typealias MTLCommandBufferHandler = (MTLCommandBuffer) -> Void
 public protocol MTLCommandEncoder: AnyObject { func endEncoding() }
 public protocol MTLComputeCommandEncoder: MTLCommandEncoder {
@@ -42,6 +45,7 @@ public protocol MTLRenderCommandEncoder: MTLCommandEncoder {
 }
 public class MTLRenderPassDescriptor {}
 public protocol MTLCommandBuffer: AnyObject {
+  var gpuStartTime: Double { get }; var gpuEndTime: Double { get }
   func addCompletedHandler(_ block: @escaping MTLCommandBufferHandler)
   func makeComputeCommandEncoder() -> MTLComputeCommandEncoder?
   func makeBlitCommandEncoder() -> MTLBlitCommandEncoder?
@@ -59,6 +63,7 @@ public class MTLRenderPipelineColorAttachmentDescriptorArray { public subscript(
 public class MTLRenderPipelineDescriptor { public init() {}; public var vertexFunction: MTLFunction?; public var fragmentFunction: MTLFunction?
   public var colorAttachments = MTLRenderPipelineColorAttachmentDescriptorArray() }
 public protocol MTLDevice: AnyObject {
+  var currentAllocatedSize: Int { get }
   func makeCommandQueue() -> MTLCommandQueue?
   func makeDefaultLibrary() -> MTLLibrary?
   func makeComputePipelineState(function: MTLFunction) throws -> MTLComputePipelineState

@@ -56,6 +56,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     // MARK: Metal objects
 
     let device: MTLDevice
+    private let metrics = FrameMetrics.configured()
     private let queue: MTLCommandQueue
     private var kernels: [String: MTLComputePipelineState] = [:]
     private var displayPipeline: MTLRenderPipelineState?
@@ -100,12 +101,13 @@ final class Renderer: NSObject, MTKViewDelegate {
     let strokes = StrokeEngine()
 
     private struct Segment {
-        var begins: Bool
+        var touchdown: Double?
+        var begins: Bool { touchdown != nil }
         var tool: ToolState
         var dabs: [Dab]
     }
     private var strokeTool: ToolState?
-    private var beginsStroke = false
+    private var touchdown: Double?
 
     // Keep UI commands and stroke boundaries ordered even when they arrive
     // between the same two GPU submissions.
@@ -252,7 +254,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     func strokeBegan(_ s: StylusSample) {
         if strokes.isActive { strokeEnded(nil) }
         strokeTool = tool
-        beginsStroke = true
+        touchdown = s.timestamp
         strokes.begin(s, config: BrushConfig(kind: tool.kind, radius: tool.radius, load: tool.load))
     }
 
@@ -266,8 +268,8 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     private func flushStrokeDabs() {
         guard let tool = strokeTool, strokes.hasPendingDabs else { return }
-        edits.append(.stroke(Segment(begins: beginsStroke, tool: tool, dabs: strokes.drainDabs())))
-        beginsStroke = false
+        edits.append(.stroke(Segment(touchdown: touchdown, tool: tool, dabs: strokes.drainDabs())))
+        touchdown = nil
     }
 
     /// View point (UIKit points) -> canvas pixel.
@@ -308,7 +310,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         guard !edits.isEmpty || strokes.hasPendingDabs || needsPresent || needsFullComposite ||
                 (wet.hasWater ? simDue : wet.awaitingFeedback) else { return }
 
-        guard inFlight.wait(timeout: .now()) == .success else { return }
+        guard inFlight.wait(timeout: .now()) == .success else { metrics?.missedSlot(); return }
         guard let cb = queue.makeCommandBuffer() else { inFlight.signal(); return }
         let fi = slot
         slot = (slot + 1) % Self.frameSlots
@@ -329,10 +331,12 @@ final class Renderer: NSObject, MTKViewDelegate {
         for edit in edits {
             switch edit {
             case .undo:
+                metrics?.touchdowns.removeAll()
                 compute?.endEncoding()
                 compute = nil
                 undoLast(cb)
             case .clear(let next):
+                metrics?.touchdowns.removeAll()
                 if let next = next { surface = next }
                 undoStack.removeAll()
                 encodeClear(encoder())
@@ -356,7 +360,10 @@ final class Renderer: NSObject, MTKViewDelegate {
                 oilTiles.clear()
                 lastSimTime = nil
             case .stroke(let segment):
-                if segment.begins { openUndoLevel() }
+                if let start = segment.touchdown {
+                    openUndoLevel()
+                    metrics?.touchdowns.append(start)
+                }
                 pendingBlocks.clear()
                 for d in segment.dabs {
                     let r = grid.contact(d, kind: segment.tool.kind, radius: segment.tool.radius)
@@ -406,10 +413,12 @@ final class Renderer: NSObject, MTKViewDelegate {
                 re.setFragmentTexture(display, index: 0)
                 re.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
                 re.endEncoding()
+                metrics?.presenting(drawable)
                 cb.present(drawable)
                 needsPresent = false
             }
         }
+        metrics?.encoded(cb, since: now, bytes: device.currentAllocatedSize)
         cb.commit()
     }
 

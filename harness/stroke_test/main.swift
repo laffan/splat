@@ -31,6 +31,16 @@ let tail = engine.drainDabs()
 require(tail.last?.pos == SIMD2(45.6, 30), "stroke finishes at lift")
 require(abs(tail.reduce(0) { $0 + $1.dt } - 0.009) < 1e-5, "resuming does not redeposit time spent paused")
 
+engine.begin(sample(20, 20, 0, force: 0), config: BrushConfig(kind: .pencil, radius: 4, load: 1))
+_ = engine.drainDabs()
+for i in 1...30 {
+    engine.add(sample(20, 20, Double(i) / 240, force: 0.6))
+    engine.tick(now: Double(i) / 240)
+}
+require(engine.drainDabs().contains { $0.pressure > 0.75 && $0.ds > 0 }, "pressure alone can make a graphite dot")
+engine.tick(now: 1.0)
+require(!engine.hasPendingDabs, "a resting pencil does not accumulate with time")
+
 // A wide ink belly can travel for several refreshes within a single nominal
 // spacing. It must follow real motion without emitting stationary pool dabs.
 engine.begin(sample(10, 20, 0), config: BrushConfig(kind: .ink, radius: 80, load: 1))
@@ -97,6 +107,10 @@ compareBinning(burst)
 
 // Render-only frames can reuse a slot between two fluid steps. Stale feedback
 // must never expire ink deposited after that step. Reset must reject old flags.
+let edgeGrid = CanvasTiles(width: 151, height: 77, side: 16)
+var clipped: [Int] = []
+edgeGrid.forEachTile(PixelRect(x0: 150, y0: 76, x1: 151, y1: 77), margin: 1) { clipped.append($0) }
+require(clipped == [edgeGrid.count - 1], "clip the lighting halo to the partial corner tile")
 let wet = WetRegion(grid: grid, slots: 2)
 let left = grid.columns + 1, right = 8 * grid.columns + 13
 wet.mark(left)
