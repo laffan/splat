@@ -68,8 +68,8 @@ struct CanvasTiles {
 
     func addHalo(around tile: Int, to set: inout TileSet) {
         let x = tile % columns, y = tile / columns
-        for row in max(0, y-1)...min(rows-1, y+1) {
-            for col in max(0, x-1)...min(columns-1, x+1) {
+        for row in max(0, y - 1)...min(rows - 1, y + 1) {
+            for col in max(0, x - 1)...min(columns - 1, x + 1) {
                 set.insert(row * columns + col)
             }
         }
@@ -87,6 +87,8 @@ struct TileSet {
     private(set) var indices: [Int] = []
 
     init(capacity: Int) { membership = Array(repeating: false, count: capacity) }
+
+    func contains(_ index: Int) -> Bool { membership[index] }
 
     mutating func insert(_ index: Int) {
         guard !membership[index] else { return }
@@ -167,14 +169,19 @@ final class WetRegion {
         deposits[slot].removeAll()
     }
 
-    func beginStep(slot: Int) -> [Int] {
+    func activeTiles() -> [Int] {
         active.clear()
         for i in wet { grid.addHalo(around: i, to: &active) }
         for pending in deposits {
             for i in pending { grid.addHalo(around: i, to: &active) }
         }
         for i in fresh.indices { grid.addHalo(around: i, to: &active) }
-        submitted[slot] = active.indices
+        return active.indices
+    }
+
+    func beginStep(slot: Int) -> [Int] {
+        let tiles = activeTiles()
+        submitted[slot] = tiles
         deposits[slot] = fresh.indices
         fresh.clear()
         return active.indices

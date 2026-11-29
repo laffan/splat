@@ -37,7 +37,11 @@ check:
 $(BUILD)/media_test: media_test.cpp engine.cpp engine.h $(SHADERS)/SplatCore.h $(SHADERS)/SplatCompat.h $(SHADERS)/SplatTypes.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) media_test.cpp engine.cpp -o $@
 
-test: $(BUILD)/media_test
+$(BUILD)/stroke_test: stroke_test/main.swift ../Splat/Engine/StrokeEngine.swift ../Splat/Engine/CanvasTiles.swift | $(BUILD)
+	$(SWIFTC) -O ../Splat/Engine/StrokeEngine.swift ../Splat/Engine/CanvasTiles.swift stroke_test/main.swift -o $@
+
+test: $(BUILD)/media_test $(BUILD)/stroke_test
+	$(BUILD)/stroke_test
 	OMP_NUM_THREADS=1 $(BUILD)/media_test
 
 run: all

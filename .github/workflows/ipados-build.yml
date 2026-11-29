@@ -6,11 +6,13 @@ on:
     paths:
       - 'Splat/**'
       - 'Splat.xcodeproj/**'
+      - 'harness/metal_check/**'
       - '.github/workflows/ipados-build.yml'
   pull_request:
     paths:
       - 'Splat/**'
       - 'Splat.xcodeproj/**'
+      - 'harness/metal_check/**'
       - '.github/workflows/ipados-build.yml'
 
 permissions:
@@ -26,3 +28,5 @@ jobs:
         run: |
           xcodebuild -project Splat.xcodeproj -scheme Splat -configuration Release \
             -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
+      - name: Check the renderer offscreen
+        run: harness/metal_check/check.sh

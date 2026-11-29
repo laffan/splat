@@ -100,19 +100,17 @@ void Engine::inkDeposit(const std::vector<SplatDab>& dabs)
             float4 w4 = inkA.read(xx, y);
             float paperH = paper.read(xx, y).x;
             float water = w4.w;
-            float3 pig = w4.xyz;
-            bool touched = false;
+            float addedPigment = 0.0f;
             for (const SplatDab& d : dabs) {
                 float2 rel = x - d.pos;
                 if (dot(rel, rel) > reach * reach) continue;
-                InkDeposit dep = inkBrushDeposit(x, d, U.tool, paperH, water, U.surface, density);
-                if (dep.water > 0.0f) {
-                    water += dep.water;
-                    pig += dep.pigment;
-                    touched = true;
-                }
+                InkDeposit dep = inkBrushDeposit(x, d, U.tool, paperH, water, U.surface);
+                water += dep.water;
+                addedPigment += dep.pigment;
             }
-            if (touched) inkA.write(f4(pig, water), xx, y);
+            if (addedPigment > 0.0f || water > w4.w) {
+                inkA.write(f4(w4.xyz + density * addedPigment, water), xx, y);
+            }
         }
     }
     // grow the simulated region

@@ -10,7 +10,9 @@
 import Metal
 import MetalKit
 import QuartzCore
+#if canImport(UIKit)
 import UIKit
+#endif
 import simd
 
 /// Frozen tool parameters for one stroke.
@@ -71,12 +73,15 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var moistA: MTLTexture!
     private var moistB: MTLTexture!
     private var stain: MTLTexture!
-    private var display: MTLTexture!
+    private(set) var display: MTLTexture!
     private var brushA: MTLTexture!
     private var brushB: MTLTexture!
 
     private var grid: CanvasTiles!
     private var wet: WetRegion!
+    private var oilTiles = TileSet(capacity: 0)
+    private var blockGrid: CanvasTiles!
+    private var pendingBlocks = TileSet(capacity: 0)
     private var dirty = TileSet(capacity: 0)
     private var dabBins = DabBins(capacity: 0)
 
@@ -121,20 +126,21 @@ final class Renderer: NSObject, MTKViewDelegate {
     // Width is a multiple of 64 so all texture-to-buffer rows are 256-byte aligned.
     private let undoBlockSize = 64
     private struct UndoLevel {
-        var blocks: [Int: MTLBuffer] = [:]
+        var blocks: [MTLBuffer?]
+        var saved: [Int] = []
     }
     private var undoStack: [UndoLevel] = []
     private let maxUndo = 2
 
     // MARK: - Setup
 
-    init?(device: MTLDevice) {
-        guard let q = device.makeCommandQueue() else { return nil }
+    init?(device: MTLDevice, commandQueue: MTLCommandQueue? = nil, library: MTLLibrary? = nil) {
+        guard let q = commandQueue ?? device.makeCommandQueue() else { return nil }
         self.device = device
         self.queue = q
         super.init()
         do {
-            try buildPipelines()
+            try buildPipelines(library ?? device.makeDefaultLibrary())
         } catch {
             setupError = "Metal pipeline setup failed: \(error)"
             print(setupError!)
@@ -144,8 +150,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
     }
 
-    private func buildPipelines() throws {
-        guard let lib = device.makeDefaultLibrary() else {
+    private func buildPipelines(_ library: MTLLibrary?) throws {
+        guard let lib = library else {
             throw NSError(domain: "Splat", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "default.metallib not found"])
         }
@@ -174,10 +180,12 @@ final class Renderer: NSObject, MTKViewDelegate {
         if canvasWidth > 0 { return true }
         var w = Int(view.drawableSize.width)
         var h = Int(view.drawableSize.height)
+        #if canImport(UIKit)
         if let screen = view.window?.windowScene?.screen {
             w = Int(screen.nativeBounds.width)
             h = Int(screen.nativeBounds.height)
         }
+        #endif
         guard w > 0, h > 0 else { return false }
         // Landscape canvas the size of the physical display.
         canvasWidth = max(w, h)
@@ -215,11 +223,14 @@ final class Renderer: NSObject, MTKViewDelegate {
         grid = CanvasTiles(width: w, height: h, side: Int(SPLAT_TILE_SIZE))
         let n = grid.count
         wet = WetRegion(grid: grid, slots: Self.frameSlots)
+        oilTiles = TileSet(capacity: n)
+        blockGrid = CanvasTiles(width: w, height: h, side: undoBlockSize)
+        pendingBlocks = TileSet(capacity: blockGrid.count)
         dirty = TileSet(capacity: n)
         dabBins = DabBins(capacity: n)
         for _ in 0..<Self.frameSlots {
             simListBuffers.append(device.makeBuffer(length: n * 4, options: .storageModeShared)!)
-            compositeListBuffers.append(device.makeBuffer(length: n * 4, options: .storageModeShared)!)
+            compositeListBuffers.append(device.makeBuffer(length: n * 8, options: .storageModeShared)!)
             wetFlagBuffers.append(device.makeBuffer(length: n, options: .storageModeShared)!)
         }
     }
@@ -245,9 +256,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         strokes.begin(s, config: BrushConfig(kind: tool.kind, radius: tool.radius, load: tool.load))
     }
 
-    func strokeMoved(_ samples: [StylusSample]) {
-        for s in samples { strokes.add(s) }
-    }
+    func strokeMoved(_ s: StylusSample) { strokes.add(s) }
 
     func strokeEnded(_ s: StylusSample?) {
         strokes.end(s)
@@ -286,11 +295,14 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
 
     func draw(in view: MTKView) {
+        draw(in: view, at: CACurrentMediaTime())
+    }
+
+    func draw(in view: MTKView, at now: Double) {
         guard setupError == nil else { return }
         if drawableSize == .zero { drawableSize = view.drawableSize }
         guard ensureCanvas(for: view) else { return }
 
-        let now = CACurrentMediaTime()
         strokes.tick(now: now)
         let simDue = simulationDue(at: now)
         guard !edits.isEmpty || strokes.hasPendingDabs || needsPresent || needsFullComposite ||
@@ -325,45 +337,44 @@ final class Renderer: NSObject, MTKViewDelegate {
                 undoStack.removeAll()
                 encodeClear(encoder())
                 wet.reset()
+                oilTiles.clear()
                 lastSimTime = nil
                 needsFullComposite = true
             case .dry:
-                openUndoLevel()
-                saveBlocks(nil, cb: cb, compute: &compute)
-                encodeDryAll(encoder())
+                // Dry writes only possible wet oil/ink (including fibre
+                // moisture). Snapshot and bake the same domain.
+                for tile in wet.activeTiles() { oilTiles.insert(tile) }
+                let tiles = oilTiles.indices
+                if !tiles.isEmpty {
+                    openUndoLevel()
+                    markBlocks(for: tiles)
+                    saveBlocks(cb: cb, compute: &compute)
+                    encodeDryAll(encoder(), tiles: tiles)
+                    for tile in tiles { grid.addHalo(around: tile, to: &dirty) }
+                }
                 wet.reset()
+                oilTiles.clear()
                 lastSimTime = nil
-                needsFullComposite = true
             case .stroke(let segment):
                 if segment.begins { openUndoLevel() }
-                var blocks = Set<Int>()
+                pendingBlocks.clear()
                 for d in segment.dabs {
                     let r = grid.contact(d, kind: segment.tool.kind, radius: segment.tool.radius)
-                    if !r.isEmpty {
-                        for y in r.y0 / undoBlockSize...(r.y1 - 1) / undoBlockSize {
-                            for x in r.x0 / undoBlockSize...(r.x1 - 1) / undoBlockSize {
-                                blocks.insert(y * blocksAcross + x)
-                            }
-                        }
-                    }
+                    blockGrid.forEachTile(r) { pendingBlocks.insert($0) }
                 }
-                saveBlocks(blocks, cb: cb, compute: &compute)
+                saveBlocks(cb: cb, compute: &compute)
                 encodeSegment(segment, enc: encoder())
             }
         }
         edits.removeAll(keepingCapacity: true)
 
+        var simulated: [Int] = []
         if wet.hasWater {
             if let previous = lastSimTime, simulationDue(at: now) {
-                let active = wet.beginStep(slot: fi)
-                let blocks = Set(active.map { tile in
-                    let x = (tile % grid.columns) * grid.side / undoBlockSize
-                    let y = (tile / grid.columns) * grid.side / undoBlockSize
-                    return y * blocksAcross + x
-                })
-                saveBlocks(blocks, cb: cb, compute: &compute)
-                encodeInkSim(encoder(), slot: fi, tiles: active, elapsed: now - previous)
-                for tile in active { dirty.insert(tile) }
+                simulated = wet.beginStep(slot: fi)
+                markBlocks(for: simulated)
+                saveBlocks(cb: cb, compute: &compute)
+                encodeInkSim(encoder(), slot: fi, tiles: simulated, elapsed: now - previous)
                 lastSimTime = now
             } else if lastSimTime == nil {
                 // Show the fresh deposit immediately. Start its clock at lift
@@ -374,15 +385,14 @@ final class Renderer: NSObject, MTKViewDelegate {
             lastSimTime = nil
         }
 
-        if needsFullComposite || !dirty.indices.isEmpty {
-            encodeComposite(encoder(), slot: fi, full: needsFullComposite)
+        if needsFullComposite || !dirty.indices.isEmpty || !simulated.isEmpty {
+            encodeComposite(encoder(), slot: fi, full: needsFullComposite, simulated: simulated)
             needsFullComposite = false
             needsPresent = true
         }
         compute?.endEncoding()
 
-        // 6. Present if anything changed on screen (kept pending until a
-        //    drawable is actually available).
+        // Present when dirty. Retry on the next refresh if the drawable is unavailable.
         if needsPresent {
             if let rpd = view.currentRenderPassDescriptor, let drawable = view.currentDrawable,
                let pipe = displayPipeline,
@@ -409,7 +419,6 @@ final class Renderer: NSObject, MTKViewDelegate {
         var u = SplatUniforms()
         u.canvasSize = SIMD2<Int32>(Int32(canvasWidth), Int32(canvasHeight))
         u.surfaceKind = Int32(surface.rawValue)
-        u.time = Float(CACurrentMediaTime().truncatingRemainder(dividingBy: 10000))
         u.dt = 1.0 / 120.0
         u.pxPerMM = 264.0 / 25.4
         u.seed = 0
@@ -460,7 +469,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         dispatchRect(enc, "k_paperInit", width: canvasWidth, height: canvasHeight)
     }
 
-    private func encodeDryAll(_ enc: MTLComputeCommandEncoder) {
+    private func encodeDryAll(_ enc: MTLComputeCommandEncoder, tiles: [Int]) {
         setUniforms(enc, uniforms())
         enc.setTexture(base, index: Int(TEX_BASE))
         enc.setTexture(surf, index: Int(TEX_SURF))
@@ -470,7 +479,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         enc.setTexture(moistA, index: Int(TEX_MOIST_IN))
         enc.setTexture(moistB, index: Int(TEX_MOIST_OUT))
         enc.setTexture(stain, index: Int(TEX_STAIN))
-        dispatchRect(enc, "k_dryAll", width: canvasWidth, height: canvasHeight)
+        upload(tiles.map { grid.packed($0) }, to: enc, index: Int(BUF_TILES))
+        dispatchTiles(enc, "k_dryAll", count: tiles.count)
     }
 
     // MARK: - Tools
@@ -529,6 +539,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 dispatchRect(enc, "k_oilBrush", width: Int(SPLAT_BRUSH_RES), height: Int(SPLAT_BRUSH_RES))
                 if !r.isEmpty {
                     dispatchRect(enc, "k_oilCanvas", width: r.width, height: r.height)
+                    grid.forEachTile(r) { oilTiles.insert($0) }
                     grid.forEachTile(r, margin: 1) { dirty.insert($0) }
                 }
                 let t = brushA
@@ -570,21 +581,23 @@ final class Renderer: NSObject, MTKViewDelegate {
                 if isInk { wet.mark(tile) }
             }
             guard !bins.isEmpty else { continue }
-            dabs.withUnsafeBytes {
-                enc.setBytes($0.baseAddress!, length: $0.count, index: Int(BUF_DABS))
-            }
-            bins.withUnsafeBytes { bytes in
-                if bytes.count <= 4096 {
-                    enc.setBytes(bytes.baseAddress!, length: bytes.count, index: Int(BUF_TILES))
-                } else {
-                    // Large sweeps can cross more tiles than setBytes allows.
-                    // The command buffer retains this upload until completion.
-                    let buffer = device.makeBuffer(length: bytes.count, options: .storageModeShared)!
-                    buffer.contents().copyMemory(from: bytes.baseAddress!, byteCount: bytes.count)
-                    enc.setBuffer(buffer, offset: 0, index: Int(BUF_TILES))
-                }
-            }
+            upload(dabs, to: enc, index: Int(BUF_DABS))
+            upload(bins, to: enc, index: Int(BUF_TILES))
             dispatchTiles(enc, isInk ? "k_inkDeposit" : "k_pencil", count: bins.count)
+        }
+    }
+
+    // Small arguments are copied into the encoder. A long sweep or a
+    // canvas-wide Dry can exceed Metal's 4 KiB inline argument limit.
+    private func upload<T>(_ values: [T], to enc: MTLComputeCommandEncoder, index: Int) {
+        values.withUnsafeBytes { bytes in
+            if bytes.count <= 4096 {
+                enc.setBytes(bytes.baseAddress!, length: bytes.count, index: index)
+            } else {
+                let buffer = device.makeBuffer(length: bytes.count, options: .storageModeShared)!
+                buffer.contents().copyMemory(from: bytes.baseAddress!, byteCount: bytes.count)
+                enc.setBuffer(buffer, offset: 0, index: index)
+            }
         }
     }
 
@@ -605,14 +618,15 @@ final class Renderer: NSObject, MTKViewDelegate {
         var u = uniforms()
         u.tileCount = Int32(count)
         u.dt = step.dt
-        setUniforms(enc, u)
         enc.setBuffer(simListBuffers[fi], offset: 0, index: Int(BUF_TILES))
         enc.setBuffer(wetFlagBuffers[fi], offset: 0, index: Int(BUF_WET_FLAGS))
         enc.setTexture(paper, index: Int(TEX_PAPER))
         enc.setTexture(surf, index: Int(TEX_SURF))
         enc.setTexture(oil, index: Int(TEX_OIL))
         enc.setTexture(stain, index: Int(TEX_STAIN))
-        for _ in 0..<step.count {
+        for pass in 0..<step.count {
+            u.flags = pass
+            setUniforms(enc, u)
             enc.setTexture(inkA, index: Int(TEX_INK_IN))
             enc.setTexture(inkB, index: Int(TEX_INK_OUT))
             enc.setTexture(moistA, index: Int(TEX_MOIST_IN))
@@ -625,14 +639,25 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     // MARK: - Composite
 
-    private func encodeComposite(_ enc: MTLComputeCommandEncoder, slot fi: Int, full: Bool) {
-        let list = compositeListBuffers[fi].contents().assumingMemoryBound(to: UInt32.self)
-        let count = full ? grid.count : dirty.indices.count
-        for i in 0..<count { list[i] = grid.packed(full ? i : dirty.indices[i]) }
+    private func encodeComposite(_ enc: MTLComputeCommandEncoder, slot fi: Int, full: Bool, simulated: [Int]) {
+        let list = compositeListBuffers[fi].contents().assumingMemoryBound(to: SIMD2<UInt32>.self)
+        var count = full ? grid.count : dirty.indices.count
+        for i in 0..<count {
+            list[i] = SIMD2(grid.packed(full ? i : dirty.indices[i]), 0)
+        }
+        if !full {
+            for (i, tile) in simulated.enumerated() where !dirty.contains(tile) {
+                // A dry halo tile can skip compositing once the solver has
+                // checked it. Direct edits always composite unconditionally.
+                list[count] = SIMD2(grid.packed(tile), UInt32(i + 1))
+                count += 1
+            }
+        }
         var u = uniforms()
         u.tileCount = Int32(count)
         setUniforms(enc, u)
         enc.setBuffer(compositeListBuffers[fi], offset: 0, index: Int(BUF_TILES))
+        enc.setBuffer(wetFlagBuffers[fi], offset: 0, index: Int(BUF_WET_FLAGS))
         enc.setTexture(paper, index: Int(TEX_PAPER))
         enc.setTexture(base, index: Int(TEX_BASE))
         enc.setTexture(surf, index: Int(TEX_SURF))
@@ -651,22 +676,26 @@ final class Renderer: NSObject, MTKViewDelegate {
         [(base, 8), (surf, 8), (oil, 8), (inkA, 16), (moistA, 4), (stain, 16)]
     }
 
-    private var blocksAcross: Int { (canvasWidth + undoBlockSize - 1) / undoBlockSize }
-    private var blocksDown: Int { (canvasHeight + undoBlockSize - 1) / undoBlockSize }
+    private func markBlocks(for tiles: [Int]) {
+        pendingBlocks.clear()
+        let ratio = undoBlockSize / grid.side
+        for i in tiles {
+            let x = (i % grid.columns) / ratio, y = (i / grid.columns) / ratio
+            pendingBlocks.insert(y * blockGrid.columns + x)
+        }
+    }
 
     private func openUndoLevel() {
         if undoStack.count >= maxUndo { undoStack.removeFirst() }
-        undoStack.append(UndoLevel())
+        undoStack.append(UndoLevel(blocks: Array(repeating: nil, count: blockGrid.count)))
     }
 
-    /// A nil set selects the whole canvas for the explicit Dry command.
-    private func saveBlocks(_ blocks: Set<Int>?, cb: MTLCommandBuffer, compute: inout MTLComputeCommandEncoder?) {
+    private func saveBlocks(cb: MTLCommandBuffer, compute: inout MTLComputeCommandEncoder?) {
         guard !undoStack.isEmpty else { return }
         let level = undoStack.count - 1
         var blit: MTLBlitCommandEncoder?
         let layers = undoLayers
-        func save(_ block: Int) {
-            guard undoStack[level].blocks[block] == nil else { return }
+        for block in pendingBlocks.indices where undoStack[level].blocks[block] == nil {
             if blit == nil {
                 compute?.endEncoding()
                 compute = nil
@@ -674,21 +703,21 @@ final class Renderer: NSObject, MTKViewDelegate {
             }
             let size = blockRegion(block).size
             let bytes = layers.reduce(0) { $0 + $1.bytes } * undoBlockSize * size.height
-            let buffer = device.makeBuffer(length: bytes, options: .storageModePrivate)!
+            guard let buffer = device.makeBuffer(length: bytes, options: .storageModePrivate) else {
+                // An incomplete snapshot cannot be restored safely.
+                undoStack.removeAll()
+                break
+            }
+            undoStack[level].saved.append(block)
             undoStack[level].blocks[block] = buffer
             transferBlock(block, buffer: buffer, layers: layers, blit: blit!, restore: false)
-        }
-        if let blocks = blocks {
-            for block in blocks { save(block) }
-        } else {
-            for block in 0..<(blocksAcross * blocksDown) { save(block) }
         }
         blit?.endEncoding()
     }
 
     private func blockRegion(_ block: Int) -> (origin: MTLOrigin, size: MTLSize) {
-        let x = (block % blocksAcross) * undoBlockSize
-        let y = (block / blocksAcross) * undoBlockSize
+        let x = (block % blockGrid.columns) * undoBlockSize
+        let y = (block / blockGrid.columns) * undoBlockSize
         return (MTLOrigin(x: x, y: y, z: 0),
                 MTLSize(width: min(undoBlockSize, canvasWidth - x),
                         height: min(undoBlockSize, canvasHeight - y), depth: 1))
@@ -718,18 +747,16 @@ final class Renderer: NSObject, MTKViewDelegate {
         guard let level = undoStack.popLast() else { return }
         let layers = undoLayers
         let blit = cb.makeBlitCommandEncoder()!
-        let tilesPerBlock = undoBlockSize / grid.side
-        for (block, buffer) in level.blocks {
-            transferBlock(block, buffer: buffer, layers: layers, blit: blit, restore: true)
-            // Recompute every restored texel into the other ping-pong copy
-            // before it can become authoritative again.
-            let tx = (block % blocksAcross) * tilesPerBlock
-            let ty = (block / blocksAcross) * tilesPerBlock
-            for y in ty..<min(grid.rows, ty + tilesPerBlock) {
-                for x in tx..<min(grid.columns, tx + tilesPerBlock) { wet.mark(y * grid.columns + x) }
-            }
+        for block in level.saved {
+            transferBlock(block, buffer: level.blocks[block]!, layers: layers, blit: blit, restore: true)
+            // Restored blocks may contain wet oil or an earlier ink state.
+            // Seed them until fresh feedback arrives and repaint the lighting halo.
+            let region = blockRegion(block)
+            let rect = PixelRect(x0: region.origin.x, y0: region.origin.y,
+                                 x1: region.origin.x + region.size.width, y1: region.origin.y + region.size.height)
+            grid.forEachTile(rect) { wet.mark($0); oilTiles.insert($0) }
+            grid.forEachTile(rect, margin: 1) { dirty.insert($0) }
         }
         blit.endEncoding()
-        needsFullComposite = true
     }
 }

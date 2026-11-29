@@ -81,6 +81,7 @@ public final class StrokeEngine {
     private var carry: Float = 0            // arc length since the last dab
     private var reservoir: Float = 1
     private var smoothPressure: Float = 0
+    private var restingPressure: Float = 0
     private var smoothSpeed: Float = 0
     private var direction = SIMD2<Float>(1, 0)
     private var hasDirection = false
@@ -123,6 +124,7 @@ public final class StrokeEngine {
         carry = 0
         reservoir = config.kind == .oil ? config.load : 1
         smoothPressure = StrokeEngine.pressureCurve(s.force)
+        restingPressure = smoothPressure
         smoothSpeed = 0
         hasDirection = false
         direction = SIMD2<Float>(1, 0)
@@ -160,10 +162,13 @@ public final class StrokeEngine {
         flushTail()
         // Carry is the distance from the last regularly spaced dab to lift.
         // Finish broad strokes at the actual tip using only that remainder.
-        if config.kind != .oil, carry > 0.05, let last = points.last {
-            updateDirection(towards: last.position)
-            emitDab(at: last, pressure: smoothPressure,
-                    dt: Float(max(last.timestamp - lastDabTime, 0)), ds: carry)
+        if config.kind != .oil, let last = points.last {
+            let elapsed = max(last.timestamp - lastDabTime, 0)
+            let held = config.kind == .ink && elapsed > 0 && last.timestamp - lastMotionTime >= 0.012
+            if carry > 0.05 || held {
+                updateDirection(towards: last.position)
+                emitDab(at: last, pressure: smoothPressure, dt: Float(min(elapsed, 1.0 / 15.0)), ds: carry)
+            }
         }
         isActive = false
         points.removeAll()
@@ -274,9 +279,17 @@ public final class StrokeEngine {
         smoothSpeed += (segSpeed - smoothSpeed) * speedBlend
 
         if chord < 1e-5 {
+            // Pressing the point into the sheet can make a dot. Only newly
+            // reached pressure compresses more tooth while it stays there.
+            if config.kind == .pencil && endP > restingPressure {
+                let imprint = 2 * config.radius * (endP - restingPressure)
+                emitDab(at: p2, pressure: endP, dt: Float(dtSeg), ds: imprint)
+                restingPressure = endP
+            }
             smoothPressure = endP
             return
         }
+        restingPressure = endP
 
         // Hermite form of the centripetal Catmull-Rom segment. Compute
         // its tangents once per input sample. Straight, evenly sampled

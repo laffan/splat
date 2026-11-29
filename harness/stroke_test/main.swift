@@ -1,0 +1,119 @@
+// Drive the actual input resampler, tile membership and delayed wet feedback.
+import Foundation
+
+func require(_ condition: @autoclosure () -> Bool, _ message: String) {
+    if !condition() { fatalError(message) }
+}
+
+func sample(_ x: Float, _ y: Float, _ time: Double, force: Float = 0.35) -> StylusSample {
+    StylusSample(position: SIMD2(x, y), force: force, altitude: 1.4,
+                 azimuth: SIMD2(1, 0), timestamp: time)
+}
+
+let ink = BrushConfig(kind: .ink, radius: 14, load: 1)
+let engine = StrokeEngine()
+engine.begin(sample(20, 30, 0, force: 0), config: ink)
+let first = engine.drainDabs()
+require(first.count == 1 && first[0].pressure == 0, "touchdown preserves zero pressure")
+for i in 1...24 {
+    engine.add(sample(20 + Float(i), 30, Double(i) / 240))
+    if i.isMultiple(of: 2) { engine.tick(now: Double(i) / 240) }
+}
+engine.tick(now: 0.15)
+let pool = engine.drainDabs().last!
+require(pool.pos == SIMD2(44, 30), "pool at the latest tip")
+engine.tick(now: 0.175)
+let dwell = engine.drainDabs()
+require(dwell.count == 1 && dwell[0].ds == 0 && abs(dwell[0].dt - 0.025) < 1e-5, "dwell counted once")
+engine.add(sample(45, 30, 0.18))
+engine.end(sample(45.6, 30, 0.184))
+let tail = engine.drainDabs()
+require(tail.last?.pos == SIMD2(45.6, 30), "stroke finishes at lift")
+require(abs(tail.reduce(0) { $0 + $1.dt } - 0.009) < 1e-5, "resuming does not redeposit time spent paused")
+
+// A wide ink belly can travel for several refreshes within a single nominal
+// spacing. It must follow real motion without emitting stationary pool dabs.
+engine.begin(sample(10, 20, 0), config: BrushConfig(kind: .ink, radius: 80, load: 1))
+_ = engine.drainDabs()
+for i in 1...120 {
+    engine.add(sample(10 + Float(i) * 0.08, 20, Double(i) / 240))
+    if i.isMultiple(of: 2) { engine.tick(now: Double(i) / 240) }
+}
+let slow = engine.drainDabs()
+require(!slow.isEmpty && slow.allSatisfy { $0.ds > 0 && $0.pos.x > 10 }, "slow drag stays under the tip")
+
+// Compare candidate pixel/dab tests on an identical native-resolution input
+// burst. Count the legacy bounding rectangle and the actual tile bit masks.
+let grid = CanvasTiles(width: 2732, height: 2048, side: 16)
+var bins = DabBins(capacity: grid.count)
+func compareBinning(_ dabs: [Dab]) {
+    var rectangleTests = 0, tileTests = 0
+    let oldReach = ink.radius * 1.5 + 3
+    for start in stride(from: 0, to: dabs.count, by: 512) {
+        let group = dabs[start..<min(start + 512, dabs.count)]
+        let x0 = max(0, Int(floor(group.map { $0.pos.x }.min()! - oldReach)))
+        let y0 = max(0, Int(floor(group.map { $0.pos.y }.min()! - oldReach)))
+        let x1 = min(grid.width, Int(ceil(group.map { $0.pos.x }.max()! + oldReach)) + 1)
+        let y1 = min(grid.height, Int(ceil(group.map { $0.pos.y }.max()! + oldReach)) + 1)
+        rectangleTests += group.count * (x1 - x0) * (y1 - y0)
+    }
+    for start in stride(from: 0, to: dabs.count, by: UInt32.bitWidth) {
+        let group = dabs[start..<min(start + UInt32.bitWidth, dabs.count)]
+        var seen = Array(repeating: 0, count: group.count)
+        for (bit, d) in group.enumerated() {
+            grid.forEachTile(grid.contact(d, kind: .ink, radius: ink.radius)) {
+                bins.insert(tile: $0, bit: UInt32(1) << bit)
+            }
+        }
+        bins.drain { tile, mask in
+            var bits = mask
+            let width = min(grid.side, grid.width - tile % grid.columns * grid.side)
+            let height = min(grid.side, grid.height - tile / grid.columns * grid.side)
+            tileTests += width * height * bits.nonzeroBitCount
+            while bits != 0 {
+                seen[bits.trailingZeroBitCount] += 1
+                bits &= bits - 1
+            }
+        }
+        require(seen.allSatisfy { $0 > 0 }, "every in-bounds dab survives batching")
+    }
+    print("Ink burst: \(dabs.count) dabs, \(rectangleTests) rectangle vs \(tileTests) tile candidate tests")
+    require(tileTests < rectangleTests / 2, "binning bounds the cost of a diagonal burst")
+}
+
+engine.begin(sample(120, 120, 0), config: ink)
+for i in 1...8 { engine.add(sample(120 + Float(i) * 18, 120 + Float(i) * 12, Double(i) / 240)) }
+engine.end(nil)
+compareBinning(engine.drainDabs())
+
+engine.begin(sample(10, 10, 0, force: 0.01), config: ink)
+for i in 1...12 {
+    engine.add(sample(i.isMultiple(of: 2) ? 10 : 2450, Float(40 + i * 20), Double(i) / 240, force: 0.01))
+}
+engine.end(nil)
+let burst = engine.drainDabs()
+require(burst.count > 4096 && burst.last?.pos == SIMD2(10, 280), "queued burst reaches final sample")
+compareBinning(burst)
+
+// Render-only frames can reuse a slot between two fluid steps. Stale feedback
+// must never expire ink deposited after that step. Reset must reject old flags.
+let wet = WetRegion(grid: grid, slots: 2)
+let left = grid.columns + 1, right = 8 * grid.columns + 13
+wet.mark(left)
+let submitted = wet.beginStep(slot: 0)
+require(submitted.count == 9 && submitted.contains(left), "one ring of active neighbours")
+wet.mark(right)
+var flags = Array(repeating: UInt8(0), count: submitted.count)
+flags.withUnsafeBufferPointer { wet.collect(slot: 1, flags: $0.baseAddress!) }
+require(wet.activeTiles().contains(left) && wet.activeTiles().contains(right), "display-only frames preserve seeds")
+flags.withUnsafeBufferPointer { wet.collect(slot: 0, flags: $0.baseAddress!) }
+require(!wet.activeTiles().contains(left) && wet.activeTiles().contains(right), "dry readback retires only older seeds")
+let submittedRight = wet.beginStep(slot: 1)
+flags[submittedRight.firstIndex(of: right)!] = 1
+flags.withUnsafeBufferPointer { wet.collect(slot: 1, flags: $0.baseAddress!) }
+require(wet.hasWater && wet.activeTiles().contains(right), "wet tiles survive readback")
+_ = wet.beginStep(slot: 0)
+wet.reset()
+flags.withUnsafeBufferPointer { wet.collect(slot: 0, flags: $0.baseAddress!) }
+require(!wet.hasWater && !wet.awaitingFeedback, "clear discards older feedback")
+print("Stroke and tile checks passed")

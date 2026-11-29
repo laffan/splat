@@ -436,18 +436,18 @@ SPL_INLINE float inkWaterMultiplier(float wash) { return 0.52f + 2.65f * wash; }
 SPL_INLINE float inkPigmentLoad(float wash) { return 0.075f + 0.925f * sq(1.0f - wash); }
 
 struct InkDeposit {
-    float  water;
-    float3 pigment;
+    float water;
+    float pigment;  // stock ink transferred at this brush colour
 };
 
 // Water and pigment a single ink-brush dab adds at canvas point x.
 // `existing` is the water already there; a soaked spot takes less.
 SPL_INLINE InkDeposit inkBrushDeposit(float2 x, SplatDab d, SplatToolParams T,
-                                      float paperH, float existing, SplatSurfaceParams S, float3 density)
+                                      float paperH, float existing, SplatSurfaceParams S)
 {
     InkDeposit out;
     out.water = 0.0f;
-    out.pigment = float3(0.0f);
+    out.pigment = 0.0f;
 
     float p = saturate(d.pressure);
     float wash = saturate(T.water);
@@ -481,14 +481,16 @@ SPL_INLINE InkDeposit inkBrushDeposit(float2 x, SplatDab d, SplatToolParams T,
     float travel = 0.62f * min(d.ds / r, 1.0f);
     float dwell = (7.0f + 23.0f * p) * d.dt;
     float room = saturate(1.0f - existing / (INK_HCAP * (0.48f + wash)));
-    float transfer = (travel + dwell) * charge * prof * mask * room;
+    float transfer = (travel + dwell) * charge * prof * mask;
     // Water comes from the belly and fills hollows. Some stock ink stays
     // concentrated along the bristle bundles as fresh water runs past it.
     float hollow = S.tooth * (0.5f - paperH);
     float belly = 1.0f + wash * (0.25f * hollow - 0.28f * along);
     float pigment = inkPigmentLoad(wash) * (1.0f + wash * (0.64f * (bundle - 0.5f) + 0.24f * along));
-    out.water = transfer * inkWaterMultiplier(wash) * belly;
-    out.pigment = density * (transfer * pigment);
+    out.water = transfer * inkWaterMultiplier(wash) * belly * room;
+    // A full pool resists additional volume. Loaded hairs can still release
+    // concentrated pigment directly into that water without raising the bead.
+    out.pigment = transfer * pigment * mix(0.65f, 1.0f, room);
     return out;
 }
 
@@ -541,7 +543,12 @@ SPL_INLINE InkFlux inkPairFlux(InkCell a, InkCell b, SplatSurfaceParams S, float
     f.p = donor.p * fraction;
 
     if (a.h > INK_HWET && b.h > INK_HWET) {
-        float exchange = min(0.045f, 2.5f * dt) * min(a.h, b.h);
+        // In a deep connected wash dye can disperse even when the free
+        // surface is level. Reserve the exported film fraction first.
+        float depth = min(a.h, b.h);
+        float dispersion = 1.2f + 12.3f * depth / (0.40f + depth);
+        float budget = min((13.5f - abs(rate)) * dt, 0.24f - abs(fraction));
+        float exchange = min(dispersion * dt, budget) * depth;
         f.p += exchange * (a.p / a.h - b.p / b.h);
     }
     return f;

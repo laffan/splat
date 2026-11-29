@@ -1,0 +1,97 @@
+// Exercise command ordering, sparse snapshots and ping-pong textures through
+// the same Renderer used on iPad. Compare the composited RGBA pixels exactly.
+import AppKit
+import MetalKit
+
+guard let device = MTLCreateSystemDefaultDevice(), device.readWriteTextureSupport == .tier2 else {
+    print("Offscreen renderer execution skipped: this host has no tier-2 Metal device.")
+    exit(0)
+}
+let queue = device.makeCommandQueue()!
+let library = try device.makeLibrary(URL: URL(fileURLWithPath: CommandLine.arguments[1]))
+let renderer = Renderer(device: device, commandQueue: queue, library: library)!
+precondition(renderer.setupError == nil, renderer.setupError ?? "")
+let view = MTKView(frame: .zero, device: device)
+view.isPaused = true
+view.autoResizeDrawable = false
+let width = 151, height = 77  // partial 16px tiles and partial 64px undo blocks
+view.drawableSize = CGSize(width: width, height: height)
+let rowBytes = (width * 4 + 255) / 256 * 256
+let pixels = device.makeBuffer(length: rowBytes * height, options: .storageModeShared)!
+var clock = 1000.0
+
+func image(after seconds: Double = 0) -> [UInt8] {
+    clock += seconds
+    renderer.draw(in: view, at: clock)
+    let cb = queue.makeCommandBuffer()!
+    let blit = cb.makeBlitCommandEncoder()!
+    blit.copy(from: renderer.display, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(),
+              sourceSize: MTLSize(width: width, height: height, depth: 1), to: pixels, destinationOffset: 0,
+              destinationBytesPerRow: rowBytes, destinationBytesPerImage: rowBytes * height)
+    blit.endEncoding()
+    cb.commit()
+    cb.waitUntilCompleted()
+    precondition(cb.status == .completed, "Metal readback failed")
+    let p = pixels.contents().assumingMemoryBound(to: UInt8.self)
+    var data: [UInt8] = []
+    for y in 0..<height { data += UnsafeBufferPointer(start: p + y * rowBytes, count: width * 4) }
+    return data
+}
+
+func stroke(_ tool: ToolKind, _ a: SIMD2<Float>, _ b: SIMD2<Float>) {
+    renderer.tool = ToolState(kind: tool, radius: tool == .pencil ? 5 : 9, load: 1,
+                              water: 0.8, color: SIMD3(0.02, 0.08, 0.25))
+    func point(_ i: Int) -> StylusSample {
+        StylusSample(position: a + (b - a) * Float(i) / 24, force: 0.45, altitude: 1.4,
+                     azimuth: SIMD2(1, 0), timestamp: clock - Double(24 - i) / 240)
+    }
+    renderer.strokeBegan(point(0))
+    for i in 1..<24 { renderer.strokeMoved(point(i)) }
+    renderer.strokeEnded(point(24))
+}
+
+func first() { stroke(.pencil, SIMD2(12, 6), SIMD2(105, 54)) }
+func second() { stroke(.pencil, SIMD2(115, 4), SIMD2(10, 71)) }
+
+let paper = image()
+first()
+let a = image()
+precondition(a != paper, "first stroke produced no mark")
+renderer.clear()
+first()
+second()
+let both = image()
+precondition(both != a && both != paper)
+renderer.undo()
+precondition(image() == a, "undo B failed to preserve A from the same frame")
+renderer.undo()
+precondition(image() == paper, "second undo failed to restore paper")
+
+stroke(.ink, SIMD2(22, 33), SIMD2(149, 60))
+let atLift = image()
+let wet = image(after: 1.0 / 60)
+precondition(wet != atLift, "wet stroke did not move after lift")
+second()
+_ = image()
+for _ in 0..<5 { _ = image(after: 1.0 / 60) }
+renderer.undo()
+precondition(image() == wet, "undo lost wet ink or its dry stain")
+
+stroke(.oil, SIMD2(140, 42), SIMD2(73, 55))
+let mixed = image()
+renderer.dryAll()
+precondition(image() != mixed, "Dry failed to bake mixed wet media")
+renderer.undo()
+precondition(image() == mixed, "undo Dry failed to restore mixed media")
+renderer.undo()
+precondition(image() == wet, "undo oil failed to restore the underlying wash")
+
+renderer.setSurface(.graph)
+let graph = image()
+precondition(graph != paper && graph != wet)
+first()
+renderer.clear()
+precondition(image() == graph, "clear must follow queued drawing")
+renderer.undo()
+precondition(image(after: 1.0 / 30) == graph, "stale feedback revived a cleared stroke")
+print("Offscreen renderer passed on \(device.name): same-frame strokes, two undos, drying wet ink and oil, surface reset.")

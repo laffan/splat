@@ -57,7 +57,9 @@ final class CanvasView: MTKView {
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard activeTouch == nil, let t = touches.first(where: { accepts($0) }) else { return }
         activeTouch = t
-        renderer?.strokeBegan(sample(t))
+        let all = event?.coalescedTouches(for: t) ?? [t]
+        renderer?.strokeBegan(sample(all.first ?? t))
+        for touch in all.dropFirst() { renderer?.strokeMoved(sample(touch)) }
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -65,15 +67,13 @@ final class CanvasView: MTKView {
         // Apple Pencil reports at 240 Hz; UIKit batches the extra samples
         // into coalesced touches delivered with each 120 Hz event.
         let all = event?.coalescedTouches(for: t) ?? [t]
-        renderer?.strokeMoved(all.map { sample($0) })
+        for touch in all { renderer?.strokeMoved(sample(touch)) }
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let t = activeTouch, touches.contains(t) else { return }
         let all = event?.coalescedTouches(for: t) ?? [t]
-        if all.count > 1 {
-            renderer?.strokeMoved(all.dropLast().map { sample($0) })
-        }
+        for touch in all.dropLast() { renderer?.strokeMoved(sample(touch)) }
         renderer?.strokeEnded(sample(t))
         activeTouch = nil
     }

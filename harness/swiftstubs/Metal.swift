@@ -1,7 +1,7 @@
 // Type-checking stub of the subset of Metal used by the app. Not runnable.
 import Foundation
 public struct MTLSize { public var width, height, depth: Int; public init(width: Int, height: Int, depth: Int) { self.width = width; self.height = height; self.depth = depth } }
-public struct MTLOrigin { public init() {}; public init(x: Int, y: Int, z: Int) {} }
+public struct MTLOrigin { public var x, y, z: Int; public init(x: Int = 0, y: Int = 0, z: Int = 0) { self.x = x; self.y = y; self.z = z } }
 public struct MTLClearColor { public init(red: Double, green: Double, blue: Double, alpha: Double) {} }
 public enum MTLPixelFormat: UInt { case invalid, rgba16Float, rgba32Float, r32Float, rgba8Unorm, bgra8Unorm }
 public enum MTLStorageMode: UInt { case shared, managed, `private`, memoryless }

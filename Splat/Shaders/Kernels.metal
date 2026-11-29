@@ -125,19 +125,17 @@ kernel void k_inkDeposit(constant SplatUniforms& U                [[buffer(BUF_U
     float4 wet = ink.read(c);
     float paperH = paper.read(c).x;
     float water = wet.w;
-    float3 pig = wet.xyz;
-    bool touched = false;
-    float3 density = splat::inkDensity(U.tool.color.xyz);
+    float addedPigment = 0.0f;
     for (uint mask = bin.y; mask != 0; mask &= mask - 1u) {
         SplatDab d = dabs[ctz(mask)];
-        splat::InkDeposit dep = splat::inkBrushDeposit(x, d, U.tool, paperH, water, U.surface, density);
-        if (dep.water > 0.0f) {
-            water += dep.water;
-            pig += dep.pigment;
-            touched = true;
-        }
+        splat::InkDeposit dep = splat::inkBrushDeposit(x, d, U.tool, paperH, water, U.surface);
+        water += dep.water;
+        addedPigment += dep.pigment;
     }
-    if (touched) ink.write(splat::f4(pig, water), c);
+    if (addedPigment > 0.0f || water > wet.w) {
+        float3 pigment = wet.xyz + splat::inkDensity(U.tool.color.xyz) * addedPigment;
+        ink.write(splat::f4(pigment, water), c);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -189,13 +187,17 @@ kernel void k_inkSim(constant SplatUniforms& U                   [[buffer(BUF_UN
             float4 st = stain.read(c);
             stain.write(splat::f4(st.xyz + o.stainAdd, st.w), c);
         }
-        wet = o.h > 0.0f || o.m > 0.0f;
+        // A cell that just dried still needs its final stain composited.
+        wet = o.h > 0.0f || o.m > 0.0f || cells[i].h > 0.0f || cells[i].m > 0.0f;
     }
     if (simd_any(wet) && simd_is_first()) {
         atomic_store_explicit(&tileWet, 1u, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (lane == 0) wetFlags[tg.x] = uchar(atomic_load_explicit(&tileWet, memory_order_relaxed));
+    if (lane == 0) {
+        uchar changed = uchar(atomic_load_explicit(&tileWet, memory_order_relaxed));
+        wetFlags[tg.x] = U.flags == 0 ? changed : (wetFlags[tg.x] | changed);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -331,9 +333,10 @@ kernel void k_oilCanvas(constant SplatUniforms& U                  [[buffer(BUF_
 
 // ---------------------------------------------------------------------------
 // Dry everything now: wet paint becomes part of the base and its relief,
-// suspended ink settles. Dispatched over the whole canvas.
+// suspended ink settles. Dispatched over candidate wet tiles.
 // ---------------------------------------------------------------------------
 kernel void k_dryAll(constant SplatUniforms& U                   [[buffer(BUF_UNIFORMS)]],
+                     device const uint* tiles                     [[buffer(BUF_TILES)]],
                      texture2d<float, access::read_write> base    [[texture(TEX_BASE)]],
                      texture2d<float, access::read_write> surf    [[texture(TEX_SURF)]],
                      texture2d<float, access::read_write> oil     [[texture(TEX_OIL)]],
@@ -342,10 +345,12 @@ kernel void k_dryAll(constant SplatUniforms& U                   [[buffer(BUF_UN
                      texture2d<float, access::write> moistA       [[texture(TEX_MOIST_IN)]],
                      texture2d<float, access::write> moistB       [[texture(TEX_MOIST_OUT)]],
                      texture2d<float, access::read_write> stain   [[texture(TEX_STAIN)]],
-                     uint2 gid [[thread_position_in_grid]])
+                     uint2 tg [[threadgroup_position_in_grid]],
+                     uint2 tid [[thread_position_in_threadgroup]])
 {
-    int2 p = splat::toI2(gid);
+    int2 p = tilePixel(tiles[tg.x], tid);
     if (!insideCanvas(p, U)) return;
+    uint2 gid = splat::toU2(p);
     float4 ol = oil.read(gid);
     float4 wet = inkA.read(gid);
     float4 zero = float4(0.0f);
@@ -369,23 +374,25 @@ kernel void k_dryAll(constant SplatUniforms& U                   [[buffer(BUF_UN
 // ---------------------------------------------------------------------------
 // Composite + lighting into the display texture, over a tile list.
 // ---------------------------------------------------------------------------
-static inline void gatherHeights(int2 q, constant SplatUniforms& U,
-                                 texture2d<float, access::read> paper,
-                                 texture2d<float, access::read> surf,
-                                 texture2d<float, access::read> oil,
-                                 texture2d<float, access::read> ink,
-                                 thread float& h, thread float& w)
+static inline float2 heights(float4 pa, float4 sf, float4 ol, float4 wet, constant SplatUniforms& U)
+{
+    return splat::f2(splat::heightAt(pa, sf, ol, U.surface),
+                     splat::waterSurfaceAt(pa, sf, ol, wet, U.surface));
+}
+
+static inline float2 gatherHeights(int2 q, constant SplatUniforms& U,
+                                   texture2d<float, access::read> paper,
+                                   texture2d<float, access::read> surf,
+                                   texture2d<float, access::read> oil,
+                                   texture2d<float, access::read> ink)
 {
     uint2 c = splat::toU2(clampToCanvas(q, U));
-    float4 pa = paper.read(c);
-    float4 sf = surf.read(c);
-    float4 ol = oil.read(c);
-    h = splat::heightAt(pa, sf, ol, U.surface);
-    w = splat::waterSurfaceAt(pa, sf, ol, ink.read(c), U.surface);
+    return heights(paper.read(c), surf.read(c), oil.read(c), ink.read(c), U);
 }
 
 kernel void k_composite(constant SplatUniforms& U               [[buffer(BUF_UNIFORMS)]],
-                        device const uint* tiles                 [[buffer(BUF_TILES)]],
+                        device const uint2* tiles                 [[buffer(BUF_TILES)]],
+                        device const uchar* wetFlags              [[buffer(BUF_WET_FLAGS)]],
                         texture2d<float, access::read> paper     [[texture(TEX_PAPER)]],
                         texture2d<float, access::read> base      [[texture(TEX_BASE)]],
                         texture2d<float, access::read> surf      [[texture(TEX_SURF)]],
@@ -397,14 +404,28 @@ kernel void k_composite(constant SplatUniforms& U               [[buffer(BUF_UNI
                         uint2 tg  [[threadgroup_position_in_grid]],
                         uint2 tid [[thread_position_in_threadgroup]])
 {
-    int2 p = tilePixel(tiles[tg.x], tid);
-    if (!insideCanvas(p, U)) return;
-    uint2 c = splat::toU2(p);
+    uint2 tile = tiles[tg.x];
+    if (tile.y != 0 && wetFlags[tile.y - 1] == 0) return;
+    int2 p = tilePixel(tile.x, tid);
+    uint2 c = splat::toU2(clampToCanvas(p, U));
 
     float4 pa = paper.read(c);
     float4 sf = surf.read(c);
     float4 ol = oil.read(c);
     float4 wet = ink.read(c);
+
+    // Read each interior surface/water height once for the four lighting
+    // stencils that need it. Only the boundary lanes fetch a halo texel.
+    constexpr uint side = SPLAT_TILE_SIZE + 2;
+    threadgroup float2 height[side * side];
+    uint i = (tid.y + 1) * side + tid.x + 1;
+    height[i] = heights(pa, sf, ol, wet, U);
+    if (tid.x == 0) height[i - 1] = gatherHeights(p + splat::i2(-1, 0), U, paper, surf, oil, ink);
+    if (tid.x == SPLAT_TILE_SIZE - 1) height[i + 1] = gatherHeights(p + splat::i2(1, 0), U, paper, surf, oil, ink);
+    if (tid.y == 0) height[i - side] = gatherHeights(p + splat::i2(0, -1), U, paper, surf, oil, ink);
+    if (tid.y == SPLAT_TILE_SIZE - 1) height[i + side] = gatherHeights(p + splat::i2(0, 1), U, paper, surf, oil, ink);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!insideCanvas(p, U)) return;
 
     splat::CompositeIn ci;
     ci.base = base.read(c).xyz;
@@ -418,11 +439,11 @@ kernel void k_composite(constant SplatUniforms& U               [[buffer(BUF_UNI
     ci.water = wet.w;
     ci.moist = moist.read(c).x;
     ci.paperH = pa.x;
-    ci.wc = splat::waterSurfaceAt(pa, sf, ol, wet, U.surface);
-    gatherHeights(p + splat::i2(-1, 0), U, paper, surf, oil, ink, ci.hl, ci.wl);
-    gatherHeights(p + splat::i2( 1, 0), U, paper, surf, oil, ink, ci.hr, ci.wr);
-    gatherHeights(p + splat::i2( 0,-1), U, paper, surf, oil, ink, ci.hu, ci.wu);
-    gatherHeights(p + splat::i2( 0, 1), U, paper, surf, oil, ink, ci.hd, ci.wd);
+    ci.wc = height[i].y;
+    ci.hl = height[i - 1].x;     ci.wl = height[i - 1].y;
+    ci.hr = height[i + 1].x;     ci.wr = height[i + 1].y;
+    ci.hu = height[i - side].x;  ci.wu = height[i - side].y;
+    ci.hd = height[i + side].x;  ci.wd = height[i + side].y;
 
     float3 lin = splat::composite(ci, U.surface, U.light.xyz);
     float3 srgb = splat::linearToSrgb(lin);
