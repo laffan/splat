@@ -4,8 +4,7 @@
 //   Canvas ▾ (tabs: texture, scale) | Tool ▾ | tool options (size, load,
 //     water, presence, colour)  ·  undo, dry, clear (centre)  ·  export (right)
 //   functions: replay resize, replay crop | documents | redraw progress
-// Two fingers zoom and pan the view; a two-finger tap undoes, a two-finger
-// double tap fits the view.
+// Two fingers zoom and pan the view; a two-finger tap undoes.
 
 import MetalKit
 import UIKit
@@ -102,17 +101,14 @@ final class CanvasViewController: UIViewController {
         let pinch = UIPinchGestureRecognizer(target: self, action: #selector(pinched(_:)))
         let pan = UIPanGestureRecognizer(target: self, action: #selector(panned(_:)))
         pan.minimumNumberOfTouches = 2
-        let fit = UITapGestureRecognizer(target: self, action: #selector(fitTapped))
-        fit.numberOfTouchesRequired = 2
-        fit.numberOfTapsRequired = 2
-        // Two-finger tap: undo. It waits for the double tap, pinch and pan
-        // to fail, so zooming, panning or fitting the view never undoes.
+        // Two-finger tap: undo, as soon as the fingers lift. It requires pinch
+        // and pan to fail, so zooming or panning never undoes; both fail the
+        // moment still fingers lift, so the tap does not wait.
         let undoTap = UITapGestureRecognizer(target: self, action: #selector(twoFingerTapped))
         undoTap.numberOfTouchesRequired = 2
-        undoTap.require(toFail: fit)
         undoTap.require(toFail: pinch)
         undoTap.require(toFail: pan)
-        for g in [pinch, pan, fit, undoTap] as [UIGestureRecognizer] {
+        for g in [pinch, pan, undoTap] as [UIGestureRecognizer] {
             g.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
             cv.addGestureRecognizer(g)
         }
@@ -662,8 +658,6 @@ final class CanvasViewController: UIViewController {
         renderer?.pan(by: g.translation(in: cv), scale: cv.contentScaleFactor)
         g.setTranslation(.zero, in: cv)
     }
-
-    @objc private func fitTapped() { renderer?.resetView() }
 
     @objc private func undoTapped() { renderer?.undo() }
 

@@ -6,7 +6,7 @@ An iPad painting engine (Swift + Metal) aiming for the tactile realism of Art Se
 * **Surfaces:** flat white (smooth bristol), graph paper (uncoated, ¼" rule), cold-press watercolor paper. The paper can be switched under existing work.
 * **Controls:** a two-row panel. Top row: the **Canvas** dropdown (tabs: *Texture* for the paper, *Scale* for 1× to 4× the screen's pixels, which starts a new canvas), the **Tool** dropdown (ink brush, pencil 4B, oil) with that tool's options beside it (size slider: ink up to 320 px, oil up to 800 px across, in screen pixels; ink/paint load slider; ink **water** slider (dilution); ink **presence** slider (hair marks); the standard iOS colour picker, UIColorWell, which has an RGB sliders tab), then undo (2 levels), dry and clear in the centre and **export** (JPEG with the paper, or a transparent PNG) on the right
 * **Functions** (second row): **Replay Resize** and **Replay Crop** (redraw the recorded strokes at a new size or for a region), **Documents** (switch between documents made with Crop → New)
-* **Input:** drawing is Apple Pencil only, read at 240 Hz via coalesced touches. Two fingers pinch to zoom and drag to pan; a two-finger tap undoes (not while the Pencil is down), and a two-finger double tap fits the canvas again.
+* **Input:** drawing is Apple Pencil only, read at 240 Hz via coalesced touches. Two fingers pinch to zoom and drag to pan; a two-finger tap undoes as soon as the fingers lift (not while the Pencil is down).
 
 Target device: iPad Pro with M1 (2021), iPadOS 17 or later.
 
