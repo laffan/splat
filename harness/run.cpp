@@ -70,6 +70,8 @@ int main(int argc, char** argv)
 
     Engine e;
     e.init(W, H, surface, 264.0f / 25.4f * density, density);
+    // Tuning: SPLAT_SWIRL overrides the strength of eddies in standing ink.
+    if (getenv("SPLAT_SWIRL")) e.U.surface.swirl = float(atof(getenv("SPLAT_SWIRL")));
     if (cropped) {
         e.U.paperOrigin = simd_float2{cropX, cropY} * density;
         e.paperInit();

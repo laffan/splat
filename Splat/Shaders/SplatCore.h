@@ -753,7 +753,41 @@ SPL_CONSTANT float INK_UMAX     = 40.0f;   // fastest coarse flow, px / s
 SPL_CONSTANT float INK_INTO_PAINT = 1.6f;  // ink dissolving into wet acrylic, 1 / s
 SPL_CONSTANT float INK_FLOWING  = 2.0f;    // coarse speed (px / s) that needs full-rate steps
 
+// Standing water: a film deep enough that it still lies on the surface as
+// a glossy layer rather than in the fibres (between these depths it goes
+// from damp to standing). Ink meeting standing water merges with it: no
+// contact line forms there, pigment disperses freely and eddies stir it.
+// Edges and tide marks form only where the water has thinned toward dry.
+SPL_CONSTANT float INK_STAND_LO = 0.06f;
+SPL_CONSTANT float INK_STAND_HI = 0.30f;
+SPL_CONSTANT float INK_SWIRL_SIZE = 40.0f;  // eddy size, reference px
+SPL_CONSTANT float INK_SWIRL_TURN = 0.9f;   // how fast the eddy pattern changes, rad / s
+SPL_CONSTANT float INK_STAND_MIX = 0.06f;    // pigment dispersion cap per face per step in standing water
+// Eddies stir ink that lands in a puddle (a pre-wetted patch, a pooled
+// stroke): water at least this deep, not the film under an ordinary
+// stroke, which would be churned into blotches. Between these depths they
+// go from still to full.
+SPL_CONSTANT float INK_SWIRL_H0 = 1.5f;
+SPL_CONSTANT float INK_SWIRL_H1 = 2.5f;
+// ... and they are driven by the ink itself (suspended pigment per unit
+// depth): clear water stays still, ink between these strengths goes from
+// still to full, and the strongest ink churns up to INK_SWIRL_BOOST times
+// harder, so a loaded tap writhes as it lands and settles as it thins out.
+SPL_CONSTANT float INK_SWIRL_K0 = 2.0f;
+SPL_CONSTANT float INK_SWIRL_K1 = 6.0f;
+SPL_CONSTANT float INK_SWIRL_BOOST = 3.0f;
+// A drying edge leaves pigment at its contact line (the tide line). Until
+// the fibres under it have dried (moisture below INK_FIX_M) that pigment
+// is not fixed: water standing over it again takes it back into
+// suspension at INK_REWET per second, so a stroke laid into one that is
+// still wet merges with it instead of showing the earlier edge. Pressed
+// bristle marks and pigment that settled under the water stay put.
+SPL_CONSTANT float INK_REWET = 8.0f;
+SPL_CONSTANT float INK_FIX_M = 0.03f;
+
 SPL_INLINE float inkMobility(float h) { return min(h * h / (h + 0.20f), 1.15f); }
+
+SPL_INLINE float inkStanding(float h) { return smoothstep(INK_STAND_LO, INK_STAND_HI, h); }
 
 struct InkFine {
     float3 p;      // suspended pigment
@@ -764,6 +798,7 @@ struct InkFine {
     float  pore;   // absorbency after sealing by paint and graphite
     float  grain;  // paper relief 0..1 (fibres and tooth)
     float2 u;      // coarse velocity at this pixel, px / s
+    float2 sw;     // eddy flow out through the right and bottom faces, px / s
 };
 
 SPL_INLINE InkFine inkFineMake(float4 ink, float4 paper, float4 surf, float4 oil, float4 field,
@@ -778,7 +813,32 @@ SPL_INLINE InkFine inkFineMake(float4 ink, float4 paper, float4 surf, float4 oil
     c.pore = paper.y * (1.0f - surfaceSealing(oil.w, surf.z, surf.x));
     c.grain = paper.x;
     c.u = field.xy;
+    c.sw = f2(0.0f, 0.0f);   // filled in from inkSwirlCorner by the caller
     return c;
+}
+
+// Stream function of the eddies at the pixel corner x (canvas px on the
+// sheet) shared by four cells, at time t (document seconds). It fades to
+// zero wherever any of the four is not a puddle or the ink in them is
+// weak, so the flow (the difference of the function across each face)
+// has no divergence and runs along the edge of the stirred water rather
+// than into it: stirring never piles pigment up. The pattern turns over slowly, so ink wanders through
+// the puddle instead of circling one fixed eddy.
+SPL_INLINE float inkSwirlCorner(float2 x, InkFine a, InkFine b, InkFine c, InkFine d, float t,
+                                SplatSurfaceParams S)
+{
+    float ha = a.dt > 0.0f ? a.h : 0.0f, hb = b.dt > 0.0f ? b.h : 0.0f;
+    float hc = c.dt > 0.0f ? c.h : 0.0f, hd = d.dt > 0.0f ? d.h : 0.0f;
+    float g = smoothstep(INK_SWIRL_H0, INK_SWIRL_H1, min(min(ha, hb), min(hc, hd)));
+    if (S.swirl <= 0.0f || g <= 0.0f) return 0.0f;
+    float ca = (a.p.x + a.p.y + a.p.z) / ha, cb = (b.p.x + b.p.y + b.p.z) / hb;
+    float cc = (c.p.x + c.p.y + c.p.z) / hc, cd = (d.p.x + d.p.y + d.p.z) / hd;
+    float hi = max(max(ca, cb), max(cc, cd));
+    g *= smoothstep(INK_SWIRL_K0, INK_SWIRL_K1, hi) * clamp(1.5f * hi / INK_SWIRL_K1, 1.0f, INK_SWIRL_BOOST);
+    float L = INK_SWIRL_SIZE * max(S.resScale, 0.05f);
+    float phase = INK_SWIRL_TURN * t;
+    float2 q = x / L;
+    return g * S.swirl * L * (cos(phase) * gnoise(q, 0x5157u) + sin(phase) * gnoise(q, 0x5158u));
 }
 
 // Head a dry receiver needs before the meniscus advances onto it. Damp,
@@ -844,12 +904,41 @@ SPL_INLINE InkFlux inkFaceFlux(InkFine a, InkFine b, float2 n, SplatSurfaceParam
         // so each face moves at most 24% of either cell's pigment.
         float depth = min(a.h, b.h);
         float budget = max(0.24f - abs(w) / max(donor.h, 1e-6f), 0.0f);
-        // Capped well below the budget: faster dispersion would carry the
-        // pigment back from the evaporating rim and flatten the tide mark.
-        float rate = min((1.2f + 12.3f * depth / (0.40f + depth)) * s2 * dt, min(budget, 0.06f));
+        // Standing water is stirred by eddies: pigment rides them (upwind),
+        // while the water itself stays level.
+        float stand = inkStanding(depth);
+        // A settled tile's long step would carry pigment past its
+        // neighbours, so eddies advance at most a sixtieth of a second per
+        // step there (tiles still being stirred step at the full rate).
+        float vn = n.x + n.y > 0.0f ? dot(a.sw, n) : dot(b.sw, n);
+        // The eddies move water volume: the share of the donor cell that
+        // crosses is that volume over its depth, so ink of even strength
+        // stays even however the depth varies.
+        float q = vn * min(dt, 1.0f / 60.0f);
+        float cs = clamp(q / max(q > 0.0f ? a.h : b.h, 1e-6f), -min(budget, 0.2f), min(budget, 0.2f));
+        f.p += cs > 0.0f ? a.p * cs : b.p * cs;
+        budget -= abs(cs);
+        // Capped well below the budget in a thinning film: faster dispersion
+        // would carry the pigment back from the evaporating rim and flatten
+        // the tide mark. Standing water has no rim to feed and mixes freely.
+        float rate = min((1.2f + 12.3f * depth / (0.40f + depth)) * s2 * dt,
+                         min(budget, mix(0.06f, INK_STAND_MIX, stand)));
         f.p += rate * depth * (a.p / a.h - b.p / b.h);
     }
     return f;
+}
+
+// True while eddies are moving ink at this cell: a puddle with ink
+// strong enough to drive them here or next door. Such tiles step at the
+// full rate until the ink has thinned out or the water has soaked away.
+SPL_INLINE bool inkStirred(InkFine me, InkFine l, InkFine r, InkFine u, InkFine d, SplatSurfaceParams S)
+{
+    if (S.swirl <= 0.0f || me.h < INK_SWIRL_H0) return false;
+    float most = 0.0f;
+    InkFine n[5] = { me, l, r, u, d };
+    for (int k = 0; k < 5; ++k)
+        if (n[k].h > INK_STAND_LO) most = max(most, (n[k].p.x + n[k].p.y + n[k].p.z) / n[k].h);
+    return most > INK_SWIRL_K0;
 }
 
 struct InkLocalOut {
@@ -857,6 +946,7 @@ struct InkLocalOut {
     float3 p;
     float3 stainAdd;
     float  absorbed;
+    float  open;    // share of the cell's stain left by a drying edge and not yet fixed
 };
 
 // Absorption, settling, evaporation and dry-out for one cell after the
@@ -864,40 +954,72 @@ struct InkLocalOut {
 // `sizing` (-1..1) is the paper's uneven sizing at a few millimetres: the
 // film evaporates, soaks in and drops pigment unevenly, so a drying wash
 // mottles instead of fading uniformly.
-SPL_INLINE InkLocalOut inkLocal(float h, float3 p, float shallow, float paperH, float pore, float m,
-                                float sizing, SplatSurfaceParams S, float dt)
+// `stain` is the pigment already lodged here and `open` its unfixed share
+// (TEX_LEAD.a); both are only read where h > 0.
+SPL_INLINE InkLocalOut inkLocal(float h, float3 p, float3 stain, float open, float shallow, float paperH,
+                                float pore, float m, float sizing, SplatSurfaceParams S, float dt)
 {
     InkLocalOut o;
     o.h = max(h, 0.0f);
     o.p = max(p, float3(0.0f));
     o.stainAdd = float3(0.0f);
     o.absorbed = 0.0f;
+    o.open = open;
+    float total = 0.0f, fresh = 0.0f;   // stain after this step, and its unfixed part
     if (o.h > 0.0f) {
+        // Water standing again over an edge that has not dried lifts it.
+        // Only the amount of unfixed pigment is known, not its colour: it
+        // came from water like this, so it is lifted in the colour of the
+        // pigment now suspended here (the stain's own colour in clear
+        // water), and a dry glaze of another colour under it stays put.
+        stain = max(stain, float3(0.0f));
+        total = stain.x + stain.y + stain.z;
+        float unfixed = m < INK_FIX_M ? 0.0f : saturate(open) * total;
+        float amount = unfixed * saturate(INK_REWET * dt * inkStanding(o.h));
+        float3 tint = o.p.x + o.p.y + o.p.z > 1e-4f ? o.p : stain;
+        float3 lifted = min(tint * (amount / max(tint.x + tint.y + tint.z, 1e-6f)), stain);
+        float liftedSum = lifted.x + lifted.y + lifted.z;
+        o.p += lifted;
+        o.stainAdd = -lifted;
+        fresh = max(unfixed - liftedSum, 0.0f);
+        total -= liftedSum;
         float uneven = S.mottle * clamp(sizing, -1.0f, 1.0f);
         // Pigment travels toward the evaporating meniscus. Some lodges at
         // this contact line, leaving a tide mark after the bead retreats;
-        // fibres catch more of it than the gaps between them.
-        float rim = saturate((o.h - shallow) / (o.h + 0.015f));
+        // fibres catch more of it than the gaps between them. Next to water
+        // still standing there is no meniscus (the films have merged), so
+        // fresh ink laid into a wet wash leaves no line where it meets it.
+        float rim = saturate((o.h - shallow) / (o.h + 0.015f)) * (1.0f - inkStanding(shallow));
         float space = max(1.0f - m, 0.0f);
         float absorbed = min(o.h, min(S.capacity * space,
                                       S.absorbency * pore * space * dt * max(1.0f + 0.9f * uneven, 0.1f)));
         float valley = saturate(1.0f - paperH);
         float fibre = max(1.0f + S.edgeTexture * 1.2f * (paperH - 0.5f), 0.2f);
+        float edge = S.edgeEvaporation * S.evaporation * 0.85f * rim * rim * fibre;
         float settle = S.settle * (0.45f + S.granulation * 4.0f * sq(valley)) * max(1.0f + 1.3f * uneven, 0.1f)
-                     + S.edgeEvaporation * S.evaporation * 0.85f * rim * rim * fibre;
-        float trapped = saturate(0.42f * absorbed / o.h + settle * dt / (0.12f + o.h));
-        o.stainAdd = o.p * trapped;
-        o.p -= o.stainAdd;
+                     + edge;
+        float trapping = 0.42f * absorbed / o.h + settle * dt / (0.12f + o.h);
+        float3 lodged = o.p * saturate(trapping);
+        o.stainAdd += lodged;
+        o.p -= lodged;
+        float lodgedSum = lodged.x + lodged.y + lodged.z;
+        total += lodgedSum;
+        if (trapping > 0.0f) fresh += lodgedSum * (edge * dt / (0.12f + o.h)) / trapping;
         o.absorbed = absorbed;
         o.h -= absorbed;
         float evap = S.evaporation * max(1.0f + 1.1f * uneven, 0.2f) * (1.0f + S.edgeEvaporation * rim);
         o.h = max(0.0f, o.h - evap * dt);
     }
     if (o.h < INK_HMIN) {
+        // What is left when the film vanishes lodges where it last stood.
+        float left = o.p.x + o.p.y + o.p.z;
+        total += left;
+        fresh += left;
         o.stainAdd += o.p;
         o.p = float3(0.0f);
         o.h = 0.0f;
     }
+    if (h > 0.0f) o.open = total > 1e-6f ? saturate(fresh / total) : 0.0f;
     return o;
 }
 

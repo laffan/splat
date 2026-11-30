@@ -186,6 +186,7 @@ kernel void k_inkDeposit(constant SplatUniforms& U                [[buffer(BUF_U
                          texture2d<float, access::read> paper      [[texture(TEX_PAPER)]],
                          texture2d<float, access::read_write> ink  [[texture(TEX_INK)]],
                          texture2d<float, access::read_write> stain [[texture(TEX_STAIN)]],
+                         texture2d<float, access::read_write> lead [[texture(TEX_LEAD)]],
                          uint2 tg [[threadgroup_position_in_grid]],
                          uint2 tid [[thread_position_in_threadgroup]])
 {
@@ -217,7 +218,15 @@ kernel void k_inkDeposit(constant SplatUniforms& U                [[buffer(BUF_U
     }
     if (pressed > 0.0f || body > 0.0f) {
         float4 st = stain.read(c);
-        stain.write(splat::halfDither(splat::f4(st.xyz + density * pressed, st.w + body), seed + 7U), c);
+        float3 add = density * pressed;
+        stain.write(splat::halfDither(splat::f4(st.xyz + add, st.w + body), seed + 7U), c);
+        // Hairs press their marks into the fibres: fixed, unlike a drying edge.
+        float4 ld = lead.read(c);
+        if (ld.w > 0.0f) {
+            float before = st.x + st.y + st.z;
+            float after = before + add.x + add.y + add.z;
+            lead.write(splat::f4(ld.xyz, after > 0.0f ? ld.w * before / after : 0.0f), c);
+        }
     }
 }
 
@@ -241,6 +250,7 @@ kernel void k_inkFine(constant SplatUniforms& U                     [[buffer(BUF
                       texture2d<float, access::write> cwater         [[texture(TEX_CWATER)]],
                       texture2d<float, access::read_write> stain     [[texture(TEX_STAIN)]],
                       texture2d<float, access::sample> cpaper        [[texture(TEX_CPAPER)]],
+                      texture2d<float, access::read_write> lead      [[texture(TEX_LEAD)]],
                       uint2 tg  [[threadgroup_position_in_grid]],
                       uint2 tid [[thread_position_in_threadgroup]])
 {
@@ -262,6 +272,19 @@ kernel void k_inkFine(constant SplatUniforms& U                     [[buffer(BUF
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    // Eddy stream function at the bottom-right corner of each cache cell
+    // but the last row and column (walls count as dry).
+    constexpr uint cside = side - 1;
+    threadgroup float corner[cside * cside];
+    for (uint k = lane; k < cside * cside; k += SPLAT_TILE_SIZE * SPLAT_TILE_SIZE) {
+        uint cx = k % cside, cy = k / cside, j = cy * side + cx;
+        float2 x = splat::toF2(origin + splat::i2(int(cx), int(cy))) + U.paperOrigin;
+        corner[k] = splat::inkSwirlCorner(x, cells[j], cells[j + 1],
+                                          cells[j + side], cells[j + side + 1],
+                                          U.time, U.surface);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
     int2 p = origin + splat::toI2(tid);
     uint i = (tid.y + 1) * side + tid.x + 1;
     float4 reduced = float4(0.0f);   // (water, wet, absorbed, paint)
@@ -272,6 +295,12 @@ kernel void k_inkFine(constant SplatUniforms& U                     [[buffer(BUF
         splat::InkFine r = cells[i + 1];
         splat::InkFine up = cells[i - side];
         splat::InkFine dn = cells[i + side];
+        // Eddy flow out through the right and bottom faces: differences of
+        // the stream function at the face's two corners.
+        uint k = (tid.y + 1) * cside + tid.x + 1;
+        me.sw = splat::f2(corner[k] - corner[k - cside], corner[k - 1] - corner[k]);
+        l.sw.x = corner[k - 1] - corner[k - 1 - cside];
+        up.sw.y = corner[k - cside - 1] - corner[k - cside];
         splat::InkFlux fl = splat::inkFaceFlux(me, l, splat::f2(-1.0f, 0.0f), U.surface);
         splat::InkFlux fr = splat::inkFaceFlux(me, r, splat::f2(1.0f, 0.0f), U.surface);
         splat::InkFlux fu = splat::inkFaceFlux(me, up, splat::f2(0.0f, -1.0f), U.surface);
@@ -281,7 +310,11 @@ kernel void k_inkFine(constant SplatUniforms& U                     [[buffer(BUF
         float3 pig = me.p - (fl.p + fr.p + fu.p + fd.p);
         float shallow = min(min(l.h, r.h), min(up.h, dn.h));
         float sizing = coarseAt(cpaper, p, U).z;
-        splat::InkLocalOut o = splat::inkLocal(h, pig, shallow, me.grain, me.pore, me.m, sizing, U.surface, me.dt);
+        // Lodged pigment and its unfixed share (lead.a), read only under water.
+        float4 st = h > 0.0f ? stain.read(c) : float4(0.0f);
+        float4 ld = h > 0.0f ? lead.read(c) : float4(0.0f);
+        splat::InkLocalOut o = splat::inkLocal(h, pig, st.xyz, ld.w, shallow, me.grain, me.pore, me.m, sizing,
+                                               U.surface, me.dt);
 
         float4 ol = oil.read(c);
         if (ol.w > 0.0f && o.h > 0.0f) {
@@ -291,10 +324,11 @@ kernel void k_inkFine(constant SplatUniforms& U                     [[buffer(BUF
         }
         uint seed = ditherSeed(p, U);
         inkNext.write(splat::halfDither(splat::f4(o.p, o.h), seed), c);
-        if (o.stainAdd.x + o.stainAdd.y + o.stainAdd.z > 0.0f) {
-            float4 st = stain.read(c);
-            stain.write(splat::halfDither(splat::f4(st.xyz + o.stainAdd, st.w), seed + 7U), c);
+        if (o.stainAdd.x != 0.0f || o.stainAdd.y != 0.0f || o.stainAdd.z != 0.0f) {
+            if (h <= 0.0f) st = stain.read(c);
+            stain.write(splat::halfDither(splat::f4(max(st.xyz + o.stainAdd, float3(0.0f)), st.w), seed + 7U), c);
         }
+        if (h > 0.0f && o.open != ld.w) lead.write(splat::f4(ld.xyz, o.open), c);
         // Full-rate steps only for visible transport: the coarse flow is
         // moving this water, or the wet front just advanced. Slow leveling
         // and rim flow in a drying film are fine at the settled rate.
@@ -302,7 +336,8 @@ kernel void k_inkFine(constant SplatUniforms& U                     [[buffer(BUF
         if (o.h > 0.0f) bits |= uint(SPLAT_TILE_WET) | uint(SPLAT_TILE_CHANGED);
         bool carried = me.h > 0.0f && length(me.u) > splat::INK_FLOWING * U.surface.resScale;
         bool advanced = me.h <= splat::INK_HWET && o.h > splat::INK_HWET;
-        if (carried || advanced) bits |= uint(SPLAT_TILE_FLOWING);
+        bool stirred = splat::inkStirred(me, l, r, up, dn, U.surface);
+        if (carried || advanced || stirred) bits |= uint(SPLAT_TILE_FLOWING);
         // A cell that just dried still needs its final stain composited.
         if (me.h > 0.0f || moved > 0.0f) bits |= uint(SPLAT_TILE_CHANGED);
         if (bits != 0u) atomic_fetch_or_explicit(&tileFlags, bits, memory_order_relaxed);
@@ -672,6 +707,7 @@ kernel void k_dryAll(constant SplatUniforms& U                   [[buffer(BUF_UN
                      texture2d<float, access::read_write> inkA    [[texture(TEX_INK)]],
                      texture2d<float, access::write> inkB         [[texture(TEX_INK_NEXT)]],
                      texture2d<float, access::read_write> stain   [[texture(TEX_STAIN)]],
+                     texture2d<float, access::read_write> lead    [[texture(TEX_LEAD)]],
                      uint2 tg [[threadgroup_position_in_grid]],
                      uint2 tid [[thread_position_in_threadgroup]])
 {
@@ -693,6 +729,9 @@ kernel void k_dryAll(constant SplatUniforms& U                   [[buffer(BUF_UN
         float4 st = stain.read(gid);
         stain.write(splat::roundHalf(splat::f4(st.xyz + wet.xyz, st.w)), gid);
     }
+    // Everything is dry now: no edge can be lifted again.
+    float4 ld = lead.read(gid);
+    if (ld.w != 0.0f) lead.write(splat::f4(ld.xyz, 0.0f), gid);
     inkA.write(zero, gid);
     inkB.write(zero, gid);
 }

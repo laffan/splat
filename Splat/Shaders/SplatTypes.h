@@ -62,7 +62,8 @@
 #define TEX_CPAPER      13  // coarse: r = mean relief, g = mean absorbency, b = sizing (uneven drying)
 #define TEX_BRUSH_INK_IN  14  // brush ink: rgb = carried pigment, a = carried water
 #define TEX_BRUSH_INK_OUT 15
-#define TEX_LEAD        16  // rgb = optical density of the pencil colour laid here
+#define TEX_LEAD        16  // rgb = optical density of the pencil colour laid here, a = share of the
+                            // lodged ink a drying edge left that water can still lift
 
 #define BUF_UNIFORMS    0
 #define BUF_DABS        1
@@ -124,7 +125,7 @@ typedef struct {
     float mottle;           // uneven sizing: blotchy evaporation and settling
     float edgeTexture;      // fibre-scale irregularity of a wet front
     float resScale;         // canvas pixels per reference pixel (264 ppi)
-    float pad1;
+    float swirl;            // eddies in a puddle that stir ink dropped in, px / s
 } SplatSurfaceParams;       // 64 bytes
 
 // ---------------------------------------------------------------------------
@@ -151,7 +152,7 @@ typedef struct {
     simd_int2 rectSize;     // size of the dispatch rectangle
     int   dabCount;         // dabs in the dab buffer (batched tools)
     int   surfaceKind;      // SPLAT_SURFACE_*
-    float time;             // seconds since launch
+    float time;             // document seconds (turns the eddies in standing ink)
     float dt;               // seconds represented by this dispatch
     float pxPerMM;          // canvas pixels per millimetre of "paper"
     float seed;             // random seed for this dispatch
@@ -241,7 +242,9 @@ static inline SplatSurfaceParams SplatDefaultSurface(int kind)
         p.edgeTexture     = 0.50f;
     }
     p.resScale = 1.0f;
-    p.pad1 = 0.0f;
+    // Eddies in a puddle: ink dropped into standing water wanders through
+    // it before the water soaks in.
+    p.swirl = 48.0f;
     return p;
 }
 

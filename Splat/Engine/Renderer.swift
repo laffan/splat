@@ -182,7 +182,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var ink: MTLTexture!         // TEX_INK, authoritative
     private var inkNext: MTLTexture!     // TEX_INK_NEXT, fine pass output
     private var stain: MTLTexture!
-    private var lead: MTLTexture!        // pencil colour
+    private var lead: MTLTexture!        // pencil colour; a = liftable share of a drying ink edge
     private(set) var display: MTLTexture!
     private var exportImage: MTLTexture?
     private var exportList: MTLBuffer?
@@ -877,7 +877,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         if !plan.isEmpty {
             markBlocks(for: plan.fine)
             saveBlocks(cb: cb, compute: &compute)
-            encodeInk(encoder(), plan: plan, slot: fi)
+            encodeInk(encoder(), plan: plan, slot: fi, now: now)
         }
         lastSimulatedTiles = plan.fine.count
 
@@ -1034,6 +1034,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         enc.setTexture(ink, index: Int(TEX_INK))
         enc.setTexture(inkNext, index: Int(TEX_INK_NEXT))
         enc.setTexture(stain, index: Int(TEX_STAIN))
+        enc.setTexture(lead, index: Int(TEX_LEAD))
         upload(tiles.map { grid.packed($0) }, to: enc, index: Int(BUF_TILES))
         dispatchTiles(enc, "k_dryAll", count: tiles.count)
     }
@@ -1157,6 +1158,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         if isInk {
             enc.setTexture(ink, index: Int(TEX_INK))
             enc.setTexture(stain, index: Int(TEX_STAIN))
+            enc.setTexture(lead, index: Int(TEX_LEAD))
         } else {
             enc.setTexture(oil, index: Int(TEX_OIL))
             enc.setTexture(surf, index: Int(TEX_SURF))
@@ -1205,7 +1207,7 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     // MARK: - Ink simulation
 
-    private func encodeInk(_ enc: MTLComputeCommandEncoder, plan: InkScheduler.Plan, slot fi: Int) {
+    private func encodeInk(_ enc: MTLComputeCommandEncoder, plan: InkScheduler.Plan, slot fi: Int, now: Double) {
         // Per-tile timestep for this pass; tiles absent from it are walls.
         let dtTable = tileDtBuffers[fi].contents().assumingMemoryBound(to: Float.self)
         for t in tileDtWritten[fi] { dtTable[t] = 0 }
@@ -1221,7 +1223,11 @@ final class Renderer: NSObject, MTKViewDelegate {
         for t in plan.fine { coarseList[coarseCount] = grid.packed(t) | 0x8000_0000; coarseCount += 1 }
         for t in plan.coarseOnly { coarseList[coarseCount] = grid.packed(t); coarseCount += 1 }
 
-        setUniforms(enc, uniforms())
+        // Eddies in standing water follow the document's clock, so a
+        // redraw stirs the ink as it was stirred when it was painted.
+        var u = uniforms()
+        u.time = Float(replay.map { now - $0.epoch } ?? documentTime(now))
+        setUniforms(enc, u)
         enc.setBuffer(tileDtBuffers[fi], offset: 0, index: Int(BUF_TILE_DT))
         if !plan.fine.isEmpty {
             enc.setBuffer(fineListBuffers[fi], offset: 0, index: Int(BUF_TILES))
@@ -1235,6 +1241,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             enc.setTexture(cWater, index: Int(TEX_CWATER))
             enc.setTexture(stain, index: Int(TEX_STAIN))
             enc.setTexture(cPaper, index: Int(TEX_CPAPER))
+            enc.setTexture(lead, index: Int(TEX_LEAD))
             dispatchTiles(enc, "k_inkFine", count: plan.fine.count)
             dispatchTiles(enc, "k_inkCopy", count: plan.fine.count)
         }

@@ -203,7 +203,14 @@ void Engine::inkDeposit(const std::vector<SplatDab>& dabs, double now)
             float body = inkScatter(U.tool.color.xyz) * (addedPigment + pressed);
             if (pressed > 0.0f || body > 0.0f) {
                 float4 st = stain.read(xx, y);
-                stain.write(store16(f4(st.xyz + density * pressed, st.w + body), xx, y, 7), xx, y);
+                float3 add = density * pressed;
+                stain.write(store16(f4(st.xyz + add, st.w + body), xx, y, 7), xx, y);
+                // As k_inkDeposit: pressed marks are fixed.
+                float4 ld = lead.read(xx, y);
+                if (ld.w > 0.0f) {
+                    float before = st.x + st.y + st.z, after = before + add.x + add.y + add.z;
+                    lead.write(toHalf(f4(ld.xyz, after > 0.0f ? ld.w * before / after : 0.0f)), xx, y);
+                }
             }
         }
     }
@@ -235,6 +242,15 @@ void Engine::inkFine(const std::vector<int>& tiles, std::vector<uint8_t>& flags)
             cells[i] = inkFineMake(ink.read(rx, ry), paper.read(rx, ry), surf.read(rx, ry), oil.read(rx, ry),
                                    coarseAt(cField, rx, ry, CW, CH), dt, S);
         }
+        // As k_inkFine: eddy stream function at each cache cell's bottom-right corner.
+        constexpr int cside = side - 1;
+        float corner[cside * cside];
+        for (int k = 0; k < cside * cside; ++k) {
+            int cx = k % cside, cy = k / cside, j = cy * side + cx;
+            float2 x = f2(float(ox + cx), float(oy + cy)) + U.paperOrigin;
+            corner[k] = inkSwirlCorner(x, cells[j], cells[j + 1],
+                                       cells[j + side], cells[j + side + 1], U.time, S);
+        }
         uint8_t bits = 0;
         float4 reduced[side * side];
         for (int i = 0; i < side * side; ++i) reduced[i] = float4(0.0f);
@@ -244,6 +260,10 @@ void Engine::inkFine(const std::vector<int>& tiles, std::vector<uint8_t>& flags)
                 if (!inside(x, y)) continue;
                 int i = (ly + 1) * side + lx + 1;
                 InkFine me = cells[i], l = cells[i - 1], r = cells[i + 1], up = cells[i - side], dn = cells[i + side];
+                int k = (ly + 1) * cside + lx + 1;
+                me.sw = f2(corner[k] - corner[k - cside], corner[k - 1] - corner[k]);
+                l.sw.x = corner[k - 1] - corner[k - 1 - cside];
+                up.sw.y = corner[k - cside - 1] - corner[k - cside];
                 InkFlux fl = inkFaceFlux(me, l, f2(-1.0f, 0.0f), S);
                 InkFlux fr = inkFaceFlux(me, r, f2(1.0f, 0.0f), S);
                 InkFlux fu = inkFaceFlux(me, up, f2(0.0f, -1.0f), S);
@@ -253,7 +273,9 @@ void Engine::inkFine(const std::vector<int>& tiles, std::vector<uint8_t>& flags)
                 float3 pig = me.p - (fl.p + fr.p + fu.p + fd.p);
                 float shallow = min(min(l.h, r.h), min(up.h, dn.h));
                 float sizing = coarseAt(cPaper, x, y, CW, CH).z;
-                InkLocalOut o = inkLocal(h, pig, shallow, me.grain, me.pore, me.m, sizing, S, me.dt);
+                float4 st = h > 0.0f ? stain.read(x, y) : float4(0.0f);
+                float4 ld = h > 0.0f ? lead.read(x, y) : float4(0.0f);
+                InkLocalOut o = inkLocal(h, pig, st.xyz, ld.w, shallow, me.grain, me.pore, me.m, sizing, S, me.dt);
                 float4 ol = oil.read(x, y);
                 if (ol.w > 0.0f && o.h > 0.0f) {
                     InkIntoPaint ip = inkIntoPaint(ol.xyz, ol.w, o.p, me.dt);
@@ -261,14 +283,16 @@ void Engine::inkFine(const std::vector<int>& tiles, std::vector<uint8_t>& flags)
                     oil.write(f4(ip.paint, ol.w), x, y);
                 }
                 inkNext.write(store16(f4(o.p, o.h), x, y, 0), x, y);
-                if (o.stainAdd.x + o.stainAdd.y + o.stainAdd.z > 0.0f) {
-                    float4 st = stain.read(x, y);
-                    stain.write(store16(f4(st.xyz + o.stainAdd, st.w), x, y, 7), x, y);
+                if (o.stainAdd.x != 0.0f || o.stainAdd.y != 0.0f || o.stainAdd.z != 0.0f) {
+                    if (h <= 0.0f) st = stain.read(x, y);
+                    stain.write(store16(f4(max(st.xyz + o.stainAdd, float3(0.0f)), st.w), x, y, 7), x, y);
                 }
+                if (h > 0.0f && o.open != ld.w) lead.write(toHalf(f4(ld.xyz, o.open)), x, y);
                 if (o.h > 0.0f) bits |= SPLAT_TILE_WET | SPLAT_TILE_CHANGED;
                 bool carried = me.h > 0.0f && length(me.u) > INK_FLOWING * S.resScale;
                 bool advanced = me.h <= INK_HWET && o.h > INK_HWET;
-                if (carried || advanced) bits |= SPLAT_TILE_FLOWING;
+                bool stirred = inkStirred(me, l, r, up, dn, S);
+                if (carried || advanced || stirred) bits |= SPLAT_TILE_FLOWING;
                 if (me.h > 0.0f || moved > 0.0f) bits |= SPLAT_TILE_CHANGED;
                 float4 sf = surf.read(x, y);
                 reduced[i] = f4(o.h, o.h > 0.0f ? 1.0f : 0.0f, o.absorbed, ol.w + sf.z);
@@ -384,6 +408,7 @@ std::vector<uint8_t> Engine::trackedWithHalo(double now) const
 
 void Engine::inkFrame(double now)
 {
+    U.time = float(now);   // as Renderer: document seconds (eddies turn over with it)
     const double slowInterval = 0.1, maxFast = 1.0 / 30, maxSlow = 0.25;
     size_t n = tileState.size();
     std::vector<uint8_t> fast(n, 0), wet(n, 0);
@@ -691,6 +716,8 @@ void Engine::dryAll()
                 stain.write(toHalf(f4(st.xyz + wt.xyz, st.w)), x, y);
             }
             ink.write(z, x, y); inkNext.write(z, x, y);
+            float4 ld = lead.read(x, y);
+            if (ld.w != 0.0f) lead.write(f4(ld.xyz, 0.0f), x, y);
         }
     }
     for (Tex4* t : {&cWater, &cField, &cFieldNext}) std::fill(t->d.begin(), t->d.end(), float4(0.0f));
