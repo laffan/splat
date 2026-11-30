@@ -1,10 +1,11 @@
 // CanvasViewController.swift
 //
-// Full-screen canvas with a two-row control panel on top:
-//   Canvas ▾ (tabs: background, scale) | options of the current tool (size,
-//     load, water, brush presence, density, colour)  ·  undo, dry, clear (centre)  ·  export (right)
-//   functions: replay resize, replay crop | documents | redraw progress
-// and a brush palette on the left edge, centred: one icon per tool.
+// Full-screen canvas with a control panel on top:
+//   Canvas ▾ (tabs: background, scale), Replay ▾ (resize, crop), redraw
+//   progress  ·  undo, dry time, dry, clear (centre)  ·  documents ▾, export
+// and a sidebar on the left edge: one icon per tool, the selected tool's
+// settings under it (hold one and slide up or down to change it), and
+// below the tools the saved presets (+ saves the current tool).
 // Two fingers zoom and pan the view; a two-finger tap undoes.
 
 import MetalKit
@@ -41,18 +42,22 @@ final class CanvasViewController: UIViewController {
     private var canvasSettings: CanvasSettingsViewController?
     private let surfaceControl = UISegmentedControl(items: ["Flat", "Graph", "Watercolor", "Dot"])
     private let toneControl = UISegmentedControl(items: ["Light", "Dark"])
-    private let sizeSlider = UISlider()
-    private let sizeValue = UILabel()
-    private let loadTitle = UILabel()
-    private let loadSlider = UISlider()
-    private let waterTitle = UILabel()
-    private let waterSlider = UISlider()
-    private let waterValue = UILabel()
-    private let presenceTitle = UILabel()
-    private let presenceSlider = UISlider()
-    private let densityTitle = UILabel()
-    private let densitySlider = UISlider()
+    // The selected tool's settings, shown under its icon in the sidebar.
+    private let sizeScrub = ScrubControl(title: "Size")
+    private let loadScrub = ScrubControl(title: "Load")
+    private let waterScrub = ScrubControl(title: "Water")
+    private let presenceScrub = ScrubControl(title: "Presence")
+    private let densityScrub = ScrubControl(title: "Density")
     private let colorWell = UIColorWell()
+    private let toolOptions = UIStackView()
+    private let toolColumn = UIStackView()
+    // Presets: saved tools, below the tools.
+    private var presets: [ToolPreset] = []
+    private let presetColumn = UIStackView()
+    // Dry time: how long a typical ink stroke stays wet.
+    private let dryTimeLabel = UILabel()
+    private let dryTimeSlider = UISlider()
+    private static let dryTimeRange: ClosedRange<Float> = 1...120
     private var exportButton = UIButton()
     private let errorLabel = UILabel()
 
@@ -63,12 +68,8 @@ final class CanvasViewController: UIViewController {
     private let progressLabel = UILabel()
     private var editButtons: [UIButton] = []
     private var undoButton: UIButton?
-    private var replayResizeButton = UIButton()
-    private var replayCropButton = UIButton()
+    private var replayButton = UIButton()
     private var docsButton = UIButton()
-    /// Second panel row: functions that act on the whole document. Add new
-    /// ones with `addFunction(_:)`.
-    private let functionsRow = UIStackView(arrangedSubviews: [])
     private var documents: [StrokeDocument] = []
     private var replayCropOverlay: ReplayCropOverlayView?
 
@@ -81,7 +82,7 @@ final class CanvasViewController: UIViewController {
                         sizeRange: 2...160),
         // Graphite by default; any colour gives a coloured pencil.
         .pencil: ToolPrefs(radius: 3.5, load: 1.0, color: CanvasViewController.srgb(13, 14, 17), sizeRange: 1...24),
-        .oil: ToolPrefs(radius: 40, load: 1.0, color: CanvasViewController.srgb(28, 52, 170), sizeRange: 8...400),
+        .oil: ToolPrefs(radius: 40, load: 1.0, color: CanvasViewController.srgb(28, 52, 170), sizeRange: 3...400),
         // Load is how fast the sponge drinks (Absorb); it has no colour.
         .sponge: ToolPrefs(radius: 20, load: 0.8, color: CanvasViewController.srgb(255, 255, 255), sizeRange: 4...200),
     ]
@@ -169,83 +170,61 @@ final class CanvasViewController: UIViewController {
         canvasButton = makeDropdown("Canvas")
         canvasButton.addTarget(self, action: #selector(canvasTapped), for: .touchUpInside)
 
-        // The current tool's options; the tool itself is picked in the
-        // brush palette on the left edge.
-        let sizeTitle = UILabel()
-        sizeTitle.text = "Size"
-        sizeSlider.minimumValue = 0
-        sizeSlider.maximumValue = 1
-        sizeSlider.addTarget(self, action: #selector(sizeChanged), for: .valueChanged)
-        preferWidth(sizeSlider, 150, minimum: 80)
-        sizeValue.font = .monospacedDigitSystemFont(ofSize: 15, weight: .regular)
-        sizeValue.widthAnchor.constraint(equalToConstant: 56).isActive = true
+        // Replay: redraw the recorded strokes at a new size or as a crop.
+        replayButton = makeDropdown("Replay")
+        replayButton.showsMenuAsPrimaryAction = true
+        replayButton.menu = UIMenu(title: "Replay", children: [
+            UIAction(title: "Resize", image: UIImage(systemName: "arrow.up.left.and.arrow.down.right")) { [weak self] _ in
+                self?.replayResizeTapped()
+            },
+            UIAction(title: "Crop", image: UIImage(systemName: "crop")) { [weak self] _ in
+                self?.replayCropTapped()
+            },
+        ])
+        progressLabel.font = .monospacedDigitSystemFont(ofSize: 15, weight: .regular)
 
-        loadSlider.minimumValue = 0
-        loadSlider.maximumValue = 1
-        loadSlider.addTarget(self, action: #selector(loadChanged), for: .valueChanged)
-        preferWidth(loadSlider, 100, minimum: 56)
-
-        // Ink dilution: 0 = straight ink, 1 = a very thin wash.
-        waterTitle.text = "Water"
-        waterSlider.minimumValue = 0
-        waterSlider.maximumValue = 1
-        waterSlider.addTarget(self, action: #selector(waterChanged), for: .valueChanged)
-        preferWidth(waterSlider, 100, minimum: 56)
-        waterValue.font = .monospacedDigitSystemFont(ofSize: 15, weight: .regular)
-        waterValue.widthAnchor.constraint(equalToConstant: 44).isActive = true
-
-        // Ink: how strongly the hairs mark the stroke.
-        presenceTitle.text = "Brush Presence"
-        presenceSlider.minimumValue = 0
-        presenceSlider.maximumValue = 1
-        presenceSlider.addTarget(self, action: #selector(presenceChanged), for: .valueChanged)
-        preferWidth(presenceSlider, 90, minimum: 56)
-
-        // Oil: how much of its brushed shape the paint keeps (relief).
-        densityTitle.text = "Density"
-        densitySlider.minimumValue = 0
-        densitySlider.maximumValue = 1
-        densitySlider.addTarget(self, action: #selector(densityChanged), for: .valueChanged)
-        preferWidth(densitySlider, 90, minimum: 56)
-
-        // The system colour picker (grid, spectrum and RGB sliders).
-        colorWell.supportsAlpha = false
-        colorWell.title = "Colour"
-        colorWell.addTarget(self, action: #selector(colorChanged), for: .valueChanged)
-
-        let toolOptions = UIStackView(arrangedSubviews: [sizeTitle, sizeSlider, sizeValue, loadTitle, loadSlider,
-                                                         waterTitle, waterSlider, waterValue,
-                                                         presenceTitle, presenceSlider,
-                                                         densityTitle, densitySlider, colorWell])
-        toolOptions.axis = .horizontal
-        toolOptions.spacing = 8
-        toolOptions.alignment = .center
-        toolOptions.setCustomSpacing(16, after: sizeValue)
-        toolOptions.setCustomSpacing(16, after: loadSlider)
-        toolOptions.setCustomSpacing(16, after: waterValue)
-        toolOptions.setCustomSpacing(16, after: presenceSlider)
-        toolOptions.setCustomSpacing(16, after: densitySlider)
-
-        let leftGroup = UIStackView(arrangedSubviews: [canvasButton, toolOptions])
+        let leftGroup = UIStackView(arrangedSubviews: [canvasButton, replayButton, progressLabel])
         leftGroup.axis = .horizontal
-        leftGroup.spacing = 16
+        leftGroup.spacing = 10
         leftGroup.alignment = .center
+        leftGroup.setCustomSpacing(16, after: replayButton)
+
+        // Dry time: how long a typical ink stroke stays wet (1 s to 2 min,
+        // on a log scale). Dry dries everything now, paint included.
+        dryTimeLabel.font = .monospacedDigitSystemFont(ofSize: 15, weight: .regular)
+        dryTimeLabel.setContentHuggingPriority(.required, for: .horizontal)
+        dryTimeLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 112).isActive = true
+        dryTimeSlider.minimumValue = 0
+        dryTimeSlider.maximumValue = 1
+        dryTimeSlider.addTarget(self, action: #selector(dryTimeMoved), for: .valueChanged)
+        dryTimeSlider.addTarget(self, action: #selector(dryTimeChanged), for: [.touchUpInside, .touchUpOutside, .touchCancel])
+        dryTimeSlider.accessibilityLabel = "Dry time"
+        preferWidth(dryTimeSlider, 140, minimum: 80)
 
         let undo = makeButton("Undo", #selector(undoTapped))
         let dry = makeButton("Dry", #selector(dryTapped))
+        dry.accessibilityHint = "Dries all ink and paint now."
         let clear = makeButton("Clear", #selector(clearTapped))
-        let centerGroup = UIStackView(arrangedSubviews: [undo, dry, clear])
+        let centerGroup = UIStackView(arrangedSubviews: [undo, dryTimeLabel, dryTimeSlider, dry, clear])
         centerGroup.axis = .horizontal
         centerGroup.spacing = 8
         centerGroup.alignment = .center
+        centerGroup.setCustomSpacing(16, after: undo)
+        centerGroup.setCustomSpacing(16, after: dry)
 
+        docsButton = makeDropdown("Documents")
+        docsButton.showsMenuAsPrimaryAction = true
         exportButton = makeButton("Export", #selector(exportTapped))
+        let rightGroup = UIStackView(arrangedSubviews: [docsButton, exportButton])
+        rightGroup.axis = .horizontal
+        rightGroup.spacing = 8
+        rightGroup.alignment = .center
 
-        // Top row: left group, centre group (centred on the panel while the
-        // tool options leave room, otherwise just after them), export right.
+        // One row: left group, centre group (centred on the panel while the
+        // sides leave room, otherwise just after the left group), right group.
         let topRow = UIView(frame: .zero)
         var rowConstraints: [NSLayoutConstraint] = []
-        for v in [leftGroup, centerGroup, exportButton] as [UIView] {
+        for v in [leftGroup, centerGroup, rightGroup] as [UIView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             topRow.addSubview(v)
             rowConstraints += [
@@ -261,31 +240,16 @@ final class CanvasViewController: UIViewController {
         rowConstraints += [
             leftGroup.leadingAnchor.constraint(equalTo: topRow.leadingAnchor),
             centerGroup.leadingAnchor.constraint(greaterThanOrEqualTo: leftGroup.trailingAnchor, constant: 24),
-            exportButton.leadingAnchor.constraint(greaterThanOrEqualTo: centerGroup.trailingAnchor, constant: 24),
-            exportButton.trailingAnchor.constraint(equalTo: topRow.trailingAnchor),
+            rightGroup.leadingAnchor.constraint(greaterThanOrEqualTo: centerGroup.trailingAnchor, constant: 24),
+            rightGroup.trailingAnchor.constraint(equalTo: topRow.trailingAnchor),
             centred, snug,
         ]
         NSLayoutConstraint.activate(rowConstraints)
-
-        // Functions row: replay (redraw the recorded strokes) and documents.
-        replayResizeButton = makeButton("Replay Resize", #selector(replayResizeTapped))
-        replayCropButton = makeButton("Replay Crop", #selector(replayCropTapped))
-        docsButton = makeDropdown("Documents")
-        docsButton.showsMenuAsPrimaryAction = true
-        progressLabel.font = .monospacedDigitSystemFont(ofSize: 15, weight: .regular)
-        functionsRow.axis = .horizontal
-        functionsRow.spacing = 10
-        functionsRow.alignment = .center
-        for v in [docsButton, progressLabel, UIView(frame: .zero)] as [UIView] { functionsRow.addArrangedSubview(v) }
-        functionsRow.setCustomSpacing(24, after: docsButton)
-        addFunction(replayResizeButton)
-        addFunction(replayCropButton)
         undoButton = undo
-        editButtons = [undo, dry, clear, replayResizeButton, replayCropButton, docsButton, exportButton]
+        editButtons = [undo, dry, clear, replayButton, docsButton, exportButton]
 
-        let stack = UIStackView(arrangedSubviews: [topRow, functionsRow])
+        let stack = UIStackView(arrangedSubviews: [topRow])
         stack.axis = .vertical
-        stack.spacing = 8
         stack.translatesAutoresizingMaskIntoConstraints = false
         panel.contentView.addSubview(stack)
 
@@ -311,12 +275,13 @@ final class CanvasViewController: UIViewController {
             errorLabel.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, multiplier: 0.8),
         ])
 
-        buildToolPalette()
+        buildToolPalette(below: panel)
+        updateDryTimeControl()
     }
 
-    /// Brush palette: a column of tool icons attached to the left edge of
-    /// the screen, centred vertically. The current tool is filled.
-    private func buildToolPalette() {
+    /// Sidebar on the left edge, under the panel: a column of tool icons with
+    /// the selected tool's settings under its icon, and below it the presets.
+    private func buildToolPalette(below panel: UIView) {
         let palette = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterial))
         palette.translatesAutoresizingMaskIntoConstraints = false
         palette.layer.cornerRadius = 14
@@ -324,10 +289,10 @@ final class CanvasViewController: UIViewController {
         palette.clipsToBounds = true
         view.addSubview(palette)
 
-        let column = UIStackView()
-        column.axis = .vertical
-        column.spacing = 6
-        column.translatesAutoresizingMaskIntoConstraints = false
+        toolColumn.axis = .vertical
+        toolColumn.spacing = 6
+        toolColumn.alignment = .center
+        toolColumn.translatesAutoresizingMaskIntoConstraints = false
         for kind in ToolKind.allCases {
             var config = UIButton.Configuration.plain()
             config.image = UIImage(systemName: Self.toolSymbols[kind] ?? "circle")
@@ -347,19 +312,141 @@ final class CanvasViewController: UIViewController {
             b.addAction(UIAction { [weak self] _ in self?.selectTool(kind) }, for: .touchUpInside)
             b.widthAnchor.constraint(equalToConstant: 60).isActive = true
             b.heightAnchor.constraint(equalToConstant: 60).isActive = true
-            column.addArrangedSubview(b)
+            toolColumn.addArrangedSubview(b)
             paletteButtons[kind] = b
         }
-        palette.contentView.addSubview(column)
 
+        // The selected tool's settings: hold one and slide up or down.
+        sizeScrub.addTarget(self, action: #selector(sizeChanged), for: .valueChanged)
+        loadScrub.addTarget(self, action: #selector(loadChanged), for: .valueChanged)
+        waterScrub.addTarget(self, action: #selector(waterChanged), for: .valueChanged)
+        presenceScrub.addTarget(self, action: #selector(presenceChanged), for: .valueChanged)
+        densityScrub.addTarget(self, action: #selector(densityChanged), for: .valueChanged)
+        presenceScrub.accessibilityLabel = "Brush Presence"
+        // The system colour picker (grid, spectrum and RGB sliders).
+        colorWell.supportsAlpha = false
+        colorWell.title = "Colour"
+        colorWell.addTarget(self, action: #selector(colorChanged), for: .valueChanged)
+        for v in [sizeScrub, loadScrub, waterScrub, presenceScrub, densityScrub] as [UIView] {
+            v.widthAnchor.constraint(equalToConstant: 68).isActive = true
+            toolOptions.addArrangedSubview(v)
+        }
+        toolOptions.addArrangedSubview(colorWell)
+        toolOptions.axis = .vertical
+        toolOptions.spacing = 2
+        toolOptions.alignment = .center
+        toolOptions.layoutMargins = UIEdgeInsets(top: 0, left: 0, bottom: 6, right: 0)
+        toolOptions.isLayoutMarginsRelativeArrangement = true
+
+        // Presets: + saves the current tool and its settings; tap one to use
+        // it, hold it to delete it.
+        let presetsPanel = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterial))
+        presetsPanel.translatesAutoresizingMaskIntoConstraints = false
+        presetsPanel.layer.cornerRadius = 14
+        presetsPanel.layer.maskedCorners = [.layerMaxXMinYCorner, .layerMaxXMaxYCorner]
+        presetsPanel.clipsToBounds = true
+        view.addSubview(presetsPanel)
+        var addConfig = UIButton.Configuration.plain()
+        addConfig.image = UIImage(systemName: "plus")
+        addConfig.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 17, weight: .semibold)
+        let add = UIButton(configuration: addConfig)
+        add.accessibilityLabel = "Save preset"
+        add.addAction(UIAction { [weak self] _ in self?.savePreset() }, for: .touchUpInside)
+        add.heightAnchor.constraint(equalToConstant: 36).isActive = true
+        let scroll = UIScrollView()
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.showsVerticalScrollIndicator = false
+        presetColumn.axis = .vertical
+        presetColumn.spacing = 2
+        presetColumn.alignment = .center
+        presetColumn.translatesAutoresizingMaskIntoConstraints = false
+        scroll.addSubview(presetColumn)
+        let presetStack = UIStackView(arrangedSubviews: [add, scroll])
+        presetStack.axis = .vertical
+        presetStack.spacing = 2
+        presetStack.translatesAutoresizingMaskIntoConstraints = false
+        presetsPanel.contentView.addSubview(presetStack)
+        palette.contentView.addSubview(toolColumn)
+
+        // The scroll view is as tall as its presets, up to the space left.
+        let fit = scroll.heightAnchor.constraint(equalTo: presetColumn.heightAnchor)
+        fit.priority = .defaultHigh
+        let g = view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
             palette.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            palette.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-            column.topAnchor.constraint(equalTo: palette.contentView.topAnchor, constant: 8),
-            column.bottomAnchor.constraint(equalTo: palette.contentView.bottomAnchor, constant: -8),
-            column.leadingAnchor.constraint(equalTo: palette.contentView.leadingAnchor, constant: 6),
-            column.trailingAnchor.constraint(equalTo: palette.contentView.trailingAnchor, constant: -6),
+            palette.topAnchor.constraint(equalTo: panel.bottomAnchor, constant: 12),
+            toolColumn.topAnchor.constraint(equalTo: palette.contentView.topAnchor, constant: 8),
+            toolColumn.bottomAnchor.constraint(equalTo: palette.contentView.bottomAnchor, constant: -8),
+            toolColumn.leadingAnchor.constraint(equalTo: palette.contentView.leadingAnchor, constant: 4),
+            toolColumn.trailingAnchor.constraint(equalTo: palette.contentView.trailingAnchor, constant: -4),
+            toolColumn.widthAnchor.constraint(equalToConstant: 72),
+
+            presetsPanel.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            presetsPanel.topAnchor.constraint(equalTo: palette.bottomAnchor, constant: 8),
+            presetsPanel.widthAnchor.constraint(equalTo: palette.widthAnchor),
+            presetsPanel.bottomAnchor.constraint(lessThanOrEqualTo: g.bottomAnchor, constant: -12),
+            presetStack.topAnchor.constraint(equalTo: presetsPanel.contentView.topAnchor, constant: 4),
+            presetStack.bottomAnchor.constraint(equalTo: presetsPanel.contentView.bottomAnchor, constant: -4),
+            presetStack.leadingAnchor.constraint(equalTo: presetsPanel.contentView.leadingAnchor, constant: 4),
+            presetStack.trailingAnchor.constraint(equalTo: presetsPanel.contentView.trailingAnchor, constant: -4),
+            presetColumn.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
+            presetColumn.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
+            presetColumn.leadingAnchor.constraint(equalTo: scroll.frameLayoutGuide.leadingAnchor),
+            presetColumn.trailingAnchor.constraint(equalTo: scroll.frameLayoutGuide.trailingAnchor),
+            fit,
         ])
+        presets = ToolPreset.load()
+        rebuildPresets()
+    }
+
+    // MARK: - Presets
+
+    private func savePreset() {
+        guard let p = prefs[currentTool] else { return }
+        let preset = ToolPreset(tool: currentTool.rawValue, radius: p.radius, load: p.load, water: p.water,
+                                presence: p.presence, paintDensity: p.paintDensity,
+                                color: ToolPreset.components(of: p.color))
+        guard !presets.contains(preset) else { return }
+        presets.append(preset)
+        ToolPreset.save(presets)
+        rebuildPresets()
+    }
+
+    private func applyPreset(_ preset: ToolPreset) {
+        let kind = preset.kind
+        guard var p = prefs[kind] else { return }
+        p.radius = min(max(preset.radius, p.sizeRange.lowerBound), p.sizeRange.upperBound)
+        p.load = preset.load
+        p.water = preset.water
+        p.presence = preset.presence
+        p.paintDensity = preset.paintDensity
+        p.color = preset.uiColor
+        prefs[kind] = p
+        selectTool(kind)
+    }
+
+    private func rebuildPresets() {
+        presetColumn.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        for (i, preset) in presets.enumerated() {
+            let range = prefs[preset.kind]?.sizeRange ?? 1...100
+            var config = UIButton.Configuration.plain()
+            config.image = preset.icon(sizeRange: range).withRenderingMode(.alwaysOriginal)
+            config.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 4)
+            let b = UIButton(configuration: config)
+            b.accessibilityLabel = "\(Self.toolNames[preset.kind] ?? "Tool") preset, size \(Int((preset.radius * 2).rounded())) px"
+            b.addAction(UIAction { [weak self] _ in self?.applyPreset(preset) }, for: .touchUpInside)
+            // Holding a preset offers to delete it.
+            b.menu = UIMenu(children: [
+                UIAction(title: "Delete Preset", image: UIImage(systemName: "trash"), attributes: .destructive) { [weak self] _ in
+                    guard let self = self, i < self.presets.count, self.presets[i] == preset else { return }
+                    self.presets.remove(at: i)
+                    ToolPreset.save(self.presets)
+                    self.rebuildPresets()
+                },
+            ])
+            b.heightAnchor.constraint(equalToConstant: 34).isActive = true
+            presetColumn.addArrangedSubview(b)
+        }
     }
 
     /// Preferred width that may shrink (to `minimum`) when the panel is
@@ -407,14 +494,6 @@ final class CanvasViewController: UIViewController {
         return UIButton(configuration: config)
     }
 
-    /// Adds a button to the functions row, after the existing functions.
-    private func addFunction(_ button: UIButton) {
-        let index = functionsRow.arrangedSubviews.firstIndex(where: { $0 === docsButton }) ?? functionsRow.arrangedSubviews.count
-        functionsRow.insertArrangedSubview(button, at: index)
-        if index > 0 { functionsRow.setCustomSpacing(10, after: functionsRow.arrangedSubviews[index - 1]) }
-        functionsRow.setCustomSpacing(24, after: button)
-    }
-
     private func showError(_ message: String) {
         if errorLabel.superview == nil {
             errorLabel.frame = view.bounds.insetBy(dx: 40, dy: 40)
@@ -432,31 +511,33 @@ final class CanvasViewController: UIViewController {
         currentTool = kind
         updateToolPalette()
         guard let p = prefs[kind] else { return }
-        sizeSlider.value = sliderValue(forRadius: p.radius, range: p.sizeRange)
-        loadSlider.value = p.load
-        waterSlider.value = p.water
-        presenceSlider.value = p.presence
-        densitySlider.value = p.paintDensity
+        // The settings sit under the selected tool's icon.
+        if let b = paletteButtons[kind], let at = toolColumn.arrangedSubviews.firstIndex(of: b) {
+            toolOptions.removeFromSuperview()
+            toolColumn.insertArrangedSubview(toolOptions, at: at + 1)
+        }
+        let range = p.sizeRange
+        sizeScrub.format = { [weak self] v in
+            let r = self?.radius(forSlider: v, range: range) ?? 0
+            return String(format: "%.0f px", r * 2)
+        }
+        sizeScrub.value = sliderValue(forRadius: p.radius, range: range)
+        loadScrub.title = kind == .oil ? "Paint" : kind == .sponge ? "Absorb" : "Load"
+        loadScrub.value = p.load
+        waterScrub.value = p.water
+        presenceScrub.value = p.presence
+        densityScrub.value = p.paintDensity
         colorWell.selectedColor = p.color
-        loadTitle.text = kind == .oil ? "Paint" : kind == .sponge ? "Absorb" : "Load"
-        loadTitle.isHidden = kind == .pencil
-        loadSlider.isHidden = kind == .pencil
-        let usesWater = kind == .ink
-        waterTitle.isHidden = !usesWater
-        waterSlider.isHidden = !usesWater
-        waterValue.isHidden = !usesWater
-        presenceTitle.isHidden = !usesWater
-        presenceSlider.isHidden = !usesWater
-        densityTitle.isHidden = kind != .oil
-        densitySlider.isHidden = kind != .oil
+        loadScrub.isHidden = kind == .pencil
+        waterScrub.isHidden = kind != .ink
+        presenceScrub.isHidden = kind != .ink
+        densityScrub.isHidden = kind != .oil
         colorWell.isHidden = kind == .sponge
         pushTool()
     }
 
     private func pushTool() {
         guard let p = prefs[currentTool] else { return }
-        sizeValue.text = String(format: "%.0f px", p.radius * 2)
-        waterValue.text = String(format: "%.0f%%", p.water * 100)
         renderer?.tool = ToolState(kind: currentTool, radius: p.radius, load: p.load, water: p.water,
                                    presence: p.presence, paintDensity: p.paintDensity,
                                    color: Self.linear(p.color))
@@ -514,39 +595,40 @@ final class CanvasViewController: UIViewController {
         guard next != currentSurface else { return }
         currentSurface = next
         renderer?.setSurface(next)
+        updateDryTimeControl()
     }
 
     @objc private func sizeChanged() {
         guard var p = prefs[currentTool] else { return }
-        p.radius = radius(forSlider: sizeSlider.value, range: p.sizeRange)
+        p.radius = radius(forSlider: sizeScrub.value, range: p.sizeRange)
         prefs[currentTool] = p
         pushTool()
     }
 
     @objc private func loadChanged() {
         guard var p = prefs[currentTool] else { return }
-        p.load = loadSlider.value
+        p.load = loadScrub.value
         prefs[currentTool] = p
         pushTool()
     }
 
     @objc private func presenceChanged() {
         guard var p = prefs[currentTool] else { return }
-        p.presence = presenceSlider.value
+        p.presence = presenceScrub.value
         prefs[currentTool] = p
         pushTool()
     }
 
     @objc private func densityChanged() {
         guard var p = prefs[currentTool] else { return }
-        p.paintDensity = densitySlider.value
+        p.paintDensity = densityScrub.value
         prefs[currentTool] = p
         pushTool()
     }
 
     @objc private func waterChanged() {
         guard var p = prefs[currentTool] else { return }
-        p.water = waterSlider.value
+        p.water = waterScrub.value
         prefs[currentTool] = p
         pushTool()
     }
@@ -556,6 +638,42 @@ final class CanvasViewController: UIViewController {
         p.color = c
         prefs[currentTool] = p
         pushTool()
+    }
+
+    // MARK: - Dry time
+
+    private func dryTime(forSlider v: Float) -> Float {
+        let lo = Self.dryTimeRange.lowerBound, hi = Self.dryTimeRange.upperBound
+        let s = lo * Float(pow(Double(hi / lo), Double(v)))
+        return s < 10 ? (s * 2).rounded() / 2 : s.rounded()
+    }
+
+    private func sliderValue(forDryTime s: Float) -> Float {
+        let lo = Self.dryTimeRange.lowerBound, hi = Self.dryTimeRange.upperBound
+        return Float(log(Double(min(max(s, lo), hi) / lo)) / log(Double(hi / lo)))
+    }
+
+    private static func dryTimeText(_ s: Float) -> String {
+        if s < 10 { return String(format: "Dry time %g s", (s * 2).rounded() / 2) }
+        if s < 60 { return String(format: "Dry time %.0f s", s) }
+        let whole = Int(s.rounded())
+        return String(format: "Dry time %d:%02d", whole / 60, whole % 60)
+    }
+
+    /// Shows the document's dry time (the paper's natural one until set).
+    private func updateDryTimeControl() {
+        let s = renderer?.document.currentDryTime ?? Renderer.naturalDryTime(paper: currentSurface.texture)
+        dryTimeSlider.value = sliderValue(forDryTime: s)
+        dryTimeLabel.text = Self.dryTimeText(s)
+    }
+
+    @objc private func dryTimeMoved() {
+        dryTimeLabel.text = Self.dryTimeText(dryTime(forSlider: dryTimeSlider.value))
+    }
+
+    @objc private func dryTimeChanged() {
+        renderer?.setDryTime(dryTime(forSlider: dryTimeSlider.value))
+        updateDryTimeControl()
     }
 
     // MARK: - Canvas resolution, redraw, documents
@@ -609,11 +727,13 @@ final class CanvasViewController: UIViewController {
         surfaceControl.selectedSegmentIndex = currentSurface.texture.rawValue
         toneControl.selectedSegmentIndex = currentSurface.dark ? 1 : 0
         updateCanvasControls()
+        updateDryTimeControl()
     }
 
     private func redrawProgress(_ p: Double?) {
         let busy = p != nil
         for b in editButtons { b.isEnabled = !busy }
+        dryTimeSlider.isEnabled = !busy
         scaleControl.isEnabled = !busy
         surfaceControl.isEnabled = !busy
         toneControl.isEnabled = !busy
@@ -642,7 +762,7 @@ final class CanvasViewController: UIViewController {
         if r.document.isEmpty { start(); return }
         let c = StrokeDocument.canvasSize(size: r.baseSize, scale: scale)
         let alert = UIAlertController(title: "New \(c.width) × \(c.height) canvas?",
-                                      message: "Changing the canvas scale clears the drawing. Replay Resize redraws it instead.",
+                                      message: "Changing the canvas scale clears the drawing. Replay > Resize redraws it instead.",
                                       preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { [weak self] _ in self?.updateCanvasControls() })
         alert.addAction(UIAlertAction(title: "Clear and resize", style: .destructive) { _ in start() })
@@ -655,11 +775,11 @@ final class CanvasViewController: UIViewController {
     }
 
     // Redraw every stroke at a new canvas size (aspect ratio kept).
-    @objc private func replayResizeTapped() {
+    private func replayResizeTapped() {
         guard let r = renderer else { return }
         let doc = r.document
         let size = doc.canvasSize
-        let alert = UIAlertController(title: "Replay Resize",
+        let alert = UIAlertController(title: "Replay: Resize",
                                       message: "Every stroke is redrawn at the new size, with brushes, paper and ink scaled to match. The aspect ratio is kept.",
                                       preferredStyle: .alert)
         alert.addTextField { f in f.text = "\(size.width)"; f.placeholder = "Width"; f.keyboardType = .numberPad }
@@ -681,7 +801,7 @@ final class CanvasViewController: UIViewController {
         present(alert, animated: true)
     }
 
-    @objc private func replayCropTapped() {
+    private func replayCropTapped() {
         guard let r = renderer, let cv = canvasView, replayCropOverlay == nil else { return }
         let scale = cv.contentScaleFactor
         let size = SIMD2<Float>(Float(r.document.canvasSize.width), Float(r.document.canvasSize.height))
@@ -697,12 +817,14 @@ final class CanvasViewController: UIViewController {
         cv.addSubview(overlay)
         replayCropOverlay = overlay
         for b in editButtons { b.isEnabled = false }
+        dryTimeSlider.isEnabled = false
     }
 
     private func endReplayCrop() {
         replayCropOverlay?.removeFromSuperview()
         replayCropOverlay = nil
         for b in editButtons { b.isEnabled = true }
+        dryTimeSlider.isEnabled = true
     }
 
     /// Replay Crop: the region becomes the document, its long edge drawn at the

@@ -25,7 +25,7 @@
 #define SPLAT_TOOL_INK      0
 #define SPLAT_TOOL_PENCIL   1
 #define SPLAT_TOOL_OIL      2
-#define SPLAT_TOOL_SPONGE   3   // drinks wet ink (k_inkDeposit)
+#define SPLAT_TOOL_SPONGE   3   // drinks wet ink (k_inkDeposit), smears ink, paint and pencil
 
 #define SPLAT_SURFACE_FLAT        0
 #define SPLAT_SURFACE_GRAPH       1
@@ -65,6 +65,8 @@
 #define TEX_BRUSH_INK_OUT 15
 #define TEX_LEAD        16  // rgb = optical density of the pencil colour laid here, a = share of the
                             // lodged ink a drying edge left that water can still lift
+#define TEX_BRUSH_LEAD_IN  17  // sponge: rgb = density of the graphite it carries, a = graphite amount
+#define TEX_BRUSH_LEAD_OUT 18
 
 #define BUF_UNIFORMS    0
 #define BUF_DABS        1
@@ -81,6 +83,7 @@
 // k_oilBrushLoad / k_oilBrush / k_oilCanvas modes (SplatUniforms.flags)
 #define SPLAT_EXCHANGE_OIL  0   // oil brush: paint + carried ink
 #define SPLAT_EXCHANGE_INK  1   // ink brush: mixes wet ink, drags wet paint
+#define SPLAT_EXCHANGE_SPONGE 2 // sponge: smears wet ink and paint, smudges pencil
 
 // k_composite modes (SplatUniforms.flags)
 #define SPLAT_COMPOSITE_VIEW   0   // on the current paper
@@ -127,7 +130,9 @@ typedef struct {
     float edgeTexture;      // fibre-scale irregularity of a wet front
     float resScale;         // canvas pixels per reference pixel (264 ppi)
     float swirl;            // eddies in a puddle that stir ink dropped in, px / s
-} SplatSurfaceParams;       // 64 bytes
+    float frontRate;        // how fast a wet front advances onto dry paper (dry time), 1 = natural
+    float padS0, padS1, padS2;
+} SplatSurfaceParams;       // 80 bytes
 
 // ---------------------------------------------------------------------------
 // The active tool.
@@ -246,6 +251,28 @@ static inline SplatSurfaceParams SplatDefaultSurface(int kind)
     // Eddies in a puddle: ink dropped into standing water wanders through
     // it before the water soaks in.
     p.swirl = 25.0f;
+    p.frontRate = 1.0f;
+    p.padS0 = p.padS1 = p.padS2 = 0.0f;
+    return p;
+}
+
+// Dry time: drying sped up (k > 1) or slowed (k < 1). Water evaporates and
+// soaks in, the fibres pass it on and dry, and pigment settles k times as
+// fast. Flow, mixing and eddies inside the wet area keep their pace, so a
+// slower drying wash stays workable for longer. Wet fronts advance onto dry
+// paper at frontRate: slowed far more steeply than k, because a wash that
+// stays deep keeps spilling. Measured on a broad water stroke (k from 1
+// down to 0.02), its widest wet area then stays within -15% .. +50% of
+// the natural one; with frontRate = k it covered the whole test canvas.
+static inline SplatSurfaceParams SplatSurfaceDrying(SplatSurfaceParams p, float k)
+{
+    p.evaporation  *= k;
+    p.absorbency   *= k;
+    p.moistureEvap *= k;
+    p.capillary    *= k;
+    p.settle       *= k;
+    float k2 = k * k;
+    p.frontRate    *= k >= 1.0f ? k : 0.003f + 0.997f * k2 * k2 * k2;
     return p;
 }
 

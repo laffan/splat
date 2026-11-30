@@ -72,6 +72,9 @@ int main(int argc, char** argv)
     e.init(W, H, surface, 264.0f / 25.4f * density, density);
     // Tuning: SPLAT_SWIRL overrides the strength of eddies in standing ink.
     if (getenv("SPLAT_SWIRL")) e.U.surface.swirl = float(atof(getenv("SPLAT_SWIRL")));
+    // SPLAT_DRY_K scales every drying rate (Renderer's dry-time slider).
+    const float dryK = getenv("SPLAT_DRY_K") ? float(atof(getenv("SPLAT_DRY_K"))) : 1.0f;
+    e.U.surface = SplatSurfaceDrying(e.U.surface, dryK);
     if (cropped) {
         e.U.paperOrigin = simd_float2{cropX, cropY} * density;
         e.paperInit();
@@ -115,7 +118,10 @@ int main(int argc, char** argv)
         e.U.tool.bristles = std::max(16.0f, std::min(radius * scale / density * 0.5f, 80.0f));
 
         if (flags & 4) e.dryAll();
-        if (surfaceChange >= 0) e.setSurface(surfaceChange);
+        if (surfaceChange >= 0) {
+            e.setSurface(surfaceChange);
+            e.U.surface = SplatSurfaceDrying(e.U.surface, dryK);
+        }
 
         if (tool == SPLAT_TOOL_PENCIL) {
             e.pencil(dabs);
@@ -138,7 +144,11 @@ int main(int argc, char** argv)
                 if (inkMixes) e.brushDab(d, SPLAT_EXCHANGE_INK, time);
             }
         } else if (tool == SPLAT_TOOL_SPONGE) {
-            e.inkDeposit(dabs, time);   // as Renderer: the sponge drinks wet ink
+            // As Renderer: the sponge drinks wet ink, then smears wet ink and
+            // paint and smudges pencil, starting clean each stroke.
+            if ((flags & 1) && !dabs.empty()) e.oilBrushLoad(dabs[0], load, SPLAT_EXCHANGE_SPONGE);
+            e.inkDeposit(dabs, time);
+            for (const SplatDab& d : dabs) e.brushDab(d, SPLAT_EXCHANGE_SPONGE, time);
         } else if (tool == SPLAT_TOOL_OIL) {
             // As Renderer: a stroke that resumes part-way loads what was left.
             if ((flags & 1) && !dabs.empty())

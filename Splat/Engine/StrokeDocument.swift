@@ -62,6 +62,9 @@ public enum DocumentEvent {
     case stroke(RecordedStroke)
     case dry(time: Double)
     case surface(kind: Int, time: Double)
+    /// How long a typical ink stroke stays wet from here on, in seconds
+    /// (nil: the paper's natural drying).
+    case dryTime(seconds: Float?, time: Double)
 
     /// Document time at which the event starts.
     public var time: Double {
@@ -69,6 +72,7 @@ public enum DocumentEvent {
         case .stroke(let s): return s.samples.first?.timestamp ?? 0
         case .dry(let t): return t
         case .surface(_, let t): return t
+        case .dryTime(_, let t): return t
         }
     }
 }
@@ -81,6 +85,13 @@ public final class StrokeDocument {
     public var paperOrigin: SIMD2<Float>
     /// Paper at the start of the document (later changes are events).
     public var surface: Int
+    /// Dry time at the start of the document (later changes are events).
+    public var dryTime: Float?
+    /// Dry time after the last change.
+    public var currentDryTime: Float? {
+        for e in events.reversed() { if case .dryTime(let s, _) = e { return s } }
+        return dryTime
+    }
     /// Canvas pixels per reference pixel when rendered: stroke geometry.
     public private(set) var scale: Float
     /// Canvas pixels per reference pixel of paper: paper grain and the
@@ -172,6 +183,11 @@ public final class StrokeDocument {
         append(.surface(kind: kind, time: time), undoable: false)
     }
 
+    public func recordDryTime(_ seconds: Float?, time: Double) {
+        endStroke()
+        append(.dryTime(seconds: seconds, time: time), undoable: false)
+    }
+
     /// Mirrors the renderer's Undo: removes the latest stroke or Dry that
     /// is still within the undo levels.
     public func undo() {
@@ -182,6 +198,7 @@ public final class StrokeDocument {
     }
 
     public func clear() {
+        dryTime = currentDryTime
         events.removeAll()
         ids.removeAll()
         undoable.removeAll()
@@ -193,7 +210,10 @@ public final class StrokeDocument {
     public func resetUndoToEnd() {
         undoable = []
         for (i, e) in events.enumerated().reversed() {
-            if case .surface = e { continue }
+            switch e {
+            case .surface, .dryTime: continue
+            default: break
+            }
             undoable.insert(ids[i], at: 0)
             if undoable.count == StrokeDocument.undoLevels { break }
         }
@@ -224,6 +244,7 @@ public final class StrokeDocument {
         let doc = StrokeDocument(name: name, size: cropSize, scale: s, surface: surface,
                                  paperOrigin: paperOrigin + origin,
                                  density: density * Float(longEdge) / fullLong)
+        doc.dryTime = dryTime
         for e in events {
             switch e {
             case .stroke(let stroke):
@@ -233,7 +254,7 @@ public final class StrokeDocument {
                     for i in part.samples.indices { part.samples[i].position -= origin }
                     doc.append(.stroke(part), undoable: false)
                 }
-            case .dry, .surface:
+            case .dry, .surface, .dryTime:
                 doc.append(e, undoable: false)
             }
         }

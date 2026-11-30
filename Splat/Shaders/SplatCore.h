@@ -666,6 +666,27 @@ SPL_INLINE float4 inkSponge(float2 x, SplatDab d, SplatToolParams T, float4 ink)
     return f4(max(ink.xyz, float3(0.0f)) * (h2 / h), h2);
 }
 
+// An ink brush with neither ink nor water is thirsty: under its nib it
+// blots up wet ink, water and suspended pigment together, and keeps it.
+SPL_CONSTANT float INK_BLOT_RATE  = 14.0f;   // per second at full contact
+SPL_CONSTANT float INK_BLOT_FLOOR = 0.03f;   // damp film it leaves
+
+SPL_INLINE float4 inkBlot(float k, float dt, float4 ink)
+{
+    float h = ink.w;
+    if (h <= INK_BLOT_FLOOR || k <= 0.0f) return ink;
+    float h2 = INK_BLOT_FLOOR + (h - INK_BLOT_FLOOR) * exp(-INK_BLOT_RATE * k * max(dt, 0.0f));
+    return f4(max(ink.xyz, float3(0.0f)) * (h2 / h), h2);
+}
+
+// How firmly the sponge touches canvas point x (0..1).
+SPL_INLINE float spongeContact(float2 x, SplatDab d, SplatToolParams T)
+{
+    float q = length(x - d.pos) / inkSpongeRadius(d.pressure, T);
+    if (q >= 1.0f) return 0.0f;
+    return (1.0f - smoothstep(0.55f, 1.0f, q)) * (0.35f + 0.65f * saturate(d.pressure));
+}
+
 // Water and pigment a single ink-brush dab adds at canvas point x.
 // `existing` is the water already there; a soaked spot takes less.
 SPL_INLINE InkDeposit inkBrushDeposit(float2 x, SplatDab d, SplatToolParams T,
@@ -909,6 +930,15 @@ SPL_INLINE float inkPin(InkFine r, SplatSurfaceParams S)
     return S.tauDry * (1.0f - 0.90f * r.m) / (0.25f + r.pore) * fibre;
 }
 
+// Flow into a dry or barely wet cell advances the wet front; it runs at
+// S.frontRate (the dry time's multiplier, 1 = natural), so a wash kept wet
+// longer stays workable without creeping further across the paper.
+SPL_INLINE float inkFrontRate(float hReceiver, SplatSurfaceParams S)
+{
+    float front = smoothstep(INK_HWET, 4.0f * INK_HWET, hReceiver);
+    return S.frontRate + (1.0f - S.frontRate) * front;
+}
+
 struct InkFlux {
     float  w;       // water a -> b
     float3 p;       // pigment a -> b
@@ -932,12 +962,13 @@ SPL_INLINE InkFlux inkFaceFlux(InkFine a, InkFine b, float2 n, SplatSurfaceParam
     // 1. Carried by the coarse flow (Courant number c, upwind donor).
     float c = clamp(dot(a.u + b.u, n) * 0.5f * dt, -INK_COURANT, INK_COURANT);
     float w = 0.0f;
-    if (c > 0.0f && a.h > 0.0f && (bWet || headA - b.z > inkPin(b, S))) w += c * a.h;
-    if (c < 0.0f && b.h > 0.0f && (aWet || headB - a.z > inkPin(a, S))) w += c * b.h;
+    if (c > 0.0f && a.h > 0.0f && (bWet || headA - b.z > inkPin(b, S))) w += c * a.h * inkFrontRate(b.h, S);
+    if (c < 0.0f && b.h > 0.0f && (aWet || headB - a.z > inkPin(a, S))) w += c * b.h * inkFrontRate(a.h, S);
 
     if (aWet && bWet) {
         // 2. Surface tension levels the film and feeds evaporating rims.
         float k = min(INK_LEVEL * s2 * dt * inkMobility(min(a.h, b.h)), 0.2f);
+        k *= inkFrontRate(headA > headB ? b.h : a.h, S);
         w += k * (headA - headB);
     } else if (aWet != bWet) {
         // 3. A deep enough bead spills over its pinned edge; thirsty fibres
@@ -946,7 +977,7 @@ SPL_INLINE InkFlux inkFaceFlux(InkFine a, InkFine b, float2 n, SplatSurfaceParam
         InkFine dry = aWet ? b : a;
         float sgn = aWet ? 1.0f : -1.0f;
         float excess = wet.z + wet.h - dry.z - inkPin(dry, S);
-        float spill = min(INK_SPILL * s2 * dt * inkMobility(wet.h), 0.2f) * max(excess, 0.0f);
+        float spill = min(INK_SPILL * S.frontRate * s2 * dt * inkMobility(wet.h), 0.2f) * max(excess, 0.0f);
         float wick = min(3.0f * S.absorbency * dry.pore * s2 * dt, 0.1f) * wet.h;
         w += sgn * (spill + wick);
     }
@@ -1445,10 +1476,9 @@ SPL_CONSTANT float INK_BRUSH_VOL    = 1.5f;   // liquid the tip of a full brush 
 SPL_CONSTANT float INK_BRUSH_MIX    = 0.30f;  // share of the shallower liquid mixed per dab
 SPL_CONSTANT float INK_BRUSH_THIRST = 0.30f;  // surface water a part-empty brush soaks up per dab
 SPL_CONSTANT float INK_BRUSH_FLUSH  = 0.03f;  // tip liquid replaced from the belly per dab
-SPL_CONSTANT float INK_LIFT         = 0.18f;  // settled pigment a clean wet brush lifts per dab
-SPL_CONSTANT float INK_DRY_LIFT     = 0.03f;  // ... from paper that has dried
+SPL_CONSTANT float INK_LIFT         = 0.18f;  // settled, still damp pigment a clean wet brush loosens per dab
 SPL_CONSTANT float INK_DRAG_PICK    = 0.80f;  // standing wet pigment a clean brush sweeps up per dab
-SPL_CONSTANT float INK_DRAG_GIVE    = 0.25f;  // share of swept pigment it lets go per dab
+SPL_CONSTANT float INK_DRAG_GIVE    = 0.60f;  // share of swept pigment a wet brush lets go per dab
 SPL_CONSTANT float INK_BODY         = 0.35f;  // brush body radius at no pressure, share of R
 
 SPL_INLINE float4 inkBrushLoadTexel(SplatToolParams T, float reservoir)
@@ -1491,16 +1521,23 @@ SPL_INLINE float inkBrushBody(float2 x, SplatDab d, SplatToolParams T, SplatSurf
 
 // Everything an ink brush's tip trades with the canvas in one dab: the
 // liquids mix under the nib (inkBrushMix), and where the belly passes
-// through standing ink a clean brush sweeps pigment along with it and lets
-// it go gradually, so a water brush drawn out of a wet line pulls a tail
-// that thins as it goes. A loaded brush lays its own ink instead.
+// through standing ink a clean brush sweeps pigment along with it. A wet
+// brush lets it go again within a few dabs, so it pushes wet ink ahead of
+// it rather than taking it away. An empty, dry brush (no ink, no water)
+// keeps what it picks up: it lifts colour without smearing it. A loaded
+// brush lays its own ink instead.
 SPL_INLINE InkPair inkBrushWork(float k, float body, float4 canvasInk, float4 brushInk, SplatToolParams T)
 {
     InkPair o = inkBrushMix(k, canvasInk, brushInk);
     float clean = (1.0f - inkStockShare(T)) * (0.5f + 0.5f * saturate(T.water));
     float standing = smoothstep(INK_HWET, INK_STAND_LO, o.canvas.w);
-    float pick = saturate(body * INK_DRAG_PICK * clean * standing);
-    float give = saturate(body * INK_DRAG_GIVE * clean);
+    // The belly's sweep fades out smoothly at its rim, (1 - q)^2 rather than
+    // the hemisphere's sqrt(1 - q): the brush and canvas sides sample the
+    // belly on different grids, and a steep rim left a faint ring per dab.
+    float b2 = body * body;
+    float sweep = 2.0f * b2 * b2;
+    float pick = saturate(sweep * INK_DRAG_PICK * clean * standing);
+    float give = inkLiquid(T) > 0.0f ? saturate(sweep * INK_DRAG_GIVE * clean) : 0.0f;
     float3 moved = pick * max(o.canvas.xyz, float3(0.0f)) - give * max(o.brush.xyz, float3(0.0f));
     o.canvas = f4(max(o.canvas.xyz - moved, float3(0.0f)), o.canvas.w);
     o.brush = f4(max(o.brush.xyz + moved, float3(0.0f)), o.brush.w);
@@ -1516,13 +1553,62 @@ SPL_INLINE float4 inkBrushFlush(float4 brushInk, SplatToolParams T, float reserv
     return lerp(brushInk, inkBrushLoadTexel(T, reservoir), f);
 }
 
-// Pigment that settled into still-damp fibres can be lifted again by a
-// cleaner, wetter brush; once the paper is dry only a little comes up.
+// Sponge, per dab: it smears what is still wet as it is dragged. It sweeps
+// up wet ink standing under it and lets part of it go further along (the
+// water itself it drinks, see inkSponge), and wipes graphite off the paper
+// tooth onto itself and onto the paper further on: a smudge. Wet paint it
+// picks up and lays down with the paint exchange (oilCanvasExchange), so
+// colours it drags through mix.
+SPL_CONSTANT float SPONGE_INK_PICK  = 0.45f;  // standing wet pigment swept up per dab, full contact
+SPL_CONSTANT float SPONGE_INK_GIVE  = 0.30f;  // share of carried pigment let go per dab
+SPL_CONSTANT float SPONGE_LEAD_PICK = 0.22f;  // graphite wiped up per dab, full contact
+SPL_CONSTANT float SPONGE_LEAD_GIVE = 0.26f;  // share of carried graphite rubbed back per dab
+
+SPL_INLINE InkPair spongeInkWork(float k, float4 canvasInk, float4 brushInk)
+{
+    float standing = smoothstep(INK_HWET, INK_STAND_LO, canvasInk.w);
+    float pick = saturate(k * SPONGE_INK_PICK * standing);
+    float give = saturate(k * SPONGE_INK_GIVE);
+    float3 moved = pick * max(canvasInk.xyz, float3(0.0f)) - give * max(brushInk.xyz, float3(0.0f));
+    InkPair o;
+    o.canvas = f4(max(canvasInk.xyz - moved, float3(0.0f)), canvasInk.w);
+    o.brush = f4(max(brushInk.xyz + moved, float3(0.0f)), brushInk.w);
+    return o;
+}
+
+// Graphite: (optical density rgb of its colour, amount), for the paper
+// (TEX_LEAD.rgb with TEX_SURF.r) and for the sponge (TEX_BRUSH_LEAD).
+struct LeadPair {
+    float4 canvas;
+    float4 brush;
+};
+
+SPL_INLINE LeadPair spongeLeadWork(float k, float4 canvasLead, float4 brushLead)
+{
+    float g = max(canvasLead.w, 0.0f);
+    float b = max(brushLead.w, 0.0f);
+    float up = saturate(k * SPONGE_LEAD_PICK) * g;
+    float down = saturate(k * SPONGE_LEAD_GIVE) * b;
+    LeadPair o;
+    float gLeft = g - up, bLeft = b - down;
+    o.canvas.w = gLeft + down;
+    o.brush.w = bLeft + up;
+    // Densities mix by amount, as leadMix does for fresh graphite.
+    o.canvas.xyz = o.canvas.w > 1e-6f ? (canvasLead.xyz * gLeft + brushLead.xyz * down) / o.canvas.w
+                                      : canvasLead.xyz;
+    o.brush.xyz = o.brush.w > 1e-6f ? (brushLead.xyz * bLeft + canvasLead.xyz * up) / o.brush.w
+                                    : brushLead.xyz;
+    return o;
+}
+
+// Pigment that settled into still-damp fibres is loosened again by a
+// cleaner, wetter brush, back into the water there, so the brush can push
+// it on; once the paper has dried it stays put.
 SPL_INLINE float inkLiftShare(float k, float moisture, float water, SplatToolParams T)
 {
     if (water <= INK_HWET) return 0.0f;
     float clean = (1.0f - inkStockShare(T)) * saturate(T.water);
-    return saturate(k * clean * (INK_LIFT * saturate(moisture) + INK_DRY_LIFT));
+    return saturate(k * clean * INK_LIFT * saturate(moisture));
 }
 
 

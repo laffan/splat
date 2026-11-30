@@ -11,6 +11,7 @@
 		080609668DFF3AB32D60D35F /* CanvasViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4A55BFF019DB56F1CDD968CE /* CanvasViewController.swift */; };
 		4E551943381EE753AFD9A99A /* CanvasView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 624329FAC2E21455963B6E81 /* CanvasView.swift */; };
 		3A2C9E7F1B5D4C6E8F0A1B33 /* ReplayCropOverlayView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4B3DAF801C6E5D7F9A1B2C44 /* ReplayCropOverlayView.swift */; };
+		7E1A2B3C4D5E6F708192A3B4 /* ToolSidebar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6D5FC1A23E806F9B1C3D4E66 /* ToolSidebar.swift */; };
 		808166C5BAB9450FD4D8EF6C /* StrokeEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2058E1A942335CEAFFB3935C /* StrokeEngine.swift */; };
 		BBAA600C09D89025293D56CB /* CanvasTiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCA4BA2DB6B4D53EE5CA50B6 /* CanvasTiles.swift */; };
 		5C4EB0912D7F6E8A0B2C3D55 /* StrokeDocument.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6D5FC1A23E807F9B1C3D4E66 /* StrokeDocument.swift */; };
@@ -25,6 +26,7 @@
 		4A55BFF019DB56F1CDD968CE /* CanvasViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "CanvasViewController.swift"; sourceTree = "<group>"; };
 		624329FAC2E21455963B6E81 /* CanvasView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "CanvasView.swift"; sourceTree = "<group>"; };
 		4B3DAF801C6E5D7F9A1B2C44 /* ReplayCropOverlayView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ReplayCropOverlayView.swift"; sourceTree = "<group>"; };
+		6D5FC1A23E806F9B1C3D4E66 /* ToolSidebar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ToolSidebar.swift"; sourceTree = "<group>"; };
 		2058E1A942335CEAFFB3935C /* StrokeEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "StrokeEngine.swift"; sourceTree = "<group>"; };
 		DCA4BA2DB6B4D53EE5CA50B6 /* CanvasTiles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "CanvasTiles.swift"; sourceTree = "<group>"; };
 		6D5FC1A23E807F9B1C3D4E66 /* StrokeDocument.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "StrokeDocument.swift"; sourceTree = "<group>"; };
@@ -83,6 +85,7 @@
 				4A55BFF019DB56F1CDD968CE /* CanvasViewController.swift */,
 				624329FAC2E21455963B6E81 /* CanvasView.swift */,
 				4B3DAF801C6E5D7F9A1B2C44 /* ReplayCropOverlayView.swift */,
+				6D5FC1A23E806F9B1C3D4E66 /* ToolSidebar.swift */,
 			);
 			path = App;
 			sourceTree = "<group>";
@@ -184,6 +187,7 @@
 				080609668DFF3AB32D60D35F /* CanvasViewController.swift in Sources */,
 				4E551943381EE753AFD9A99A /* CanvasView.swift in Sources */,
 				3A2C9E7F1B5D4C6E8F0A1B33 /* ReplayCropOverlayView.swift in Sources */,
+				7E1A2B3C4D5E6F708192A3B4 /* ToolSidebar.swift in Sources */,
 				808166C5BAB9450FD4D8EF6C /* StrokeEngine.swift in Sources */,
 				BBAA600C09D89025293D56CB /* CanvasTiles.swift in Sources */,
 				5C4EB0912D7F6E8A0B2C3D55 /* StrokeDocument.swift in Sources */,

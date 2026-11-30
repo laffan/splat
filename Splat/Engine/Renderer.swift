@@ -131,6 +131,8 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     var tool = ToolState(kind: .ink, radius: 15, load: 0.7, water: 0.5, color: SIMD3<Float>(0.004, 0.004, 0.005))
     private(set) var surface: SurfaceKind = .flat
+    /// Dry time the paint is simulated with (render side; see setDryTime).
+    private var dryTime: Float?
 
     /// The drawing as recorded strokes; the canvas is its rendering.
     private(set) var document = StrokeDocument(name: "Document 1", size: SIMD2<Float>(0, 0), scale: 1,
@@ -190,6 +192,9 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var brushB: MTLTexture!
     private var brushInkA: MTLTexture!
     private var brushInkB: MTLTexture!
+    // Graphite the sponge carries (rgb density, a amount).
+    private var brushLeadA: MTLTexture!
+    private var brushLeadB: MTLTexture!
     // Coarse ink grid (SPLAT_INK_COARSE px per cell).
     private var coarseW = 0
     private var coarseH = 0
@@ -206,6 +211,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     // or paint that was already on the canvas when it started.
     private var inkStrokeMixes = false
     private var inkStrokeOrigin = TileSet(capacity: 0)
+    // The sponge has reached paint this stroke, so it may lay some down.
+    private var spongeCarriesPaint = false
     private var blockGrid: CanvasTiles!
     private var pendingBlocks = TileSet(capacity: 0)
     private var dirty = TileSet(capacity: 0)
@@ -247,6 +254,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     private enum Edit {
         case stroke(Segment)
         case surface(SurfaceKind)
+        case dryTime(Float?)
         case clear
         case dry
         case undo
@@ -377,6 +385,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         brushB = makeTexture(.rgba32Float, br, br)
         brushInkA = makeTexture(.rgba16Float, br, br)
         brushInkB = makeTexture(.rgba16Float, br, br)
+        brushLeadA = makeTexture(.rgba16Float, br, br)
+        brushLeadB = makeTexture(.rgba16Float, br, br)
         let cs = Int(SPLAT_INK_COARSE)
         coarseW = (w + cs - 1) / cs
         coarseH = (h + cs - 1) / cs
@@ -442,6 +452,15 @@ final class Renderer: NSObject, MTKViewDelegate {
         enqueue(.export(transparent: transparent, completion: completion))
     }
 
+    /// How long a typical ink stroke stays wet, in seconds (nil: the
+    /// paper's natural drying). Applies from now on, and in replays.
+    func setDryTime(_ seconds: Float?) {
+        guard replay == nil else { return }
+        if strokes.isActive { strokeEnded(nil) }
+        document.recordDryTime(seconds, time: documentTime(CACurrentMediaTime()))
+        enqueue(.dryTime(seconds))
+    }
+
     func dryAll() {
         guard replay == nil else { return }
         if strokes.isActive { strokeEnded(nil) }
@@ -471,6 +490,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     func newDocument(scale: Float, name: String) -> StrokeDocument {
         let size = baseSize.x > 0 ? baseSize : document.size
         let doc = StrokeDocument(name: name, size: size, scale: scale, surface: surface.rawValue)
+        doc.dryTime = document.currentDryTime
         load(doc)
         return doc
     }
@@ -715,6 +735,9 @@ final class Renderer: NSObject, MTKViewDelegate {
             case .surface(let kind, _):
                 enqueue(.surface(SurfaceKind(rawValue: kind) ?? .flat))
                 r.next += 1
+            case .dryTime(let seconds, _):
+                enqueue(.dryTime(seconds))
+                r.next += 1
             }
         }
     }
@@ -806,6 +829,8 @@ final class Renderer: NSObject, MTKViewDelegate {
                 surface = next
                 encodePaper(encoder())
                 needsFullComposite = true
+            case .dryTime(let seconds):
+                dryTime = seconds
             case .clear:
                 metrics?.touchdowns.removeAll()
                 undoStack.forEach(recycle)
@@ -822,6 +847,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 compute = nil
                 document = doc
                 surface = SurfaceKind(rawValue: doc.surface) ?? .flat
+                dryTime = doc.dryTime
                 let size = doc.canvasSize
                 if size.width != canvasWidth || size.height != canvasHeight {
                     allocateCanvas(width: size.width, height: size.height)
@@ -947,6 +973,37 @@ final class Renderer: NSObject, MTKViewDelegate {
         cb.commit()
     }
 
+    // MARK: - Dry time
+
+    /// Seconds until the film of a typical ink stroke (radius 15, load 70%,
+    /// water 50%, 100 px long) has gone, by drying multiplier k
+    /// (SplatSurfaceDrying), measured in the harness for each paper.
+    private static let dryingK: [Float] = [10, 4, 2, 1, 0.5, 0.25, 0.12, 0.05, 0.02, 0.01]
+    private static let dryingSeconds: [SurfaceKind.Texture: [Float]] = [
+        .flat:       [0.8, 1.8, 3.1, 5.4, 10.5, 17.4, 32.6, 72.9, 162.8, 288.4],
+        .graph:      [0.6, 1.3, 2.3, 3.8, 6.8, 11.8, 21.0, 25.2, 59.2, 115.3],
+        .dot:        [0.6, 1.3, 2.3, 3.8, 6.8, 11.8, 21.0, 25.2, 59.2, 115.3],
+        .watercolor: [0.6, 1.2, 2.1, 3.7, 6.9, 11.4, 22.1, 49.5, 123.1, 227.9],
+    ]
+
+    /// Natural dry time of a typical stroke on this paper, in seconds.
+    static func naturalDryTime(paper: SurfaceKind.Texture) -> Float {
+        dryingSeconds[paper]?[3] ?? 5
+    }
+
+    /// The drying multiplier that makes a typical stroke on `paper` stay
+    /// wet for `seconds` (log-log interpolation in the measured table).
+    static func dryingMultiplier(seconds: Float, paper: SurfaceKind.Texture) -> Float {
+        guard let table = dryingSeconds[paper] else { return 1 }
+        let t = log(max(seconds, 0.05))
+        var i = 0
+        while i < table.count - 2 && t > log(table[i + 1]) { i += 1 }
+        let t0 = log(table[i]), t1 = log(table[i + 1])
+        let f = (t - t0) / max(t1 - t0, 1e-4)
+        let k = exp(log(dryingK[i]) + f * (log(dryingK[i + 1]) - log(dryingK[i])))
+        return min(max(k, 0.002), 20)
+    }
+
     // MARK: - Uniforms
 
     private func uniforms(tool t: ToolState? = nil) -> SplatUniforms {
@@ -963,6 +1020,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         let L = simd_normalize(SIMD3<Float>(-0.45, -0.55, 0.70))
         u.light = SIMD4<Float>(L, 0)
         u.surface = SplatDefaultSurface(Int32(surface.rawValue))
+        if let seconds = dryTime {
+            u.surface = SplatSurfaceDrying(u.surface, Renderer.dryingMultiplier(seconds: seconds, paper: surface.texture))
+        }
         u.surface.resScale = document.density
         u.paperOrigin = document.paperOrigin * document.density
         u.tool = (t ?? tool).params
@@ -1061,9 +1121,10 @@ final class Renderer: NSObject, MTKViewDelegate {
     private func encodeSegment(_ seg: Segment, enc: MTLComputeCommandEncoder, now: Double) {
         let t = seg.tool
 
-        if seg.begins && (t.kind == .ink || t.kind == .oil) {
+        if seg.begins && t.kind != .pencil {
             // Fresh brush: oil loaded with the current colour; the ink brush
-            // with no paint and its tip full of its own ink (or water).
+            // with no paint and its tip full of its own ink (or water); the
+            // sponge clean.
             // Load: full at the start of a stroke; a redraw continuing part of
             // a stroke starts with the load the brush had there.
             var loaded = t
@@ -1072,13 +1133,15 @@ final class Renderer: NSObject, MTKViewDelegate {
             var u = uniforms(tool: loaded)
             u.dab.seed = t.seed
             u.dab.reservoir = reservoir
-            u.flags = t.kind == .ink ? Int32(SPLAT_EXCHANGE_INK) : Int32(SPLAT_EXCHANGE_OIL)
+            u.flags = exchangeMode(t.kind)
             setUniforms(enc, u)
             enc.setTexture(brushA, index: Int(TEX_BRUSH_OUT))
             enc.setTexture(brushInkA, index: Int(TEX_BRUSH_INK_OUT))
+            enc.setTexture(brushLeadA, index: Int(TEX_BRUSH_LEAD_OUT))
             dispatchRect(enc, "k_oilBrushLoad", width: Int(SPLAT_BRUSH_RES), height: Int(SPLAT_BRUSH_RES))
             oilStrokeCarriesInk = false
             inkStrokeMixes = false
+            spongeCarriesPaint = false
             if t.kind == .ink { inkTiles.snapshotTracked(into: &inkStrokeOrigin) }
         }
         guard !seg.dabs.isEmpty else { return }
@@ -1109,8 +1172,18 @@ final class Renderer: NSObject, MTKViewDelegate {
             encodeBrushExchange(seg.dabs, tool: t, mode: Int32(SPLAT_EXCHANGE_OIL), enc: enc, now: now)
 
         case .sponge:
-            // k_inkDeposit drinks the wet ink under it (U.tool.kind).
+            // k_inkDeposit drinks the wet ink under it (U.tool.kind); the
+            // exchange then smears wet ink and paint and smudges pencil.
             encodeDabTiles(seg, enc: enc, now: now)
+            encodeBrushExchange(seg.dabs, tool: t, mode: Int32(SPLAT_EXCHANGE_SPONGE), enc: enc, now: now)
+        }
+    }
+
+    private func exchangeMode(_ kind: ToolKind) -> Int32 {
+        switch kind {
+        case .ink: return Int32(SPLAT_EXCHANGE_INK)
+        case .sponge: return Int32(SPLAT_EXCHANGE_SPONGE)
+        default: return Int32(SPLAT_EXCHANGE_OIL)
         }
     }
 
@@ -1118,6 +1191,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     private func encodeBrushExchange(_ dabs: [Dab], tool t: ToolState, mode: Int32,
                                      enc: MTLComputeCommandEncoder, now: Double) {
         let oilMode = mode == Int32(SPLAT_EXCHANGE_OIL)
+        let spongeMode = mode == Int32(SPLAT_EXCHANGE_SPONGE)
         enc.setTexture(paper, index: Int(TEX_PAPER))
         enc.setTexture(base, index: Int(TEX_BASE))
         enc.setTexture(surf, index: Int(TEX_SURF))
@@ -1139,10 +1213,16 @@ final class Renderer: NSObject, MTKViewDelegate {
             enc.setTexture(brushB, index: Int(TEX_BRUSH_OUT))
             enc.setTexture(brushInkA, index: Int(TEX_BRUSH_INK_IN))
             enc.setTexture(brushInkB, index: Int(TEX_BRUSH_INK_OUT))
+            enc.setTexture(brushLeadA, index: Int(TEX_BRUSH_LEAD_IN))
+            enc.setTexture(brushLeadB, index: Int(TEX_BRUSH_LEAD_OUT))
             dispatchRect(enc, "k_oilBrush", width: Int(SPLAT_BRUSH_RES), height: Int(SPLAT_BRUSH_RES))
             if !r.isEmpty {
                 dispatchRect(enc, "k_oilCanvas", width: r.width, height: r.height)
-                if oilMode { grid.forEachTile(r) { oilTiles.insert($0) } }
+                // The sponge lays paint only where it has picked some up.
+                if spongeMode && !spongeCarriesPaint {
+                    grid.forEachTile(r) { if oilTiles.contains($0) { spongeCarriesPaint = true } }
+                }
+                if oilMode || spongeCarriesPaint { grid.forEachTile(r) { oilTiles.insert($0) } }
                 grid.forEachTile(r, margin: 1) { dirty.insert($0) }
                 // Wet ink this brush moves (or carries onward) keeps flowing
                 // and drying; plain paint strokes leave the ink passes idle.
@@ -1151,6 +1231,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             }
             swap(&brushA, &brushB)
             swap(&brushInkA, &brushInkB)
+            swap(&brushLeadA, &brushLeadB)
         }
     }
 

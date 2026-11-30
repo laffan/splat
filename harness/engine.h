@@ -34,7 +34,7 @@ struct Engine {
     SplatUniforms U{};          // canvas-wide fields kept here
     Tex4 paper, base, surf, oil, ink, inkNext, stain, lead;
     Tex4 cWater, cPaper, cField, cFieldNext;
-    Tex4 brushA, brushB, brushInkA, brushInkB;
+    Tex4 brushA, brushB, brushInkA, brushInkB, brushLeadA, brushLeadB;
     uint32_t frameSeed = 1;
 
     // Mirror of InkScheduler.
@@ -68,7 +68,7 @@ struct Engine {
     std::vector<uint8_t> stirTiles;
     void beginInkStroke(double now) { stirTiles = trackedWithHalo(now); }
     void oilBrushLoad(const SplatDab& first, float load, int mode = SPLAT_EXCHANGE_OIL);
-    void brushDab(const SplatDab& d, int mode, double now = 0);    // k_oilBrush + k_oilCanvas
+    void brushDab(const SplatDab& d, int mode, double now = 0);    // k_oilBrush + k_oilCanvas (oil, ink or sponge)
     void oilDab(const SplatDab& d, double now = 0) { brushDab(d, SPLAT_EXCHANGE_OIL, now); }
     void dryAll();
     void composite(std::vector<uint8_t>& rgb) const;

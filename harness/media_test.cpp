@@ -426,13 +426,13 @@ void waterBlend()
             double lifted = stainLost / std::max(underBrush, 1e-9);
             std::printf("water brush over dried ink: %.1f%% of the stain under it lifted\n", lifted * 100);
             check(fixed, "a water brush leaves dried ink away from it alone");
-            check(lifted > .005 && lifted < .2, "a water brush lifts dried ink only slightly");
+            check(lifted < .001, "a water brush does not lift dried ink");
         } else {
             std::printf("water brush: %.1f%% of the stroke's pigment carried below it, %.2f%% change in total\n",
                         carried / before * 100, (after - before) / before * 100);
-            check(carried > .02 * before, "a clean wet brush carries wet ink along its path");
-            // The brush tip keeps some colour and the belly flushes it.
-            check(after < before * 1.001 && after > before * .85, "blending neither creates pigment nor loses most of it");
+            check(carried > .05 * before, "a clean wet brush pushes wet ink along its path");
+            // It lets the ink go again within a few dabs: pushed, not taken.
+            check(after < before * 1.001 && after > before * .95, "a wet brush pushes wet ink without taking it away");
         }
     }
 }
@@ -486,6 +486,174 @@ void sponge()
             check(pigment1 < pigment0 && pigment1 > pigment0 * .5, "a sponge takes suspended pigment with the water, not the wash");
         }
     }
+}
+
+// The sponge dragged through each medium: it smears wet ink, smears and
+// mixes wet paint, smudges pencil, and leaves dried ink alone. An ink brush
+// with neither ink nor water blots wet ink up without smearing it.
+void spongeSmears()
+{
+    auto drag = [](Engine& e, int mode, float x0, float x1, float y, float radius) {
+        std::vector<SplatDab> path;
+        for (float x = x0; x <= x1; x += 3) {
+            auto d = contact(x, y, .8f);
+            d.ds = 3;
+            d.dt = 1.0f / 120;
+            d.speed = 360;
+            d.reservoir = 1;
+            path.push_back(d);
+        }
+        e.U.tool.radius = radius;
+        e.U.tool.kind = mode == SPLAT_EXCHANGE_SPONGE ? SPLAT_TOOL_SPONGE : SPLAT_TOOL_INK;
+        e.oilBrushLoad(path[0], e.U.tool.load, mode);
+        e.beginInkStroke(.1);
+        for (auto& d : path) {
+            e.inkDeposit({d}, .1);
+            e.brushDab(d, mode, .1);
+        }
+    };
+    // Region sums: inside the original mark (x < 50) and beyond it.
+    auto split = [](const Engine& e, auto value, double& in, double& beyond) {
+        in = beyond = 0;
+        for (int y = 0; y < e.H; ++y) for (int x = 0; x < e.W; ++x) (x < 50 ? in : beyond) += value(x, y);
+    };
+
+    {   // Pencil: graphite wiped along onto clean paper.
+        Engine e;
+        e.init(100, 48, SPLAT_SURFACE_FLAT, 264.0f / 25.4f);
+        e.U.tool.kind = SPLAT_TOOL_PENCIL;
+        e.U.tool.radius = 4;
+        e.U.tool.load = 1;
+        e.U.tool.color = {.004f, .0043f, .0052f, 1};
+        for (int row = 16; row <= 32; row += 3) e.pencil(inkLine(8, 46, float(row), 1));
+        auto g = [&](int x, int y) { return double(e.surf.read(x, y).x); };
+        double in0, beyond0, in1, beyond1;
+        split(e, g, in0, beyond0);
+        e.U.tool.load = .8f;
+        drag(e, SPLAT_EXCHANGE_SPONGE, 20, 80, 24, 12);
+        split(e, g, in1, beyond1);
+        std::printf("sponge on pencil: graphite beyond the hatching %.1f -> %.1f, in it %.1f -> %.1f\n",
+                    beyond0, beyond1, in0, in1);
+        check(beyond1 > .03 * in0 && in1 < in0, "a sponge smudges graphite along the stroke");
+        check(in1 + beyond1 <= in0 + beyond0 + 1e-3, "a smudge creates no graphite");
+    }
+    {   // Oil: paint picked up and laid further on, two colours mixed.
+        Engine e;
+        e.init(100, 48, SPLAT_SURFACE_FLAT, 264.0f / 25.4f);
+        e.U.tool.kind = SPLAT_TOOL_OIL;
+        e.U.tool.radius = 10;
+        e.U.tool.load = 1;
+        e.U.tool.bristles = 30;
+        for (int c = 0; c < 2; ++c) {
+            e.U.tool.color = c ? splat::f4(.6f, .05f, .03f, 1) : splat::f4(.04f, .1f, .55f, 1);
+            std::vector<SplatDab> stroke;
+            for (float x = 8; x <= 46; x += 2) {
+                auto d = contact(x, c ? 30.0f : 18.0f, .9f);
+                d.ds = 2;
+                d.dt = 1.0f / 120;
+                d.reservoir = 1;
+                stroke.push_back(d);
+            }
+            e.oilBrushLoad(stroke[0], 1);
+            for (auto& d : stroke) e.oilDab(d);
+        }
+        auto v = [&](int x, int y) { return double(e.oil.read(x, y).w); };
+        double in0, beyond0, in1, beyond1;
+        split(e, v, in0, beyond0);
+        e.U.tool.load = .8f;
+        drag(e, SPLAT_EXCHANGE_SPONGE, 20, 80, 24, 14);
+        split(e, v, in1, beyond1);
+        // Mixed: the smear beyond holds both the blue and the red.
+        double red = 0, blue = 0;
+        for (int y = 0; y < e.H; ++y) for (int x = 56; x < e.W; ++x) {
+            float4 o = e.oil.read(x, y);
+            red += o.w * o.x;
+            blue += o.w * o.z;
+        }
+        std::printf("sponge on wet paint: volume beyond %.1f -> %.1f, in the strokes %.1f -> %.1f, red %.2f blue %.2f beyond\n",
+                    beyond0, beyond1, in0, in1, red, blue);
+        check(beyond1 > .02 * in0, "a sponge smears wet paint along the stroke");
+        check(red > .1 * blue && blue > .1 * red, "a sponge drags two wet colours together");
+        check(in1 + beyond1 <= in0 + beyond0 + 1e-3, "a smear creates no paint");
+    }
+    for (int mode : {SPLAT_EXCHANGE_SPONGE, SPLAT_EXCHANGE_INK}) {
+        // Wet ink: the sponge smears it on; an empty dry brush lifts it.
+        Engine e;
+        e.init(100, 48, SPLAT_SURFACE_FLAT, 264.0f / 25.4f);
+        e.U.tool.kind = SPLAT_TOOL_INK;
+        e.U.tool.radius = 14;
+        e.U.tool.load = 1;
+        e.U.tool.water = .6f;
+        e.U.tool.color = {.05f, .1f, .5f, 1};
+        e.inkDeposit(inkLine(8, 44, 24, .9f), 0);
+        for (int i = 0; i < 6; ++i) e.inkSimStep(1.0f / 60);
+        auto m = [&](int x, int y) { return double(e.ink.read(x, y).x + e.stain.read(x, y).x); };
+        double in0, beyond0, in1, beyond1;
+        split(e, m, in0, beyond0);
+        e.U.tool.load = mode == SPLAT_EXCHANGE_SPONGE ? .8f : 0.0f;
+        e.U.tool.water = 0;
+        drag(e, mode, 14, 80, 24, 10);
+        for (int i = 0; i < 1800 && e.inkActive(); ++i) e.inkSimStep(1.0f / 60);
+        split(e, m, in1, beyond1);
+        if (mode == SPLAT_EXCHANGE_SPONGE) {
+            std::printf("sponge through wet ink: pigment beyond %.2f -> %.2f, in the stroke %.2f -> %.2f\n",
+                        beyond0, beyond1, in0, in1);
+            check(beyond1 > beyond0 + .03 * in0, "a sponge smears wet ink along the stroke");
+        } else {
+            std::printf("empty dry ink brush through wet ink: pigment beyond %.2f -> %.2f, in the stroke %.2f -> %.2f\n",
+                        beyond0, beyond1, in0, in1);
+            check(in1 < in0 * .9, "an empty dry ink brush lifts wet ink");
+            check(beyond1 < beyond0 + .01 * in0, "an empty dry ink brush does not smear what it lifts");
+        }
+    }
+}
+
+// Dry time: slower drying keeps a stroke wet for longer.
+void dryTime()
+{
+    double life[3]{};
+    float rates[3] = {4, 1, .25f};
+    for (int i = 0; i < 3; ++i) {
+        Engine e;
+        e.init(96, 48, SPLAT_SURFACE_FLAT, 264.0f / 25.4f);
+        e.U.surface = SplatSurfaceDrying(e.U.surface, rates[i]);
+        e.U.tool.kind = SPLAT_TOOL_INK;
+        e.U.tool.radius = 15;
+        e.U.tool.load = .7f;
+        e.U.tool.water = .5f;
+        e.U.tool.color = {.02f, .02f, .03f, 1};
+        e.inkDeposit(inkLine(16, 80, 24, .7f), 0);
+        while (life[i] < 120 && std::any_of(e.ink.d.begin(), e.ink.d.end(), [](float4 p) { return p.w > 0; })) {
+            e.inkSimStep(1.0f / 60);
+            life[i] += 1.0 / 60;
+        }
+    }
+    std::printf("dry time: stroke wet for %.1f s (4x faster drying), %.1f s, %.1f s (4x slower)\n", life[0], life[1], life[2]);
+    check(life[0] < life[1] * .6 && life[2] > life[1] * 1.8, "the dry time setting changes how long a stroke stays wet");
+
+    // A broad water stroke kept wet 20x longer: its wet area may grow
+    // somewhat past the natural one, but it must not creep across the paper.
+    int peak[2]{};
+    float slow[2] = {1, .05f};
+    for (int i = 0; i < 2; ++i) {
+        Engine e;
+        e.init(200, 120, SPLAT_SURFACE_FLAT, 264.0f / 25.4f);
+        e.U.surface = SplatSurfaceDrying(e.U.surface, slow[i]);
+        e.U.tool.kind = SPLAT_TOOL_INK;
+        e.U.tool.radius = 30;
+        e.U.tool.load = 0;
+        e.U.tool.water = 1;
+        e.U.tool.color = {.02f, .02f, .03f, 1};
+        e.inkDeposit(inkLine(50, 150, 60, .7f), 0);
+        for (int s = 0; s < 60 * 30; ++s) {
+            e.inkSimStep(1.0f / 60);
+            if (s % 30 != 0) continue;
+            int wet = int(std::count_if(e.ink.d.begin(), e.ink.d.end(), [](float4 p) { return p.w > splat::INK_HWET; }));
+            peak[i] = std::max(peak[i], wet);
+        }
+    }
+    std::printf("dry time: widest wet area of a water stroke %d px natural, %d px kept wet 20x longer\n", peak[0], peak[1]);
+    check(peak[1] < peak[0] * 1.6, "a slowly drying wash does not creep across the paper");
 }
 
 // Uneven sizing: a dried wash varies more at a few millimetres than the
@@ -621,6 +789,8 @@ int main()
     check(washed < marked, "more water softens the hair lines");
     waterBlend();
     sponge();
+    spongeSmears();
+    dryTime();
     mottling();
     resolutionMatch();
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
