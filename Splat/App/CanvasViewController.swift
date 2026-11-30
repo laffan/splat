@@ -255,7 +255,7 @@ final class CanvasViewController: UIViewController {
         stack.translatesAutoresizingMaskIntoConstraints = false
         panel.contentView.addSubview(stack)
 
-        let g = view.safeAreaLayoutGuide
+        let g = panelLayoutGuide()
         NSLayoutConstraint.activate([
             panel.topAnchor.constraint(equalTo: g.topAnchor, constant: 8),
             panel.leadingAnchor.constraint(equalTo: g.leadingAnchor, constant: 12),
@@ -280,6 +280,21 @@ final class CanvasViewController: UIViewController {
 
     /// Preferred width that may shrink (to `minimum`) when the panel is
     /// narrow, and below it rather than break the layout when it must.
+    /// The area the panel may use. On iPadOS 26 a resizable window puts its
+    /// close, minimise and full-screen buttons in the top-left corner, over
+    /// the app. The corner-adapted safe area is inset sideways around them,
+    /// so the panel starts to their right instead of under them. Builds made
+    /// with an older SDK run in compatibility mode, where the system keeps
+    /// those buttons in a bar above the app and the plain safe area is enough.
+    private func panelLayoutGuide() -> UILayoutGuide {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            return view.layoutGuide(for: .safeArea(cornerAdaptation: .horizontal))
+        }
+        #endif
+        return view.safeAreaLayoutGuide
+    }
+
     private func preferWidth(_ v: UIView, _ width: CGFloat, minimum: CGFloat) {
         let c = v.widthAnchor.constraint(equalToConstant: width)
         c.priority = .defaultHigh

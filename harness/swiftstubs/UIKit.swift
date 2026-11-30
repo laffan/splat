@@ -44,6 +44,9 @@ public class UITouch: Hashable { public typealias TouchType = UITouchType; publi
   public var altitudeAngle: CGFloat = 0; public var timestamp: Double = 0
   public func preciseLocation(in view: UIView?) -> CGPoint { .zero }
   public func azimuthUnitVector(in view: UIView?) -> CGVector { CGVector(dx: 1, dy: 0) }
+  public struct Properties: OptionSet { public let rawValue: Int; public init(rawValue: Int) { self.rawValue = rawValue }
+    public static let force = Properties(rawValue: 1) }
+  public var estimatedPropertiesExpectingUpdates: Properties = []
   public static func == (a: UITouch, b: UITouch) -> Bool { a === b }; public func hash(into h: inout Hasher) { h.combine(ObjectIdentifier(self)) } }
 public class UIEvent { public func coalescedTouches(for touch: UITouch) -> [UITouch]? { nil } }
 open class UIResponder {
