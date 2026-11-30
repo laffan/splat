@@ -289,7 +289,8 @@ public final class StrokeEngine {
             return max(0.5, 0.34 * max(r, 0.8))
         case .oil:
             // oilFootprint() in SplatCore.h.
-            let f = 0.18 + 0.82 * Float(pow(Double(min(max(pressure, 0), 1)), 0.75))
+            let p = min(max(pressure, 0), 1)
+            let f = max(p * (0.75 + 0.25 * p), 0.02)
             return max(1.0, 0.09 * R * f)
         }
     }
