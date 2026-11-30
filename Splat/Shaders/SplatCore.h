@@ -980,7 +980,10 @@ SPL_INLINE float2 oilCanvasPoint(float2 uv, SplatDab d, float R)
 // Footprint radius (relative to R) at a given pressure.
 SPL_INLINE float oilFootprint(float pressure)
 {
-    return 0.50f + 0.50f * pow(saturate(pressure), 0.65f);
+    // A light touch puts only the tip of the filbert on the canvas, so the
+    // stroke opens from a narrow line with pressure, like the ink brush but
+    // less steeply (ink starts at 0.07 of its radius, this at 0.18).
+    return 0.18f + 0.82f * pow(saturate(pressure), 0.75f);
 }
 
 // Bristle contact pattern in footprint space (q.y across, -1..1).

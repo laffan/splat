@@ -176,6 +176,7 @@ For an M1 trace, use the **Release** configuration and add `SPLAT_PROFILE=1` und
 | Ink / paint interaction | `BRUSH_INK_*`, `INK_INTO_PAINT`, `brushInkExchange()`, `inkTint()` in `SplatCore.h` |
 | Ink dilution curve (water slider) | `inkWaterMultiplier()`, `inkPigmentLoad()` in `SplatCore.h` |
 | Pencil darkness, saturation, tooth response, colour mixing | `GRAPHITE_*` constants, `pencilDab()`, `leadMix()`, `leadSheen()` in `SplatCore.h` |
+| Oil width with pressure (0.18 of full width at the lightest touch) | `oilFootprint()` in `SplatCore.h`, matched by `spacing(for:)` in `StrokeEngine.swift` |
 | Oil deposit/pickup rates, refill, opacity, relief | `OIL_*` constants, `oilBristles()`, `oilRefill()` in `SplatCore.h` |
 | Relief lighting, gloss | `composite()` in `SplatCore.h` |
 | Brush form per stroke (oil clumps, ink hairs, nib shape) | `oilBristles()`, `oilContact()`, `inkHairs()`, `inkNibCoords()`, `noise1Morph()` in `SplatCore.h` |
