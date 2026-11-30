@@ -262,8 +262,9 @@ void Engine::inkFine(const std::vector<int>& tiles, std::vector<uint8_t>& flags)
             bool in = inside(qx, qy);
             int rx = clamp(qx, 0, W - 1), ry = clamp(qy, 0, H - 1);
             float dt = in ? tileDt[size_t(tileOf(rx, ry))] : 0.0f;
+            float fib = inkFibre(f2(float(rx), float(ry)) + U.paperOrigin, S.resScale);
             cells[i] = inkFineMake(ink.read(rx, ry), paper.read(rx, ry), surf.read(rx, ry), oil.read(rx, ry),
-                                   coarseAt(cField, rx, ry, CW, CH), dt, S);
+                                   coarseAt(cField, rx, ry, CW, CH), dt, fib, S);
         }
         // As k_inkFine: eddy stream function at each cache cell's bottom-right corner.
         constexpr int cside = side - 1;
