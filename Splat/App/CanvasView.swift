@@ -11,6 +11,13 @@ final class CanvasView: MTKView {
 
     weak var renderer: Renderer?
     private var activeTouch: UITouch?
+    /// Touchdown samples held back while Apple Pencil still reports a
+    /// placeholder force for them (see feed(_:)).
+    private var heldSamples: [StylusSample] = []
+    private var strokeStarted = false
+
+    /// True while the Pencil is down on the canvas.
+    var isDrawing: Bool { activeTouch != nil }
 
     override init(frame: CGRect, device: MTLDevice?) {
         super.init(frame: frame, device: device)
@@ -54,12 +61,47 @@ final class CanvasView: MTKView {
                             azimuth: azimuth, timestamp: t.timestamp)
     }
 
+    /// Apple Pencil's first samples in a stroke carry an estimated force
+    /// (often a flat placeholder near a third of maximum) until the real
+    /// value arrives a few samples later. Starting the stroke on that guess
+    /// lays a heavy first dab, so the start is held until a measured force
+    /// comes in and the held samples take that force.
+    private func forceIsEstimated(_ t: UITouch) -> Bool {
+        t.type == .pencil && t.estimatedPropertiesExpectingUpdates.contains(.force)
+    }
+
+    private func feed(_ t: UITouch) {
+        let s = sample(t)
+        if strokeStarted {
+            renderer?.strokeMoved(s)
+            return
+        }
+        heldSamples.append(s)
+        // Never hold more than about 40 ms of input at 240 Hz.
+        if !forceIsEstimated(t) || heldSamples.count >= 10 {
+            startHeldStroke(force: forceIsEstimated(t) ? nil : s.force)
+        }
+    }
+
+    private func startHeldStroke(force: Float?) {
+        guard !strokeStarted, !heldSamples.isEmpty else { return }
+        var held = heldSamples
+        heldSamples.removeAll()
+        if let f = force {
+            for i in held.indices { held[i].force = f }
+        }
+        strokeStarted = true
+        renderer?.strokeBegan(held[0])
+        for s in held.dropFirst() { renderer?.strokeMoved(s) }
+    }
+
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard activeTouch == nil, let t = touches.first(where: { accepts($0) }) else { return }
         activeTouch = t
+        strokeStarted = false
+        heldSamples.removeAll()
         let all = event?.coalescedTouches(for: t) ?? [t]
-        renderer?.strokeBegan(sample(all.first ?? t))
-        for touch in all.dropFirst() { renderer?.strokeMoved(sample(touch)) }
+        for touch in all { feed(touch) }
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -67,20 +109,25 @@ final class CanvasView: MTKView {
         // Apple Pencil reports at 240 Hz; UIKit batches the extra samples
         // into coalesced touches delivered with each 120 Hz event.
         let all = event?.coalescedTouches(for: t) ?? [t]
-        for touch in all { renderer?.strokeMoved(sample(touch)) }
+        for touch in all { feed(touch) }
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let t = activeTouch, touches.contains(t) else { return }
         let all = event?.coalescedTouches(for: t) ?? [t]
-        for touch in all.dropLast() { renderer?.strokeMoved(sample(touch)) }
-        renderer?.strokeEnded(sample(t))
+        for touch in all.dropLast() { feed(touch) }
+        let last = sample(t)
+        // A stroke still held here began and ended within the estimate.
+        if !strokeStarted { startHeldStroke(force: forceIsEstimated(t) ? nil : last.force) }
+        renderer?.strokeEnded(last)
         activeTouch = nil
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let t = activeTouch, touches.contains(t) else { return }
-        renderer?.strokeEnded(nil)
+        if strokeStarted { renderer?.strokeEnded(nil) }
+        heldSamples.removeAll()
+        strokeStarted = false
         activeTouch = nil
     }
 }

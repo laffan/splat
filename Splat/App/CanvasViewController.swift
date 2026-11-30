@@ -1,10 +1,11 @@
 // CanvasViewController.swift
 //
-// Full-screen canvas with a three-row control panel on top:
-//   tool | surface | canvas scale (new canvas at n x the screen) | size
-//   undo, dry, clear | resize, crop, documents | export | redraw progress
-//   size | load | water, presence (ink) | colour well + quick swatches
-// Two fingers zoom and pan the view (double-tap with two to fit).
+// Full-screen canvas with a two-row control panel on top:
+//   Canvas ▾ (tabs: texture, scale) | Tool ▾ | tool options (size, load,
+//     water, presence, colour)  ·  undo, dry, clear (centre)  ·  export (right)
+//   functions: replay resize, replay crop | documents | redraw progress
+// Two fingers zoom and pan the view; a two-finger tap undoes, a two-finger
+// double tap fits the view.
 
 import MetalKit
 import UIKit
@@ -26,8 +27,11 @@ final class CanvasViewController: UIViewController {
     private var renderer: Renderer?
     private var canvasView: CanvasView?
 
-    private let toolControl = UISegmentedControl(items: ["Ink brush", "Pencil 4B", "Oil"])
-    private let surfaceControl = UISegmentedControl(items: ["Flat white", "Graph paper", "Watercolor"])
+    private static let toolNames: [ToolKind: String] = [.ink: "Ink brush", .pencil: "Pencil 4B", .oil: "Oil"]
+    private var toolButton = UIButton()
+    private var canvasButton = UIButton()
+    private var canvasSettings: CanvasSettingsViewController?
+    private let surfaceControl = UISegmentedControl(items: ["Flat", "Graph", "Watercolor"])
     private let sizeSlider = UISlider()
     private let sizeValue = UILabel()
     private let loadTitle = UILabel()
@@ -38,7 +42,6 @@ final class CanvasViewController: UIViewController {
     private let presenceTitle = UILabel()
     private let presenceSlider = UISlider()
     private let colorWell = UIColorWell()
-    private var swatchButtons: [UIButton] = []
     private var exportButton = UIButton()
     private let errorLabel = UILabel()
 
@@ -48,11 +51,15 @@ final class CanvasViewController: UIViewController {
     private let canvasLabel = UILabel()
     private let progressLabel = UILabel()
     private var editButtons: [UIButton] = []
-    private var resizeButton = UIButton()
-    private var cropButton = UIButton()
+    private var undoButton: UIButton?
+    private var replayResizeButton = UIButton()
+    private var replayCropButton = UIButton()
     private var docsButton = UIButton()
+    /// Second panel row: functions that act on the whole document. Add new
+    /// ones with `addFunction(_:)`.
+    private let functionsRow = UIStackView(arrangedSubviews: [])
     private var documents: [StrokeDocument] = []
-    private var cropOverlay: CropOverlayView?
+    private var replayCropOverlay: ReplayCropOverlayView?
 
     private var currentTool: ToolKind = .ink
     private var currentSurface: SurfaceKind = .flat
@@ -62,13 +69,6 @@ final class CanvasViewController: UIViewController {
         // Graphite by default; any colour gives a coloured pencil.
         .pencil: ToolPrefs(radius: 3.5, load: 1.0, color: CanvasViewController.srgb(13, 14, 17), sizeRange: 1...24),
         .oil: ToolPrefs(radius: 40, load: 1.0, color: CanvasViewController.srgb(28, 52, 170), sizeRange: 8...400),
-    ]
-
-    /// Quick test colours (sRGB): ivory black, sepia, ultramarine,
-    /// cadmium yellow, cadmium red, phthalo green, titanium white.
-    private static let swatches: [(Int, Int, Int)] = [
-        (12, 12, 14), (92, 52, 22), (28, 52, 170), (250, 205, 20),
-        (205, 30, 30), (10, 110, 80), (250, 250, 248),
     ]
 
     private static func srgb(_ r: Int, _ g: Int, _ b: Int) -> UIColor {
@@ -105,7 +105,14 @@ final class CanvasViewController: UIViewController {
         let fit = UITapGestureRecognizer(target: self, action: #selector(fitTapped))
         fit.numberOfTouchesRequired = 2
         fit.numberOfTapsRequired = 2
-        for g in [pinch, pan, fit] as [UIGestureRecognizer] {
+        // Two-finger tap: undo. It waits for the double tap, pinch and pan
+        // to fail, so zooming, panning or fitting the view never undoes.
+        let undoTap = UITapGestureRecognizer(target: self, action: #selector(twoFingerTapped))
+        undoTap.numberOfTouchesRequired = 2
+        undoTap.require(toFail: fit)
+        undoTap.require(toFail: pinch)
+        undoTap.require(toFail: pan)
+        for g in [pinch, pan, fit, undoTap] as [UIGestureRecognizer] {
             g.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
             cv.addGestureRecognizer(g)
         }
@@ -129,61 +136,45 @@ final class CanvasViewController: UIViewController {
         panel.clipsToBounds = true
         view.addSubview(panel)
 
-        toolControl.selectedSegmentIndex = 0
-        toolControl.addTarget(self, action: #selector(toolChanged), for: .valueChanged)
+        // Canvas settings: a dropdown (popover) with a tab per kind of setting.
         surfaceControl.selectedSegmentIndex = 0
         surfaceControl.addTarget(self, action: #selector(surfaceChanged), for: .valueChanged)
-
-        let undo = makeButton("Undo", #selector(undoTapped))
-        let dry = makeButton("Dry", #selector(dryTapped))
-        let clear = makeButton("Clear", #selector(clearTapped))
-        exportButton = makeButton("Export", #selector(exportTapped))
-        resizeButton = makeButton("Resolution Resize", #selector(resizeTapped))
-        cropButton = makeButton("Resolution Crop", #selector(cropTapped))
-        docsButton = makeButton("Documents", nil)
-        docsButton.showsMenuAsPrimaryAction = true
-        editButtons = [undo, dry, clear, resizeButton, cropButton, docsButton, exportButton]
-
         // New canvas at a multiple of the screen's resolution.
         scaleControl.selectedSegmentIndex = 0
         scaleControl.addTarget(self, action: #selector(scaleChanged), for: .valueChanged)
         canvasLabel.font = .monospacedDigitSystemFont(ofSize: 13, weight: .regular)
-        progressLabel.font = .monospacedDigitSystemFont(ofSize: 15, weight: .regular)
+        let scalePage = UIStackView(arrangedSubviews: [scaleControl, canvasLabel])
+        scalePage.axis = .vertical
+        scalePage.spacing = 8
+        canvasSettings = CanvasSettingsViewController(tabs: [("Texture", surfaceControl), ("Scale", scalePage)])
+        canvasButton = makeDropdown("Canvas")
+        canvasButton.addTarget(self, action: #selector(canvasTapped), for: .touchUpInside)
 
-        let row1 = UIStackView(arrangedSubviews: [toolControl, surfaceControl, scaleControl, canvasLabel, UIView()])
-        row1.axis = .horizontal
-        row1.spacing = 12
-        row1.alignment = .center
-
-        let rowButtons = UIStackView(arrangedSubviews: [undo, dry, clear, resizeButton, cropButton, docsButton,
-                                                        exportButton, progressLabel, UIView()])
-        rowButtons.axis = .horizontal
-        rowButtons.spacing = 10
-        rowButtons.alignment = .center
-        rowButtons.setCustomSpacing(24, after: clear)
-        rowButtons.setCustomSpacing(24, after: docsButton)
-        rowButtons.setCustomSpacing(24, after: exportButton)
+        // Tool: a pull-down menu; its options sit beside it.
+        toolButton = makeDropdown(Self.toolNames[.ink] ?? "")
+        toolButton.showsMenuAsPrimaryAction = true
+        toolButton.widthAnchor.constraint(equalToConstant: 132).isActive = true
 
         let sizeTitle = UILabel()
         sizeTitle.text = "Size"
         sizeSlider.minimumValue = 0
         sizeSlider.maximumValue = 1
         sizeSlider.addTarget(self, action: #selector(sizeChanged), for: .valueChanged)
-        preferWidth(sizeSlider, 200, minimum: 110)
+        preferWidth(sizeSlider, 150, minimum: 80)
         sizeValue.font = .monospacedDigitSystemFont(ofSize: 15, weight: .regular)
-        sizeValue.widthAnchor.constraint(equalToConstant: 64).isActive = true
+        sizeValue.widthAnchor.constraint(equalToConstant: 56).isActive = true
 
         loadSlider.minimumValue = 0
         loadSlider.maximumValue = 1
         loadSlider.addTarget(self, action: #selector(loadChanged), for: .valueChanged)
-        preferWidth(loadSlider, 140, minimum: 80)
+        preferWidth(loadSlider, 100, minimum: 56)
 
         // Ink dilution: 0 = straight ink, 1 = a very thin wash.
         waterTitle.text = "Water"
         waterSlider.minimumValue = 0
         waterSlider.maximumValue = 1
         waterSlider.addTarget(self, action: #selector(waterChanged), for: .valueChanged)
-        preferWidth(waterSlider, 140, minimum: 80)
+        preferWidth(waterSlider, 100, minimum: 56)
         waterValue.font = .monospacedDigitSystemFont(ofSize: 15, weight: .regular)
         waterValue.widthAnchor.constraint(equalToConstant: 44).isActive = true
 
@@ -192,46 +183,89 @@ final class CanvasViewController: UIViewController {
         presenceSlider.minimumValue = 0
         presenceSlider.maximumValue = 1
         presenceSlider.addTarget(self, action: #selector(presenceChanged), for: .valueChanged)
-        preferWidth(presenceSlider, 120, minimum: 70)
+        preferWidth(presenceSlider, 90, minimum: 56)
 
+        // The system colour picker (grid, spectrum and RGB sliders).
         colorWell.supportsAlpha = false
         colorWell.title = "Colour"
         colorWell.addTarget(self, action: #selector(colorChanged), for: .valueChanged)
 
-        var swatchViews: [UIView] = []
-        for (i, c) in Self.swatches.enumerated() {
-            let b = UIButton(type: .custom)
-            b.backgroundColor = Self.srgb(c.0, c.1, c.2)
-            b.layer.cornerRadius = 13
-            b.layer.borderWidth = 1
-            b.layer.borderColor = UIColor(white: 0.5, alpha: 0.6).cgColor
-            b.tag = i
-            b.widthAnchor.constraint(equalToConstant: 26).isActive = true
-            b.heightAnchor.constraint(equalToConstant: 26).isActive = true
-            b.addTarget(self, action: #selector(swatchTapped(_:)), for: .touchUpInside)
-            swatchButtons.append(b)
-            swatchViews.append(b)
+        let toolOptions = UIStackView(arrangedSubviews: [sizeTitle, sizeSlider, sizeValue, loadTitle, loadSlider,
+                                                         waterTitle, waterSlider, waterValue,
+                                                         presenceTitle, presenceSlider, colorWell])
+        toolOptions.axis = .horizontal
+        toolOptions.spacing = 8
+        toolOptions.alignment = .center
+        toolOptions.setCustomSpacing(16, after: sizeValue)
+        toolOptions.setCustomSpacing(16, after: loadSlider)
+        toolOptions.setCustomSpacing(16, after: waterValue)
+        toolOptions.setCustomSpacing(16, after: presenceSlider)
+
+        let leftGroup = UIStackView(arrangedSubviews: [canvasButton, toolButton, toolOptions])
+        leftGroup.axis = .horizontal
+        leftGroup.spacing = 10
+        leftGroup.alignment = .center
+        leftGroup.setCustomSpacing(16, after: toolButton)
+
+        let undo = makeButton("Undo", #selector(undoTapped))
+        let dry = makeButton("Dry", #selector(dryTapped))
+        let clear = makeButton("Clear", #selector(clearTapped))
+        let centerGroup = UIStackView(arrangedSubviews: [undo, dry, clear])
+        centerGroup.axis = .horizontal
+        centerGroup.spacing = 8
+        centerGroup.alignment = .center
+
+        exportButton = makeButton("Export", #selector(exportTapped))
+
+        // Top row: left group, centre group (centred on the panel while the
+        // tool options leave room, otherwise just after them), export right.
+        let topRow = UIView(frame: .zero)
+        var rowConstraints: [NSLayoutConstraint] = []
+        for v in [leftGroup, centerGroup, exportButton] as [UIView] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            topRow.addSubview(v)
+            rowConstraints += [
+                v.centerYAnchor.constraint(equalTo: topRow.centerYAnchor),
+                v.topAnchor.constraint(greaterThanOrEqualTo: topRow.topAnchor),
+                v.bottomAnchor.constraint(lessThanOrEqualTo: topRow.bottomAnchor),
+            ]
         }
+        let centred = centerGroup.centerXAnchor.constraint(equalTo: topRow.centerXAnchor)
+        centred.priority = .defaultLow
+        let snug = topRow.heightAnchor.constraint(equalToConstant: 0)
+        snug.priority = UILayoutPriority(1)
+        rowConstraints += [
+            leftGroup.leadingAnchor.constraint(equalTo: topRow.leadingAnchor),
+            centerGroup.leadingAnchor.constraint(greaterThanOrEqualTo: leftGroup.trailingAnchor, constant: 24),
+            exportButton.leadingAnchor.constraint(greaterThanOrEqualTo: centerGroup.trailingAnchor, constant: 24),
+            exportButton.trailingAnchor.constraint(equalTo: topRow.trailingAnchor),
+            centred, snug,
+        ]
+        NSLayoutConstraint.activate(rowConstraints)
 
-        let row2 = UIStackView(arrangedSubviews: [sizeTitle, sizeSlider, sizeValue, loadTitle, loadSlider,
-                                                  waterTitle, waterSlider, waterValue,
-                                                  presenceTitle, presenceSlider,
-                                                  colorWell] + swatchViews + [UIView()])
-        row2.axis = .horizontal
-        row2.spacing = 10
-        row2.alignment = .center
-        row2.setCustomSpacing(20, after: sizeValue)
-        row2.setCustomSpacing(20, after: loadSlider)
-        row2.setCustomSpacing(20, after: waterValue)
-        row2.setCustomSpacing(20, after: presenceSlider)
+        // Functions row: replay (redraw the recorded strokes) and documents.
+        replayResizeButton = makeButton("Replay Resize", #selector(replayResizeTapped))
+        replayCropButton = makeButton("Replay Crop", #selector(replayCropTapped))
+        docsButton = makeDropdown("Documents")
+        docsButton.showsMenuAsPrimaryAction = true
+        progressLabel.font = .monospacedDigitSystemFont(ofSize: 15, weight: .regular)
+        functionsRow.axis = .horizontal
+        functionsRow.spacing = 10
+        functionsRow.alignment = .center
+        for v in [docsButton, progressLabel, UIView(frame: .zero)] as [UIView] { functionsRow.addArrangedSubview(v) }
+        functionsRow.setCustomSpacing(24, after: docsButton)
+        addFunction(replayResizeButton)
+        addFunction(replayCropButton)
+        undoButton = undo
+        editButtons = [undo, dry, clear, replayResizeButton, replayCropButton, docsButton, exportButton]
 
-        let stack = UIStackView(arrangedSubviews: [row1, rowButtons, row2])
+        let stack = UIStackView(arrangedSubviews: [topRow, functionsRow])
         stack.axis = .vertical
         stack.spacing = 8
         stack.translatesAutoresizingMaskIntoConstraints = false
         panel.contentView.addSubview(stack)
 
-        let g = view.safeAreaLayoutGuide
+        let g = panelLayoutGuide()
         NSLayoutConstraint.activate([
             panel.topAnchor.constraint(equalTo: g.topAnchor, constant: 8),
             panel.leadingAnchor.constraint(equalTo: g.leadingAnchor, constant: 12),
@@ -254,12 +288,30 @@ final class CanvasViewController: UIViewController {
         ])
     }
 
-    /// Preferred width that may shrink (to `minimum`) when the panel is narrow.
+    /// Preferred width that may shrink (to `minimum`) when the panel is
+    /// narrow, and below it rather than break the layout when it must.
+    /// The area the panel may use. On iPadOS 26 a resizable window puts its
+    /// close, minimise and full-screen buttons in the top-left corner, over
+    /// the app. The corner-adapted safe area is inset sideways around them,
+    /// so the panel starts to their right instead of under them. Builds made
+    /// with an older SDK run in compatibility mode, where the system keeps
+    /// those buttons in a bar above the app and the plain safe area is enough.
+    private func panelLayoutGuide() -> UILayoutGuide {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            return view.layoutGuide(for: .safeArea(cornerAdaptation: .horizontal))
+        }
+        #endif
+        return view.safeAreaLayoutGuide
+    }
+
     private func preferWidth(_ v: UIView, _ width: CGFloat, minimum: CGFloat) {
         let c = v.widthAnchor.constraint(equalToConstant: width)
         c.priority = .defaultHigh
         c.isActive = true
-        v.widthAnchor.constraint(greaterThanOrEqualToConstant: minimum).isActive = true
+        let m = v.widthAnchor.constraint(greaterThanOrEqualToConstant: minimum)
+        m.priority = UILayoutPriority(999)
+        m.isActive = true
     }
 
     private func makeButton(_ title: String, _ action: Selector?) -> UIButton {
@@ -268,6 +320,25 @@ final class CanvasViewController: UIViewController {
         let b = UIButton(configuration: config)
         if let action = action { b.addTarget(self, action: action, for: .touchUpInside) }
         return b
+    }
+
+    /// A button that opens a menu or popover, marked with a chevron.
+    private func makeDropdown(_ title: String) -> UIButton {
+        var config = UIButton.Configuration.gray()
+        config.title = title
+        config.image = UIImage(systemName: "chevron.down")
+        config.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(scale: .small)
+        config.imagePlacement = .trailing
+        config.imagePadding = 6
+        return UIButton(configuration: config)
+    }
+
+    /// Adds a button to the functions row, after the existing functions.
+    private func addFunction(_ button: UIButton) {
+        let index = functionsRow.arrangedSubviews.firstIndex(where: { $0 === docsButton }) ?? functionsRow.arrangedSubviews.count
+        functionsRow.insertArrangedSubview(button, at: index)
+        if index > 0 { functionsRow.setCustomSpacing(10, after: functionsRow.arrangedSubviews[index - 1]) }
+        functionsRow.setCustomSpacing(24, after: button)
     }
 
     private func showError(_ message: String) {
@@ -285,7 +356,7 @@ final class CanvasViewController: UIViewController {
 
     private func selectTool(_ kind: ToolKind) {
         currentTool = kind
-        toolControl.selectedSegmentIndex = kind.rawValue
+        updateToolMenu()
         guard let p = prefs[kind] else { return }
         sizeSlider.value = sliderValue(forRadius: p.radius, range: p.sizeRange)
         loadSlider.value = p.load
@@ -335,8 +406,25 @@ final class CanvasViewController: UIViewController {
 
     // MARK: - Actions
 
-    @objc private func toolChanged() {
-        selectTool(ToolKind(rawValue: toolControl.selectedSegmentIndex) ?? .ink)
+    /// The tool dropdown shows the current tool and ticks it in its menu.
+    private func updateToolMenu() {
+        toolButton.configuration?.title = Self.toolNames[currentTool]
+        let actions = ToolKind.allCases.map { kind -> UIAction in
+            UIAction(title: Self.toolNames[kind] ?? "", state: kind == currentTool ? .on : .off) { [weak self] _ in
+                self?.selectTool(kind)
+            }
+        }
+        toolButton.menu = UIMenu(title: "Tool", children: actions)
+    }
+
+    @objc private func canvasTapped() {
+        guard let settings = canvasSettings, presentedViewController == nil else { return }
+        if let pop = settings.popoverPresentationController {
+            pop.sourceView = canvasButton
+            pop.sourceRect = canvasButton.bounds
+            pop.permittedArrowDirections = .up
+        }
+        present(settings, animated: true)
     }
 
     // The paper changes under the existing marks.
@@ -381,12 +469,6 @@ final class CanvasViewController: UIViewController {
         pushTool()
     }
 
-    @objc private func swatchTapped(_ sender: UIButton) {
-        guard let c = sender.backgroundColor else { return }
-        colorWell.selectedColor = c
-        colorChanged()
-    }
-
     // MARK: - Canvas resolution, redraw, documents
 
     /// Memory the app may still allocate (iPadOS reports it per process).
@@ -410,7 +492,7 @@ final class CanvasViewController: UIViewController {
         guard let r = renderer else { return }
         let doc = r.document
         let size = doc.canvasSize
-        canvasLabel.text = "\(size.width) × \(size.height)"
+        canvasLabel.text = "Now \(size.width) × \(size.height) px. A scale starts a new, blank canvas."
         let base = r.baseSize.x > 0 ? r.baseSize : doc.size
         for (i, s) in Self.scales.enumerated() {
             let c = StrokeDocument.canvasSize(size: base, scale: s)
@@ -469,19 +551,24 @@ final class CanvasViewController: UIViewController {
         if r.document.isEmpty { start(); return }
         let c = StrokeDocument.canvasSize(size: r.baseSize, scale: scale)
         let alert = UIAlertController(title: "New \(c.width) × \(c.height) canvas?",
-                                      message: "Changing the canvas scale clears the drawing. Resolution Resize redraws it instead.",
+                                      message: "Changing the canvas scale clears the drawing. Replay Resize redraws it instead.",
                                       preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { [weak self] _ in self?.updateCanvasControls() })
         alert.addAction(UIAlertAction(title: "Clear and resize", style: .destructive) { _ in start() })
-        present(alert, animated: true)
+        // The scale control lives in the canvas settings popover; close it first.
+        if presentedViewController != nil {
+            dismiss(animated: true) { [weak self] in self?.present(alert, animated: true) }
+        } else {
+            present(alert, animated: true)
+        }
     }
 
     // Redraw every stroke at a new canvas size (aspect ratio kept).
-    @objc private func resizeTapped() {
+    @objc private func replayResizeTapped() {
         guard let r = renderer else { return }
         let doc = r.document
         let size = doc.canvasSize
-        let alert = UIAlertController(title: "Resolution Resize",
+        let alert = UIAlertController(title: "Replay Resize",
                                       message: "Every stroke is redrawn at the new size, with brushes, paper and ink scaled to match. The aspect ratio is kept.",
                                       preferredStyle: .alert)
         alert.addTextField { f in f.text = "\(size.width)"; f.placeholder = "Width"; f.keyboardType = .numberPad }
@@ -503,37 +590,37 @@ final class CanvasViewController: UIViewController {
         present(alert, animated: true)
     }
 
-    @objc private func cropTapped() {
-        guard let r = renderer, let cv = canvasView, cropOverlay == nil else { return }
+    @objc private func replayCropTapped() {
+        guard let r = renderer, let cv = canvasView, replayCropOverlay == nil else { return }
         let scale = cv.contentScaleFactor
         let size = SIMD2<Float>(Float(r.document.canvasSize.width), Float(r.document.canvasSize.height))
         let topLeft = r.viewPoint(fromCanvasPoint: SIMD2<Float>(0, 0), scale: scale)
         let bottomRight = r.viewPoint(fromCanvasPoint: size, scale: scale)
         let canvasRect = CGRect(x: topLeft.x, y: topLeft.y, width: bottomRight.x - topLeft.x,
                                 height: bottomRight.y - topLeft.y).intersection(cv.bounds)
-        let overlay = CropOverlayView(frame: cv.bounds, limit: canvasRect)
+        let overlay = ReplayCropOverlayView(frame: cv.bounds, limit: canvasRect)
         overlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        overlay.onCancel = { [weak self] in self?.endCrop() }
-        overlay.onCrop = { [weak self] rect, only in self?.finishCrop(rect, asNew: false, onlyInside: only) }
-        overlay.onNew = { [weak self] rect, only in self?.finishCrop(rect, asNew: true, onlyInside: only) }
+        overlay.onCancel = { [weak self] in self?.endReplayCrop() }
+        overlay.onCrop = { [weak self] rect, only in self?.finishReplayCrop(rect, asNew: false, onlyInside: only) }
+        overlay.onNew = { [weak self] rect, only in self?.finishReplayCrop(rect, asNew: true, onlyInside: only) }
         cv.addSubview(overlay)
-        cropOverlay = overlay
+        replayCropOverlay = overlay
         for b in editButtons { b.isEnabled = false }
     }
 
-    private func endCrop() {
-        cropOverlay?.removeFromSuperview()
-        cropOverlay = nil
+    private func endReplayCrop() {
+        replayCropOverlay?.removeFromSuperview()
+        replayCropOverlay = nil
         for b in editButtons { b.isEnabled = true }
     }
 
-    /// Crop: the region becomes the document, its long edge drawn at the
+    /// Replay Crop: the region becomes the document, its long edge drawn at the
     /// current canvas's long edge; the strokes are magnified, the paper is
     /// not. New: the same, as another document. `onlyInside` redraws only
     /// the parts of strokes near the region.
-    private func finishCrop(_ rect: CGRect, asNew: Bool, onlyInside: Bool) {
+    private func finishReplayCrop(_ rect: CGRect, asNew: Bool, onlyInside: Bool) {
         guard let r = renderer, let cv = canvasView else { return }
-        endCrop()
+        endReplayCrop()
         let scale = cv.contentScaleFactor
         let doc = r.document
         let a = r.canvasPoint(fromViewPoint: CGPoint(x: rect.minX, y: rect.minY), scale: scale) / doc.scale
@@ -579,6 +666,13 @@ final class CanvasViewController: UIViewController {
     @objc private func fitTapped() { renderer?.resetView() }
 
     @objc private func undoTapped() { renderer?.undo() }
+
+    @objc private func twoFingerTapped() {
+        // Fingers resting on the glass while the Pencil draws are not an undo.
+        // Nor is a tap while the Undo button is off (a redraw or a crop).
+        guard canvasView?.isDrawing != true, undoButton?.isEnabled != false else { return }
+        undoTapped()
+    }
     @objc private func dryTapped() { renderer?.dryAll() }
     @objc private func clearTapped() { renderer?.clear() }
 
@@ -635,4 +729,48 @@ final class CanvasViewController: UIViewController {
         f.dateFormat = "yyyy-MM-dd HH.mm.ss"
         return f
     }()
+}
+
+/// Canvas settings, shown as a popover under the Canvas button: a tab per
+/// kind of setting (texture, scale), each with its own page of controls.
+/// The controls belong to the canvas view controller; this only lays them
+/// out. Add a tab by passing another (title, page).
+private final class CanvasSettingsViewController: UIViewController {
+
+    private let tabControl: UISegmentedControl
+    private let pages: [UIView]
+
+    init(tabs: [(String, UIView)]) {
+        tabControl = UISegmentedControl(items: tabs.map { $0.0 })
+        pages = tabs.map { $0.1 }
+        super.init(nibName: nil, bundle: nil)
+        modalPresentationStyle = .popover
+        preferredContentSize = CGSize(width: 460, height: 132)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        tabControl.selectedSegmentIndex = 0
+        tabControl.addTarget(self, action: #selector(tabChanged), for: .valueChanged)
+        let stack = UIStackView(arrangedSubviews: [tabControl as UIView] + pages)
+        stack.axis = .vertical
+        stack.spacing = 14
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(stack)
+        let g = view.safeAreaLayoutGuide
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: g.topAnchor, constant: 14),
+            stack.leadingAnchor.constraint(equalTo: g.leadingAnchor, constant: 16),
+            stack.trailingAnchor.constraint(equalTo: g.trailingAnchor, constant: -16),
+        ])
+        showSelectedTab()
+    }
+
+    @objc private func tabChanged() { showSelectedTab() }
+
+    private func showSelectedTab() {
+        for (i, page) in pages.enumerated() { page.isHidden = i != tabControl.selectedSegmentIndex }
+    }
 }

@@ -14,7 +14,7 @@ let ink = BrushConfig(kind: .ink, radius: 14, load: 1)
 let engine = StrokeEngine()
 engine.begin(sample(20, 30, 0, force: 0), config: ink)
 let first = engine.drainDabs()
-require(first.count == 1 && first[0].pressure == 0, "touchdown preserves zero pressure")
+require(first.isEmpty, "a brush lays no bead at touchdown")
 for i in 1...24 {
     engine.add(sample(20 + Float(i), 30, Double(i) / 240))
     if i.isMultiple(of: 2) { engine.tick(now: Double(i) / 240) }
@@ -31,8 +31,28 @@ let tail = engine.drainDabs()
 require(tail.last?.pos == SIMD2(45.6, 30), "stroke finishes at lift")
 require(abs(tail.reduce(0) { $0 + $1.dt } - 0.009) < 1e-5, "resuming does not redeposit time spent paused")
 
-engine.begin(sample(20, 20, 0, force: 0), config: BrushConfig(kind: .pencil, radius: 4, load: 1))
+// A brush that rests briefly after touchdown does not pool there, and its
+// first moving dab does not count the rest as dwell. A tap still marks.
+engine.begin(sample(50, 50, 0, force: 0.3), config: ink)
+for i in 1...12 {
+    engine.add(sample(50, 50, Double(i) / 240, force: 0.3))
+    engine.tick(now: Double(i) / 240)
+}
+require(!engine.hasPendingDabs, "no pool during the touchdown grace")
+for i in 1...12 { engine.add(sample(50 + Float(i), 50, 0.05 + Double(i) / 240, force: 0.3)) }
+let moving = engine.drainDabs()
+require(!moving.isEmpty && moving[0].dt < 0.02 && moving[0].pos.x > 50, "rest before moving is not dwell")
+engine.end(nil)
 _ = engine.drainDabs()
+for kind in [ToolKind.ink, .oil] {
+    engine.begin(sample(80, 80, 1, force: 0.3), config: BrushConfig(kind: kind, radius: 14, load: 1))
+    require(!engine.hasPendingDabs, "no touchdown dab")
+    engine.end(sample(80, 80, 1.02, force: 0.3))
+    let tap = engine.drainDabs()
+    require(tap.count == 1 && tap[0].ds > 0 && tap[0].dt > 0, "a tap leaves one dab")
+}
+engine.begin(sample(20, 20, 0, force: 0), config: BrushConfig(kind: .pencil, radius: 4, load: 1))
+require(engine.drainDabs().count == 1, "a pencil marks at first contact")
 for i in 1...30 {
     engine.add(sample(20, 20, Double(i) / 240, force: 0.6))
     engine.tick(now: Double(i) / 240)

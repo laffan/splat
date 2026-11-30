@@ -4,9 +4,9 @@ An iPad painting engine (Swift + Metal) aiming for the tactile realism of Art Se
 
 * **Tools:** ink brush, pencil (soft 4B graphite, or any colour), oil / heavy-body acrylic
 * **Surfaces:** flat white (smooth bristol), graph paper (uncoated, ¼" rule), cold-press watercolor paper. The paper can be switched under existing work.
-* **Controls:** size slider (ink up to 320 px, oil up to 800 px across, in screen pixels), ink/paint load slider, ink **water** slider (dilution), ink **presence** slider (hair marks), the standard iOS colour picker (UIColorWell, which has an RGB sliders tab), seven quick swatches, undo (2 levels), dry, clear, **export** (JPEG with the paper, or a transparent PNG)
-* **Resolution:** canvas scale buttons (1× to 4× the screen's pixels; new canvas), **Resolution Resize** and **Resolution Crop** (redraw the recorded strokes at a new size or for a region), **Documents** (switch between documents made with Crop → New)
-* **Input:** drawing is Apple Pencil only, read at 240 Hz via coalesced touches. Two fingers pinch to zoom and drag to pan; a two-finger double tap fits the canvas again.
+* **Controls:** a two-row panel. Top row: the **Canvas** dropdown (tabs: *Texture* for the paper, *Scale* for 1× to 4× the screen's pixels, which starts a new canvas), the **Tool** dropdown (ink brush, pencil 4B, oil) with that tool's options beside it (size slider: ink up to 320 px, oil up to 800 px across, in screen pixels; ink/paint load slider; ink **water** slider (dilution); ink **presence** slider (hair marks); the standard iOS colour picker, UIColorWell, which has an RGB sliders tab), then undo (2 levels), dry and clear in the centre and **export** (JPEG with the paper, or a transparent PNG) on the right
+* **Functions** (second row): **Replay Resize** and **Replay Crop** (redraw the recorded strokes at a new size or for a region), **Documents** (switch between documents made with Crop → New)
+* **Input:** drawing is Apple Pencil only, read at 240 Hz via coalesced touches. Two fingers pinch to zoom and drag to pan; a two-finger tap undoes (not while the Pencil is down), and a two-finger double tap fits the canvas again.
 
 Target device: iPad Pro with M1 (2021), iPadOS 17 or later.
 
@@ -42,7 +42,7 @@ The same marks on each paper (the paper was switched after drawing), and the tra
 
 ## How the engine works
 
-Everything is simulated per pixel on the GPU. At 1× the canvas is the size of the screen in landscape (2732 × 2048 on the 12.9"); the scale buttons and Resolution Resize change that (see *Resolution and redraw*).
+Everything is simulated per pixel on the GPU. At 1× the canvas is the size of the screen in landscape (2732 × 2048 on the 12.9"); the Canvas → Scale tab and Replay Resize change that (see *Resolution and redraw*).
 
 ### Canvas layers (bottom to top)
 
@@ -119,8 +119,8 @@ iPadOS lets an app use about 5 GB by default on the M1 iPad Pro. The *Increased 
 
 **Redraw.** Resize, Crop, New and switching documents reallocate the canvas and replay the record through the same renderer on a simulated clock: samples arrive at their recorded times, the ink flows and dries between strokes as it did, and idle stretches are skipped. A redraw takes most of each display refresh (28 ms of encoding), shows progress and ignores input until it finishes. It reproduces the drawing closely but not bit for bit (frame timing and dithering differ). Its cost is roughly the active time (strokes plus wet ink) of what is redrawn, at the new resolution.
 
-* **Resolution Resize** asks for a width and height and redraws at the largest scale that fits both (the aspect ratio is kept).
-* **Resolution Crop** shows a box to move and resize. **Crop** turns the region into the document, drawn so its long edge has as many pixels as the current canvas's long edge: a region half as wide is drawn at twice the size. **New** does the same into a new document and keeps the original; **Documents** switches between them (each switch redraws).
+* **Replay Resize** asks for a width and height and redraws at the largest scale that fits both (the aspect ratio is kept).
+* **Replay Crop** shows a box to move and resize. **Crop** turns the region into the document, drawn so its long edge has as many pixels as the current canvas's long edge: a region half as wide is drawn at twice the size. **New** does the same into a new document and keeps the original; **Documents** switches between them (each switch redraws).
   * Only the strokes are magnified. The paper keeps the density it has on the current canvas, and the paint's physical scale goes with the paper: grain, granulation and mottling, how far ink bleeds and the graphite tooth stay at paper size. The strokes are redrawn larger on the same paper rather than enlarged, so textures inside them are finer than in an enlargement and tones can differ a little. A document keeps two factors for this: `scale` (canvas pixels per unit of stroke geometry) and `density` (canvas pixels per unit of paper); Resize changes both, Crop only the first. On a magnified document the size slider still means pixels on screen; new strokes are recorded correspondingly smaller.
   * **Only strokes in the box** (on by default) redraws just the stretches of strokes that pass within reach of the box (a margin of three brush radii plus 40 px), each resumed with the brush load and travel it had there, and skips strokes that never come near. Turn it off to redraw every stroke whole, for paint dragged or ink carried in from further away.
 
@@ -176,6 +176,7 @@ For an M1 trace, use the **Release** configuration and add `SPLAT_PROFILE=1` und
 | Ink / paint interaction | `BRUSH_INK_*`, `INK_INTO_PAINT`, `brushInkExchange()`, `inkTint()` in `SplatCore.h` |
 | Ink dilution curve (water slider) | `inkWaterMultiplier()`, `inkPigmentLoad()` in `SplatCore.h` |
 | Pencil darkness, saturation, tooth response, colour mixing | `GRAPHITE_*` constants, `pencilDab()`, `leadMix()`, `leadSheen()` in `SplatCore.h` |
+| Oil width with pressure (0.18 of full width at the lightest touch) | `oilFootprint()` in `SplatCore.h`, matched by `spacing(for:)` in `StrokeEngine.swift` |
 | Oil deposit/pickup rates, refill, opacity, relief | `OIL_*` constants, `oilBristles()`, `oilRefill()` in `SplatCore.h` |
 | Relief lighting, gloss | `composite()` in `SplatCore.h` |
 | Brush form per stroke (oil clumps, ink hairs, nib shape) | `oilBristles()`, `oilContact()`, `inkHairs()`, `inkNibCoords()`, `noise1Morph()` in `SplatCore.h` |
@@ -185,7 +186,7 @@ For an M1 trace, use the **Release** configuration and add `SPLAT_PROFILE=1` und
 | Crop trimming margin | `StrokeDocument.parts(of:near:size:)` |
 | Colour-mixing weights | `pigmentConcentration()` in `SplatCore.h` |
 | Pencil pressure curve, dab spacing, brush load drain | `StrokeEngine.swift` |
-| Default sizes, slider ranges, swatches | `CanvasViewController.swift` |
+| Default sizes, slider ranges | `CanvasViewController.swift` |
 
 ## Verification harness (`harness/`)
 
@@ -209,9 +210,10 @@ To reproduce the small previews, run `build/strokegen swatch build/sample.dabs p
 ## Known limitations of this pass
 
 * No layers or saving to disk: documents live in memory for the session.
-* Changing the canvas scale clears the drawing (Resolution Resize redraws it instead).
+* Changing the canvas scale clears the drawing (Replay Resize redraws it instead).
 * A redraw takes about as long as the drawing was active (strokes plus ink drying), longer at higher resolution.
-* Pencil force estimates are used as first reported. iPadOS's later refined force values (`estimatedPropertiesExpectingUpdates`) and predicted touches are not used, because a stateful wet-media engine can't undo a prediction cheaply.
+* At touchdown, a stroke waits (up to about 40 ms) for the first measured Pencil force, and the samples before it take that force instead of iPadOS's placeholder estimate. After that, forces are used as first reported: later refinements (`touchesEstimatedPropertiesUpdated`) and predicted touches are not used, because a stateful wet-media engine can't undo a dab cheaply.
+* Ink and oil lay no dab at touchdown. The first dab comes when the brush moves, when ink has rested long enough to pool (0.12 s), or at lift for a tap.
 * The ink brush ignores tilt.
 * Dried ink is permanent except while the fibres are still damp; there is no re-wetting of fully dry ink.
 * The transparent PNG is exact over white. Glazes recovered by colour-to-alpha are approximations over other backgrounds.

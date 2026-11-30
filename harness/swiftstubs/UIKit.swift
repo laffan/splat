@@ -14,14 +14,17 @@ public struct CGRect { public var origin: CGPoint; public var size: CGSize; publ
 public class CGColor {}
 public class NSCoder {}
 public struct Selector { public init(_ s: String) {} }
-public class NSLayoutAnchor<T> { public func constraint(equalTo a: NSLayoutAnchor<T>, constant: CGFloat = 0) -> NSLayoutConstraint { NSLayoutConstraint() } }
+public class NSLayoutAnchor<T> { public func constraint(equalTo a: NSLayoutAnchor<T>, constant: CGFloat = 0) -> NSLayoutConstraint { NSLayoutConstraint() }
+  public func constraint(greaterThanOrEqualTo a: NSLayoutAnchor<T>, constant: CGFloat = 0) -> NSLayoutConstraint { NSLayoutConstraint() }
+  public func constraint(lessThanOrEqualTo a: NSLayoutAnchor<T>, constant: CGFloat = 0) -> NSLayoutConstraint { NSLayoutConstraint() } }
 public class NSLayoutXAxisAnchor: NSLayoutAnchor<NSLayoutXAxisAnchor> {}
 public class NSLayoutYAxisAnchor: NSLayoutAnchor<NSLayoutYAxisAnchor> {}
 public class NSLayoutDimension: NSLayoutAnchor<NSLayoutDimension> {
   public func constraint(equalToConstant c: CGFloat) -> NSLayoutConstraint { NSLayoutConstraint() }
   public func constraint(greaterThanOrEqualToConstant c: CGFloat) -> NSLayoutConstraint { NSLayoutConstraint() }
   public func constraint(lessThanOrEqualTo a: NSLayoutDimension, multiplier: CGFloat) -> NSLayoutConstraint { NSLayoutConstraint() } }
-public struct UILayoutPriority { public static let defaultHigh = UILayoutPriority(); public static let required = UILayoutPriority() }
+public struct UILayoutPriority { public init() {}; public init(_ v: Float) {}
+  public static let defaultHigh = UILayoutPriority(); public static let defaultLow = UILayoutPriority(); public static let required = UILayoutPriority() }
 public class NSLayoutConstraint { public var isActive = false; public var priority = UILayoutPriority.required; public class func activate(_ c: [NSLayoutConstraint]) {} }
 public class UILayoutGuide { public var topAnchor = NSLayoutYAxisAnchor(); public var leadingAnchor = NSLayoutXAxisAnchor(); public var trailingAnchor = NSLayoutXAxisAnchor() }
 public class UIColor { public init(red: CGFloat, green: CGFloat, blue: CGFloat, alpha: CGFloat) {}; public init(white: CGFloat, alpha: CGFloat) {}
@@ -41,6 +44,9 @@ public class UITouch: Hashable { public typealias TouchType = UITouchType; publi
   public var altitudeAngle: CGFloat = 0; public var timestamp: Double = 0
   public func preciseLocation(in view: UIView?) -> CGPoint { .zero }
   public func azimuthUnitVector(in view: UIView?) -> CGVector { CGVector(dx: 1, dy: 0) }
+  public struct Properties: OptionSet { public let rawValue: Int; public init(rawValue: Int) { self.rawValue = rawValue }
+    public static let force = Properties(rawValue: 1) }
+  public var estimatedPropertiesExpectingUpdates: Properties = []
   public static func == (a: UITouch, b: UITouch) -> Bool { a === b }; public func hash(into h: inout Hasher) { h.combine(ObjectIdentifier(self)) } }
 public class UIEvent { public func coalescedTouches(for touch: UITouch) -> [UITouch]? { nil } }
 open class UIResponder {
@@ -61,7 +67,10 @@ open class UIView: UIResponder {
   public var topAnchor = NSLayoutYAxisAnchor(); public var bottomAnchor = NSLayoutYAxisAnchor(); public var centerYAnchor = NSLayoutYAxisAnchor()
   public var leadingAnchor = NSLayoutXAxisAnchor(); public var trailingAnchor = NSLayoutXAxisAnchor(); public var centerXAnchor = NSLayoutXAxisAnchor()
   public var widthAnchor = NSLayoutDimension(); public var heightAnchor = NSLayoutDimension()
-  public var safeAreaLayoutGuide = UILayoutGuide() }
+  public var safeAreaLayoutGuide = UILayoutGuide()
+  public struct LayoutRegion { public enum AdaptivityAxis { case horizontal, vertical }
+    public static func safeArea(cornerAdaptation: AdaptivityAxis? = nil) -> LayoutRegion { LayoutRegion() } }
+  public func layoutGuide(for region: LayoutRegion) -> UILayoutGuide { safeAreaLayoutGuide } }
 public struct UIControlEvent: OptionSet { public let rawValue: UInt; public init(rawValue: UInt) { self.rawValue = rawValue }
   public static let valueChanged = UIControlEvent(rawValue: 4096); public static let touchUpInside = UIControlEvent(rawValue: 64) }
 open class UIControl: UIView { public typealias Event = UIControlEvent; public var isEnabled = true
@@ -74,9 +83,16 @@ public class UIFont { public static func monospacedDigitSystemFont(ofSize s: CGF
 public struct UIFontWeight { public static let regular = UIFontWeight() }
 public class UILabel: UIView { public var text: String?; public var font: UIFont?; public var textColor: UIColor?; public var numberOfLines = 1 }
 public enum UIButtonType: Int { case custom, system }
+public class UIImage { public init?(systemName: String) {}
+  public enum SymbolScale: Int { case small, medium, large }
+  public class SymbolConfiguration { public init(scale: SymbolScale) {} } }
+public struct NSDirectionalRectEdge: OptionSet { public let rawValue: UInt; public init(rawValue: UInt) { self.rawValue = rawValue }
+  public static let leading = NSDirectionalRectEdge(rawValue: 2); public static let trailing = NSDirectionalRectEdge(rawValue: 8) }
 public class UIButton: UIControl {
-  public var menu: UIMenu?; public var showsMenuAsPrimaryAction = false
-  public struct Configuration { public var title: String?; public static func gray() -> Configuration { Configuration() }; public static func filled() -> Configuration { Configuration() } }
+  public var menu: UIMenu?; public var showsMenuAsPrimaryAction = false; public var configuration: Configuration?
+  public struct Configuration { public var title: String?; public var image: UIImage?; public var preferredSymbolConfigurationForImage: UIImage.SymbolConfiguration?
+    public var imagePlacement: NSDirectionalRectEdge = .leading; public var imagePadding: CGFloat = 0
+    public static func gray() -> Configuration { Configuration() }; public static func filled() -> Configuration { Configuration() } }
   public convenience init(type: UIButtonType) { self.init(frame: .zero) }
   public convenience init(configuration: Configuration) { self.init(frame: .zero) } }
 public class UIVisualEffect {}
@@ -87,9 +103,14 @@ public enum NSLayoutConstraintAxis: Int { case horizontal, vertical }
 public enum UIStackViewAlignment: Int { case fill, center }
 public class UIStackView: UIView { public init(arrangedSubviews: [UIView]) { super.init(frame: .zero) }; public required init?(coder: NSCoder) { super.init(coder: coder) }
   public var axis: NSLayoutConstraintAxis = .horizontal; public var spacing: CGFloat = 0; public var alignment: UIStackViewAlignment = .fill
-  public func setCustomSpacing(_ s: CGFloat, after v: UIView) {} }
-public class UIPopoverPresentationController { public var sourceView: UIView?; public var sourceRect: CGRect = .zero }
-open class UIViewController: UIResponder { public override init() {}; open func viewDidLoad() {}; open func viewDidAppear(_ animated: Bool) {}; public var view: UIView! = UIView(frame: .zero)
+  public func setCustomSpacing(_ s: CGFloat, after v: UIView) {}; public var arrangedSubviews: [UIView] { [] }
+  public func addArrangedSubview(_ v: UIView) {}; public func insertArrangedSubview(_ v: UIView, at i: Int) {} }
+public struct UIPopoverArrowDirection: OptionSet { public let rawValue: UInt; public init(rawValue: UInt) { self.rawValue = rawValue }; public static let up = UIPopoverArrowDirection(rawValue: 1) }
+public class UIPopoverPresentationController { public var sourceView: UIView?; public var sourceRect: CGRect = .zero; public var permittedArrowDirections: UIPopoverArrowDirection = .up }
+public enum UIModalPresentationStyle: Int { case automatic, popover }
+open class UIViewController: UIResponder { public override init() {}; public init(nibName: String?, bundle: Bundle?) {}; open func viewDidLoad() {}
+  public var modalPresentationStyle: UIModalPresentationStyle = .automatic; public var preferredContentSize: CGSize = .zero
+  public var presentedViewController: UIViewController? { nil }; public func dismiss(animated: Bool, completion: (() -> Void)? = nil) {}; open func viewDidAppear(_ animated: Bool) {}; public var view: UIView! = UIView(frame: .zero)
   public var popoverPresentationController: UIPopoverPresentationController? { nil }
   open var prefersStatusBarHidden: Bool { false }; open var prefersHomeIndicatorAutoHidden: Bool { false }
   public func present(_ vc: UIViewController, animated: Bool, completion: (() -> Void)? = nil) {} }
@@ -106,7 +127,8 @@ public class UIMenu: UIMenuElement { public init(title: String = "", children: [
 public class UIAction: UIMenuElement { public init(title: String = "", state: UIMenuElement.State = .off, handler: @escaping (UIAction) -> Void) {} }
 public enum UIGestureRecognizerState: Int { case possible, began, changed, ended, cancelled, failed }
 open class UIGestureRecognizer { public init(target: Any?, action: Selector?) {}; public var allowedTouchTypes: [NSNumber] = []
-  public var state: UIGestureRecognizerState = .possible; public func location(in view: UIView?) -> CGPoint { .zero } }
+  public var state: UIGestureRecognizerState = .possible; public func location(in view: UIView?) -> CGPoint { .zero }
+  public func require(toFail other: UIGestureRecognizer) {} }
 public class UIPinchGestureRecognizer: UIGestureRecognizer { public var scale: CGFloat = 1 }
 public class UIPanGestureRecognizer: UIGestureRecognizer { public var minimumNumberOfTouches = 1
   public func translation(in view: UIView?) -> CGPoint { .zero }; public func setTranslation(_ t: CGPoint, in view: UIView?) {} }
