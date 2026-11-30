@@ -199,9 +199,10 @@ void Engine::inkDeposit(const std::vector<SplatDab>& dabs, double now)
             if (addedPigment > 0.0f || water > w4.w) {
                 ink.write(store16(f4(w4.xyz + density * addedPigment, water), xx, y, 0), xx, y);
             }
-            if (pressed > 0.0f) {
+            float body = inkScatter(U.tool.color.xyz) * (addedPigment + pressed);
+            if (pressed > 0.0f || body > 0.0f) {
                 float4 st = stain.read(xx, y);
-                stain.write(store16(f4(st.xyz + density * pressed, st.w), xx, y, 7), xx, y);
+                stain.write(store16(f4(st.xyz + density * pressed, st.w + body), xx, y, 7), xx, y);
             }
         }
     }
@@ -572,7 +573,7 @@ void Engine::brushDab(const SplatDab& dab, int mode, double now)
                                   : inkBrushContact(x, dab, U.tool, U.surface);
                 if (k > 0.002f) {
                     if (oilMode || ol.w > 0.0f || brush.v > 0.0f) {
-                        OilBakeOut bk = oilBake(base.read(p.x, p.y), ol.xyz, stain.read(p.x, p.y).xyz, 0.0f, float3(0.0f));
+                        OilBakeOut bk = oilBake(base.read(p.x, p.y), ol.xyz, stain.read(p.x, p.y), 0.0f, float3(0.0f));
                         OilSide canvas = oilCanvasForPickup(bk.oil, ol.w, sf.x, lead.read(p.x, p.y).xyz);
                         brush = oilBrushExchange(k, q, pr, canvas, brush);
                     }
@@ -622,10 +623,11 @@ void Engine::brushDab(const SplatDab& dab, int mode, double now)
             float4 st = stain.read(xx, y);
             if (wet.w > 0.0f) touchedWet = true;
             if (!oilMode) {
-                float3 lifted = inkLift(k, st.xyz, moistureAt(xx, y), wet.w, U.tool);
-                bool lift = lifted.x + lifted.y + lifted.z > 0.0f;
+                float share = inkLiftShare(k, moistureAt(xx, y), wet.w, U.tool);
+                float3 lifted = max(st.xyz, float3(0.0f)) * share;
+                bool lift = share > 0.0f && lifted.x + lifted.y + lifted.z + st.w > 0.0f;
                 if (lift) {
-                    st = f4(st.xyz - lifted, st.w);
+                    st = f4(st.xyz - lifted, st.w * (1.0f - share));
                     wet = f4(wet.xyz + lifted, wet.w);
                 }
                 wet = inkBrushMix(k, wet, sampleBrushInk(brushInkA, uv)).canvas;
@@ -635,7 +637,7 @@ void Engine::brushDab(const SplatDab& dab, int mode, double now)
                     continue;
                 }
             }
-            OilBakeOut bk = oilBake(base.read(xx, y), ol.xyz, st.xyz, sf.x, lead.read(xx, y).xyz);
+            OilBakeOut bk = oilBake(base.read(xx, y), ol.xyz, st, sf.x, lead.read(xx, y).xyz);
             OilSide canvas; canvas.c = bk.oil; canvas.v = ol.w;
             float before = canvas.v;
             canvas = oilCanvasExchange(k, q, pr, canvas, brush);
@@ -719,7 +721,9 @@ void Engine::compositeRGBA(std::vector<uint8_t>& rgba, bool clear) const
             ci.dryH = sf.z;
             ci.graphite = sf.x;
             ci.burnish = sf.y;
-            ci.stain = stain.read(x, y).xyz;
+            float4 inkStain = stain.read(x, y);
+            ci.stain = inkStain.xyz;
+            ci.body = inkStain.w;
             ci.susp = wt.xyz;
             ci.water = wt.w;
             ci.moist = moistureAt(x, y);

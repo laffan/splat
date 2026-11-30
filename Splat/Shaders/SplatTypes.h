@@ -54,7 +54,7 @@
 #define TEX_INK_NEXT    5   // fine ink pass output, copied back to TEX_INK
 #define TEX_CFIELD      6   // coarse: rg = velocity (fine px / s), b = fibre moisture
 #define TEX_CFIELD_NEXT 7
-#define TEX_STAIN       8   // rgb = deposited ink optical density
+#define TEX_STAIN       8   // rgb = deposited ink optical density, a = light ink body (scattering)
 #define TEX_DISPLAY     9   // composited sRGB image
 #define TEX_BRUSH_IN    10  // brush paint: rgb = colour, a = volume
 #define TEX_BRUSH_OUT   11

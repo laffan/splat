@@ -3,7 +3,7 @@
 An iPad painting engine (Swift + Metal) aiming for the tactile realism of Art Set 4's dry and wet media and Fresco's live oils. This first pass covers the engine only:
 
 * **Tools:** ink brush, pencil (soft 4B graphite, or any colour), oil / heavy-body acrylic
-* **Surfaces:** flat white (smooth bristol), graph paper (uncoated, ¼" rule), cold-press watercolor paper, and dot paper (the graph paper's stock with a 5 mm grid of grey dots), each in light or dark stock (a nearly black slate grey, with the rule and dots printed lighter than the paper). The paper can be switched under existing work. On dark paper, oil paint and coloured pencil show (they cover the paper); ink is a transparent dye, so dark inks barely show and light inks not at all.
+* **Surfaces:** flat white (smooth bristol), graph paper (uncoated, ¼" rule), cold-press watercolor paper, and dot paper (the graph paper's stock with a 5 mm grid of grey dots), each in light or dark stock (a nearly black slate grey, with the rule and dots printed lighter than the paper). The paper can be switched under existing work. On dark paper, oil paint and coloured pencil show (they cover the paper). Ink is a transparent dye with an opaque share that grows with how light the colour is, so white and pale inks cover the slate (less when diluted) while dark inks barely show, as on real black paper.
 * **Controls:** a two-row panel. Top row: the **Canvas** dropdown (tabs: *Background* for the paper texture beside a Light/Dark switch, *Scale* for 1× to 4× the screen's pixels, which starts a new canvas), the **Tool** dropdown (ink brush, pencil 4B, oil) with that tool's options beside it (size slider: ink up to 320 px, oil up to 800 px across, in screen pixels; ink/paint load slider; ink **water** slider (dilution); ink **presence** slider (hair marks); the standard iOS colour picker, UIColorWell, which has an RGB sliders tab), then undo (2 levels), dry and clear in the centre and **export** (JPEG with the paper, or a transparent PNG) on the right
 * **Functions** (second row): **Replay Resize** and **Replay Crop** (redraw the recorded strokes at a new size or for a region), **Documents** (switch between documents made with Crop → New)
 * **Input:** drawing is Apple Pencil only, read at 240 Hz via coalesced touches. Two fingers pinch to zoom and drag to pan; a two-finger tap undoes as soon as the fingers lift (not while the Pencil is down).
@@ -51,7 +51,7 @@ Everything is simulated per pixel on the GPU. At 1× the canvas is the size of t
 | `paper` | Procedural relief height, absorbency, albedo shading and printed rule for the chosen surface |
 | `base` | Dry reflectance under the wet paint as it would look on white paper, plus how much of the paper still shows through (alpha). The composite applies the current paper, so the surface can change under finished work |
 | `oil` | Wet paint colour + volume (thickness). Opaque in proportion to volume |
-| `stain` | Ink pigment deposited in the paper, as optical density (a transparent glaze) |
+| `stain` | Ink pigment deposited in the paper: rgb as optical density (a transparent glaze), a = the opaque, scattering share of light inks, which covers what is under it |
 | `ink` / `moist` | Surface water depth + suspended pigment; water held in the paper fibres |
 | `surf` | Pencil amount, burnish (compressed tooth), dried paint height |
 | `lead` | Pencil colour, as optical density; overlapping colours average their densities |
@@ -171,7 +171,7 @@ For an M1 trace, use the **Release** configuration and add `SPLAT_PROFILE=1` und
 | Ink deposit (the decal), hair marks | `inkBrushDeposit()`, `inkHairs()` in `SplatCore.h` |
 | Ink flow, pooling, rims, drying | `INK_*` constants, `inkFaceFlux()`, `inkPin()`, `inkLocal()`, `inkCoarseFace()`, `inkMoisture()` in `SplatCore.h` |
 | Uneven drying, edge texture per paper | `mottle`, `edgeTexture` in `SplatDefaultSurface()`; `paperSizing()` in `SplatCore.h` |
-| Wet brush blending | `INK_BRUSH_*`, `INK_LIFT`, `inkBrushMix()`, `inkBrushFlush()`, `inkLift()` in `SplatCore.h` |
+| Wet brush blending | `INK_BRUSH_*`, `INK_LIFT`, `inkBrushMix()`, `inkBrushFlush()`, `inkLiftShare()` in `SplatCore.h` |
 | Ink scheduling (rates, fresh window) | `InkScheduler` in `CanvasTiles.swift` |
 | Ink / paint interaction | `BRUSH_INK_*`, `INK_INTO_PAINT`, `brushInkExchange()`, `inkTint()` in `SplatCore.h` |
 | Ink dilution curve (water slider) | `inkWaterMultiplier()`, `inkPigmentLoad()` in `SplatCore.h` |

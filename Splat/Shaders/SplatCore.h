@@ -175,6 +175,38 @@ SPL_INLINE float3 inkDensity(float3 c)
     return -log(cc);
 }
 
+// Light inks are not only dyes: a white or pale ink carries an opaque,
+// scattering pigment that covers what is under it, so it shows on dark
+// paper where a dye has nothing to darken. The share of an ink's pigment
+// that scatters rises with its luminance (black and dark inks: none,
+// white and pale inks: all). The scattering amount ("body") is kept in stain.w where the
+// brush lays the ink; its colour is the dye present per unit of body.
+SPL_CONSTANT float INK_BODY_COVER = 2.2f;   // cover per unit of scattering ink
+
+SPL_INLINE float inkScatter(float3 c)
+{
+    return smoothstep(0.06f, 0.80f, luminance(c));
+}
+
+SPL_INLINE float inkBodyCover(float body)
+{
+    return 1.0f - exp(-INK_BODY_COVER * max(body, 0.0f));
+}
+
+SPL_INLINE float3 inkBodyColor(float3 dens, float body)
+{
+    return exp(-max(dens, float3(0.0f)) / max(body, 1e-3f));
+}
+
+// Light ink over `col` (already darkened by the dye): it only ever lifts
+// what is under it, so dye washes on light paper look as before. `cover`
+// is inkBodyCover(body), less whatever lies on top of the ink.
+SPL_INLINE float3 inkBodyOver(float3 col, float3 dens, float body, float cover)
+{
+    if (cover <= 0.0f) return col;
+    return max(col, lerp(col, inkBodyColor(dens, body), cover));
+}
+
 // ---------------------------------------------------------------------------
 // Kubelka-Munk spectral mixing
 // ---------------------------------------------------------------------------
@@ -1085,14 +1117,17 @@ struct OilBakeOut {
     float3 oil;
 };
 
-SPL_INLINE OilBakeOut oilBake(float4 base, float3 oilC, float3 inkDens, float g, float3 lead)
+SPL_INLINE OilBakeOut oilBake(float4 base, float3 oilC, float4 inkStain, float g, float3 lead)
 {
+    float3 inkDens = inkStain.xyz;
     float3 t = exp(-max(inkDens, float3(0.0f)));
     OilBakeOut o;
     float cg = graphiteCoverage(g);
     float3 lc = leadColor(lead);
-    o.base = f4(lerp(base.xyz * t, lc, cg), base.w * luminance(t) * (1.0f - cg));
-    o.oil = lerp(oilC * t, lc, cg);
+    float bc = inkBodyCover(inkStain.w);
+    float3 under = inkBodyOver(base.xyz * t, inkDens, inkStain.w, bc);
+    o.base = f4(lerp(under, lc, cg), base.w * luminance(t) * (1.0f - bc) * (1.0f - cg));
+    o.oil = lerp(inkBodyOver(oilC * t, inkDens, inkStain.w, bc), lc, cg);
     return o;
 }
 
@@ -1231,12 +1266,13 @@ SPL_INLINE float4 inkBrushFlush(float4 brushInk, SplatToolParams T, float reserv
 
 // Pigment that settled into still-damp fibres can be lifted again by a
 // cleaner, wetter brush; once the paper is dry the stain is fixed.
-SPL_INLINE float3 inkLift(float k, float3 stain, float moisture, float water, SplatToolParams T)
+SPL_INLINE float inkLiftShare(float k, float moisture, float water, SplatToolParams T)
 {
-    if (water <= INK_HWET) return float3(0.0f);
+    if (water <= INK_HWET) return 0.0f;
     float clean = (1.0f - inkStockShare(T)) * saturate(T.water);
-    return max(stain, float3(0.0f)) * saturate(k * INK_LIFT * clean * saturate(moisture));
+    return saturate(k * INK_LIFT * clean * saturate(moisture));
 }
+
 
 // Ink pigment worked into wet paint tints it (Beer-Lambert in the paint).
 SPL_INLINE float3 inkTint(float3 paint, float volume, float3 pigment)
@@ -1299,6 +1335,7 @@ struct CompositeIn {
     float  burnish;
     float3 lead;    // pencil colour density
     float3 stain;
+    float  body;    // scattering (light) ink laid here, stain.w
     float3 susp;
     float  water;
     float  moist;
@@ -1319,6 +1356,9 @@ SPL_INLINE float4 composite(CompositeIn c, SplatSurfaceParams S, float3 L)
     float wetness = saturate(c.water * 3.0f);
     // Pigment still in suspension reads darker than when dry ("dry shift").
     col *= exp(-(c.stain + c.susp * 1.25f));
+    // Light ink covers what it lies on (white ink on dark paper).
+    float bc = inkBodyCover(c.body);
+    col = inkBodyOver(col, c.stain + c.susp, c.body, bc);
     // Damp paper and wet ink look deeper.
     col *= 1.0f - 0.10f * c.moist * (1.0f - cov) - 0.06f * wetness;
     float cg = graphiteCoverage(c.graphite);
@@ -1353,7 +1393,7 @@ SPL_INLINE float4 composite(CompositeIn c, SplatSurfaceParams S, float3 L)
         col *= 1.0f + (wdiff - 1.0f) * 0.35f * wetness;
         spec += float3((ws + 0.04f * rim) * wetness);
     }
-    float hidden = 1.0f - c.base.w * (1.0f - cov) * (1.0f - cg);
+    float hidden = 1.0f - c.base.w * (1.0f - cov) * (1.0f - cg) * (1.0f - bc);
     return f4(col + spec, hidden);
 }
 

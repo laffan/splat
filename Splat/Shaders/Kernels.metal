@@ -208,14 +208,16 @@ kernel void k_inkDeposit(constant SplatUniforms& U                [[buffer(BUF_U
         pressed += dep.stain;
     }
     float3 density = splat::inkDensity(U.tool.color.xyz);
+    // A light ink's scattering pigment stays where the brush lays it.
+    float body = splat::inkScatter(U.tool.color.xyz) * (addedPigment + pressed);
     uint seed = ditherSeed(p, U);
     if (addedPigment > 0.0f || water > wet.w) {
         float3 pigment = wet.xyz + density * addedPigment;
         ink.write(splat::halfDither(splat::f4(pigment, water), seed), c);
     }
-    if (pressed > 0.0f) {
+    if (pressed > 0.0f || body > 0.0f) {
         float4 st = stain.read(c);
-        stain.write(splat::halfDither(splat::f4(st.xyz + density * pressed, st.w), seed + 7U), c);
+        stain.write(splat::halfDither(splat::f4(st.xyz + density * pressed, st.w + body), seed + 7U), c);
     }
 }
 
@@ -544,7 +546,7 @@ kernel void k_oilBrush(constant SplatUniforms& U                     [[buffer(BU
         if (k > 0.002f) {
             if (oilMode || ol.w > 0.0f || brush.v > 0.0f) {
                 // Dry ink and pencil under the paint, as the canvas side bakes them.
-                splat::OilBakeOut bk = splat::oilBake(base.read(c), ol.xyz, stain.read(c).xyz, 0.0f, float3(0.0f));
+                splat::OilBakeOut bk = splat::oilBake(base.read(c), ol.xyz, stain.read(c), 0.0f, float3(0.0f));
                 splat::OilSide canvas = splat::oilCanvasForPickup(bk.oil, ol.w, sf.x, lead.read(c).xyz);
                 brush = splat::oilBrushExchange(k, q, pr, canvas, brush);
             }
@@ -616,10 +618,11 @@ kernel void k_oilCanvas(constant SplatUniforms& U                     [[buffer(B
     float4 st = stain.read(c);
     uint seed = ditherSeed(p, U);
     if (!oilMode) {
-        float3 lifted = splat::inkLift(k, st.xyz, coarseAt(field, p, U).z, wet.w, U.tool);
-        bool lift = lifted.x + lifted.y + lifted.z > 0.0f;
+        float share = splat::inkLiftShare(k, coarseAt(field, p, U).z, wet.w, U.tool);
+        float3 lifted = max(st.xyz, float3(0.0f)) * share;
+        bool lift = share > 0.0f && lifted.x + lifted.y + lifted.z + st.w > 0.0f;
         if (lift) {
-            st = splat::f4(st.xyz - lifted, st.w);
+            st = splat::f4(st.xyz - lifted, st.w * (1.0f - share));
             wet = splat::f4(wet.xyz + lifted, wet.w);
         }
         wet = splat::inkBrushMix(k, wet, sampleBrushInk(brushInkIn, uv)).canvas;
@@ -631,7 +634,7 @@ kernel void k_oilCanvas(constant SplatUniforms& U                     [[buffer(B
     }
 
     float4 bs = base.read(c);
-    splat::OilBakeOut bk = splat::oilBake(bs, ol.xyz, st.xyz, sf.x, lead.read(c).xyz);
+    splat::OilBakeOut bk = splat::oilBake(bs, ol.xyz, st, sf.x, lead.read(c).xyz);
     splat::OilSide canvas;
     canvas.c = bk.oil;
     canvas.v = ol.w;
@@ -760,7 +763,9 @@ kernel void k_composite(constant SplatUniforms& U               [[buffer(BUF_UNI
     ci.dryH = sf.z;
     ci.graphite = sf.x;
     ci.burnish = sf.y;
-    ci.stain = stain.read(c).xyz;
+    float4 inkStain = stain.read(c);
+    ci.stain = inkStain.xyz;
+    ci.body = inkStain.w;
     ci.susp = wet.xyz;
     ci.water = wet.w;
     ci.moist = saturate(coarseAt(field, p, U).z);
