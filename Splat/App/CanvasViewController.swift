@@ -1,8 +1,8 @@
 // CanvasViewController.swift
 //
 // Full-screen canvas with a two-row control panel on top:
-//   Canvas ▾ (tabs: texture, scale) | Tool ▾ | tool options (size, load,
-//     water, presence, colour)  ·  undo, dry, clear (centre)  ·  export (right)
+//   Canvas ▾ (tabs: background, scale) | Tool ▾ | tool options (size, load,
+//     water, brush presence, density, colour)  ·  undo, dry, clear (centre)  ·  export (right)
 //   functions: replay resize, replay crop | documents | redraw progress
 // Two fingers zoom and pan the view; a two-finger tap undoes.
 
@@ -19,6 +19,7 @@ final class CanvasViewController: UIViewController {
         var load: Float
         var water: Float = 0
         var presence: Float = 0.5
+        var paintDensity: Float = 0.5
         var color: UIColor
         var sizeRange: ClosedRange<Float>
     }
@@ -41,6 +42,8 @@ final class CanvasViewController: UIViewController {
     private let waterValue = UILabel()
     private let presenceTitle = UILabel()
     private let presenceSlider = UISlider()
+    private let densityTitle = UILabel()
+    private let densitySlider = UISlider()
     private let colorWell = UIColorWell()
     private var exportButton = UIButton()
     private let errorLabel = UILabel()
@@ -189,6 +192,13 @@ final class CanvasViewController: UIViewController {
         presenceSlider.addTarget(self, action: #selector(presenceChanged), for: .valueChanged)
         preferWidth(presenceSlider, 90, minimum: 56)
 
+        // Oil: how much of its brushed shape the paint keeps (relief).
+        densityTitle.text = "Density"
+        densitySlider.minimumValue = 0
+        densitySlider.maximumValue = 1
+        densitySlider.addTarget(self, action: #selector(densityChanged), for: .valueChanged)
+        preferWidth(densitySlider, 90, minimum: 56)
+
         // The system colour picker (grid, spectrum and RGB sliders).
         colorWell.supportsAlpha = false
         colorWell.title = "Colour"
@@ -196,7 +206,8 @@ final class CanvasViewController: UIViewController {
 
         let toolOptions = UIStackView(arrangedSubviews: [sizeTitle, sizeSlider, sizeValue, loadTitle, loadSlider,
                                                          waterTitle, waterSlider, waterValue,
-                                                         presenceTitle, presenceSlider, colorWell])
+                                                         presenceTitle, presenceSlider,
+                                                         densityTitle, densitySlider, colorWell])
         toolOptions.axis = .horizontal
         toolOptions.spacing = 8
         toolOptions.alignment = .center
@@ -204,6 +215,7 @@ final class CanvasViewController: UIViewController {
         toolOptions.setCustomSpacing(16, after: loadSlider)
         toolOptions.setCustomSpacing(16, after: waterValue)
         toolOptions.setCustomSpacing(16, after: presenceSlider)
+        toolOptions.setCustomSpacing(16, after: densitySlider)
 
         let leftGroup = UIStackView(arrangedSubviews: [canvasButton, toolButton, toolOptions])
         leftGroup.axis = .horizontal
@@ -366,6 +378,7 @@ final class CanvasViewController: UIViewController {
         loadSlider.value = p.load
         waterSlider.value = p.water
         presenceSlider.value = p.presence
+        densitySlider.value = p.paintDensity
         colorWell.selectedColor = p.color
         loadTitle.text = kind == .oil ? "Paint" : "Load"
         loadTitle.isHidden = kind == .pencil
@@ -376,6 +389,8 @@ final class CanvasViewController: UIViewController {
         waterValue.isHidden = !usesWater
         presenceTitle.isHidden = !usesWater
         presenceSlider.isHidden = !usesWater
+        densityTitle.isHidden = kind != .oil
+        densitySlider.isHidden = kind != .oil
         pushTool()
     }
 
@@ -384,7 +399,8 @@ final class CanvasViewController: UIViewController {
         sizeValue.text = String(format: "%.0f px", p.radius * 2)
         waterValue.text = String(format: "%.0f%%", p.water * 100)
         renderer?.tool = ToolState(kind: currentTool, radius: p.radius, load: p.load, water: p.water,
-                                   presence: p.presence, color: Self.linear(p.color))
+                                   presence: p.presence, paintDensity: p.paintDensity,
+                                   color: Self.linear(p.color))
     }
 
     private func sliderValue(forRadius r: Float, range: ClosedRange<Float>) -> Float {
@@ -457,6 +473,13 @@ final class CanvasViewController: UIViewController {
     @objc private func presenceChanged() {
         guard var p = prefs[currentTool] else { return }
         p.presence = presenceSlider.value
+        prefs[currentTool] = p
+        pushTool()
+    }
+
+    @objc private func densityChanged() {
+        guard var p = prefs[currentTool] else { return }
+        p.paintDensity = densitySlider.value
         prefs[currentTool] = p
         pushTool()
     }

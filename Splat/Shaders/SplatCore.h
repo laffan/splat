@@ -523,12 +523,31 @@ SPL_INLINE float surfaceSealing(float oilV, float dryH, float g)
 }
 
 // Height in pixels used for lighting.
-SPL_INLINE float surfaceHeightPx(float paperH, float burnish, float dryH, float oilV, SplatSurfaceParams S)
+// Paint density: how much of its brushed shape the paint keeps. Soft
+// paint levels out (a smooth finish, little shadow or highlight); stiff
+// paint stands up. Kept per pixel in surf.w as relief - 1, so bare or
+// older paint (0) has the default relief. Density 0.5 is the default.
+SPL_INLINE float oilReliefOf(float density)
+{
+    float d = saturate(density);
+    return d < 0.5f ? 0.12f + 0.88f * (d * 2.0f) : 1.0f + 0.9f * (d * 2.0f - 1.0f);
+}
+
+// Relief of the paint here after `laid` new paint of `relief`, over
+// `total` paint (old plus new): the new paint's share of the height.
+SPL_INLINE float oilReliefMix(float stored, float relief, float laid, float total)
+{
+    if (laid <= 0.0f) return stored;
+    return mix(stored, relief - 1.0f, saturate(laid / max(total, 1e-4f)));
+}
+
+SPL_INLINE float surfaceHeightPx(float paperH, float burnish, float dryH, float oilV, float relief,
+                                 SplatSurfaceParams S)
 {
     float paint = dryH + oilV;
     float hide = saturate(paint * 2.5f);
     float paper = (paperH - 0.5f) * 1.6f * S.relief * (1.0f - 0.55f * burnish);
-    return paper * (1.0f - hide) + paint * OIL_RELIEF;
+    return paper * (1.0f - hide) + paint * OIL_RELIEF * max(1.0f + relief, 0.0f);
 }
 
 // Height of the ground the ink water flows over, in ink depth units.
@@ -1299,7 +1318,7 @@ SPL_INLINE float2 pencilAccumulate(float g, float burnish, float kSum, float bSu
 // taller relief per pixel, so slopes (and the lit look) stay the same.
 SPL_INLINE float heightAt(float4 paper, float4 surf, float4 oil, SplatSurfaceParams S)
 {
-    return surfaceHeightPx(paper.x, surf.y, surf.z, oil.w, S) * S.resScale;
+    return surfaceHeightPx(paper.x, surf.y, surf.z, oil.w, surf.w, S) * S.resScale;
 }
 
 SPL_INLINE float waterSurfaceAt(float4 paper, float4 surf, float4 oil, float4 ink, SplatSurfaceParams S)

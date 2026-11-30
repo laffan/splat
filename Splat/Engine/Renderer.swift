@@ -27,6 +27,8 @@ struct ToolState {
     var water: Float = 0
     /// Ink: how strongly the hairs mark the stroke, 0 = smooth film.
     var presence: Float = 0.5
+    /// Oil: 0 = soft paint that levels smooth .. 1 = stiff impasto.
+    var paintDensity: Float = 0.5
     /// Linear-light RGB.
     var color: SIMD3<Float>
     /// Canvas pixels per reference pixel, set when a stroke begins.
@@ -50,6 +52,7 @@ struct ToolState {
         p.bristles = max(16, min(canvasRadius / max(density, 0.05) * 0.5, 80))
         p.water = kind == .ink ? water : 0
         p.presence = kind == .ink ? presence : 0
+        p.paintDensity = paintDensity
         return p
     }
 
@@ -63,16 +66,18 @@ struct ToolState {
 
     var recorded: RecordedTool {
         RecordedTool(kind: kind, radius: radius, load: load, water: water, presence: presence,
-                     color: color, seed: seed)
+                     paintDensity: paintDensity, color: color, seed: seed)
     }
 
     init(kind: ToolKind, radius: Float, load: Float, water: Float = 0, presence: Float = 0.5,
-         color: SIMD3<Float>, resScale: Float = 1, density: Float = 1, seed: Float = 0.5) {
+         paintDensity: Float = 0.5, color: SIMD3<Float>, resScale: Float = 1, density: Float = 1,
+         seed: Float = 0.5) {
         self.kind = kind
         self.radius = radius
         self.load = load
         self.water = water
         self.presence = presence
+        self.paintDensity = paintDensity
         self.color = color
         self.resScale = resScale
         self.density = density
@@ -81,7 +86,7 @@ struct ToolState {
 
     init(_ r: RecordedTool, for doc: StrokeDocument) {
         self.init(kind: r.kind, radius: r.radius, load: r.load, water: r.water, presence: r.presence,
-                  color: r.color, resScale: doc.scale, density: doc.density, seed: r.seed)
+                  paintDensity: r.paintDensity, color: r.color, resScale: doc.scale, density: doc.density, seed: r.seed)
     }
 }
 

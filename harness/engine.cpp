@@ -62,6 +62,7 @@ void Engine::init(int width, int height, int surfaceKind, float pxPerMM, float r
     U.surface.resScale = resScale;
     float3 L = normalize(f3(-0.45f, -0.55f, 0.70f));
     U.light = f4(L, 0.0f);
+    U.tool.paintDensity = 0.5f;
     for (Tex4* t : {&paper, &base, &surf, &oil, &ink, &inkNext, &stain, &lead}) t->init(W, H);
     for (Tex4* t : {&cWater, &cPaper, &cField, &cFieldNext}) t->init(CW, CH);
     for (Tex4* t : {&brushA, &brushB, &brushInkA, &brushInkB}) t->init(SPLAT_BRUSH_RES, SPLAT_BRUSH_RES);
@@ -648,9 +649,11 @@ void Engine::brushDab(const SplatDab& dab, int mode, double now)
                 canvas.c = inkTint(canvas.c, canvas.v, wet.xyz * share);
                 wet = wet * (1.0f - share);
             }
+            float relief = oilMode ? oilReliefMix(sf.w, oilReliefOf(U.tool.paintDensity), laid, canvas.v + sf.z)
+                                   : sf.w;
             base.write(toHalf(bk.base), xx, y);
             oil.write(f4(canvas.c, canvas.v), xx, y);
-            surf.write(f4(0.0f, sf.y, sf.z, sf.w), xx, y);
+            surf.write(f4(0.0f, sf.y, sf.z, relief), xx, y);
             stain.write(float4(0.0f), xx, y);
             ink.write(store16(wet, xx, y, 0), xx, y);
         }

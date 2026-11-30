@@ -650,9 +650,12 @@ kernel void k_oilCanvas(constant SplatUniforms& U                     [[buffer(B
         wet = wet * (1.0f - share);
     }
 
+    float relief = oilMode ? splat::oilReliefMix(sf.w, splat::oilReliefOf(U.tool.paintDensity), laid,
+                                                 canvas.v + sf.z)
+                           : sf.w;
     base.write(bk.base, c);
     oil.write(splat::f4(canvas.c, canvas.v), c);
-    surf.write(splat::f4(0.0f, sf.y, sf.z, sf.w), c);
+    surf.write(splat::f4(0.0f, sf.y, sf.z, relief), c);
     stain.write(float4(0.0f), c);
     ink.write(splat::halfDither(wet, seed), c);
 }

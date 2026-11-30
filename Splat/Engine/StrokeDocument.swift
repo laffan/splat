@@ -23,18 +23,21 @@ public struct RecordedTool {
     public var load: Float
     public var water: Float
     public var presence: Float
+    /// Oil: 0 = soft paint that levels smooth .. 1 = stiff impasto.
+    public var paintDensity: Float
     /// Linear-light RGB.
     public var color: SIMD3<Float>
     /// The stroke's brush form (bristle clumps, hair pattern, nib shape).
     public var seed: Float
 
     public init(kind: ToolKind, radius: Float, load: Float, water: Float, presence: Float,
-                color: SIMD3<Float>, seed: Float) {
+                paintDensity: Float = 0.5, color: SIMD3<Float>, seed: Float) {
         self.kind = kind
         self.radius = radius
         self.load = load
         self.water = water
         self.presence = presence
+        self.paintDensity = paintDensity
         self.color = color
         self.seed = seed
     }

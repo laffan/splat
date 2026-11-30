@@ -48,7 +48,7 @@
 // Resource binding slots shared by Kernels.metal and Renderer.swift.
 #define TEX_PAPER       0   // r = relief height, g = absorbency, b = albedo shading, a = printed rule
 #define TEX_BASE        1   // rgb = dry reflectance under the wet paint on white paper, a = paper showing through
-#define TEX_SURF        2   // r = pencil amount, g = burnish, b = dried paint height
+#define TEX_SURF        2   // r = pencil amount, g = burnish, b = dried paint height, a = paint relief - 1
 #define TEX_OIL         3   // rgb = wet paint colour, a = wet paint volume
 #define TEX_INK         4   // fine ink (authoritative): rgb = suspended pigment, a = water depth
 #define TEX_INK_NEXT    5   // fine ink pass output, copied back to TEX_INK
@@ -138,7 +138,7 @@ typedef struct {
     float bristles;         // oil: number of bristles across the brush
     float water;            // ink: 0 = straight ink .. 1 = very dilute wash
     float presence;         // ink: 0 = smooth film .. 1 = strong hair marks
-    float pad1;
+    float paintDensity;     // oil: 0 = soft paint that levels smooth .. 1 = stiff impasto
     float pad2;
 } SplatToolParams;          // 48 bytes
 
