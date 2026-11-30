@@ -64,13 +64,19 @@ public struct BrushConfig {
     /// Continue a stroke part-way: brush load left and distance travelled
     /// so far (a redraw that skips the part of a stroke outside a crop).
     public var resume: StrokeResume?
+    /// Ink: the brush never runs dry (stock ink load at 100%). Defaults to
+    /// `load` at 100%; the app passes the stock ink load's own setting, as
+    /// `load` is then the larger of ink and water.
+    public var neverDry: Bool
 
-    public init(kind: ToolKind, radius: Float, load: Float, seed: Float? = nil, resume: StrokeResume? = nil) {
+    public init(kind: ToolKind, radius: Float, load: Float, seed: Float? = nil, resume: StrokeResume? = nil,
+                neverDry: Bool? = nil) {
         self.kind = kind
         self.radius = radius
         self.load = load
         self.seed = seed ?? StrokeEngine.seed(for: kind)
         self.resume = resume
+        self.neverDry = kind == .ink && (neverDry ?? (load >= StrokeEngine.fullInkLoad))
     }
 }
 
@@ -103,6 +109,8 @@ public final class StrokeEngine {
     private var lastDabTime: Double = 0
     private var lastDabPos = SIMD2<Float>(0, 0)
     private var carry: Float = 0            // arc length since the last dab
+    /// Ink load at or above this never drains (the slider's 100%).
+    public static let fullInkLoad: Float = 0.995
     private var reservoir: Float = 1
     private var smoothPressure: Float = 0
     private var restingPressure: Float = 0
@@ -467,8 +475,11 @@ public final class StrokeEngine {
         let pf = 0.3 + 0.7 * pressure
         switch config.kind {
         case .ink:
-            let use = (0.20 * dt + 0.018 * ds / R) * pf / max(config.load, 0.05)
-            reservoir = max(0, reservoir - use)
+            // A full load (100%) is a brush that never runs dry.
+            if !config.neverDry {
+                let use = (0.20 * dt + 0.018 * ds / R) * pf / max(config.load, 0.05)
+                reservoir = max(0, reservoir - use)
+            }
         case .oil:
             let use = 0.0105 * ds / R * pf / max(config.load, 0.05)
             reservoir = max(0, reservoir - use)

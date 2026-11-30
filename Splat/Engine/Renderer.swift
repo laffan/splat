@@ -61,7 +61,8 @@ struct ToolState {
     var strokeLoad: Float { kind == .ink ? max(load, water) : load }
 
     var brushConfig: BrushConfig {
-        BrushConfig(kind: kind, radius: canvasRadius, load: strokeLoad, seed: seed, resume: resume)
+        BrushConfig(kind: kind, radius: canvasRadius, load: strokeLoad, seed: seed, resume: resume,
+                    neverDry: kind == .ink && load >= StrokeEngine.fullInkLoad)
     }
 
     var recorded: RecordedTool {

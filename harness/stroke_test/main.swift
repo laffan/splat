@@ -98,6 +98,18 @@ for i in 1...120 {
 let slow = engine.drainDabs()
 require(!slow.isEmpty && slow.allSatisfy { $0.ds > 0 && $0.pos.x > 10 }, "slow drag stays under the tip")
 
+// Ink at 100% load never runs dry; any less drains with time and travel.
+for (load, full) in [(Float(1), true), (Float(0.7), false)] {
+    engine.begin(sample(10, 40, 0), config: BrushConfig(kind: .ink, radius: 14, load: load))
+    for i in 1...480 {
+        engine.add(sample(10 + Float(i) * 3, 40, Double(i) / 240))
+        if i.isMultiple(of: 2) { engine.tick(now: Double(i) / 240) }
+    }
+    engine.end(nil)
+    let lowest = engine.drainDabs().map { $0.reservoir }.min() ?? 0
+    require(full ? lowest == 1 : lowest < 0.9, full ? "a full ink load never drains" : "a partial ink load drains")
+}
+
 // Compare candidate pixel/dab tests on an identical native-resolution input
 // burst. Count the legacy bounding rectangle and the actual tile bit masks.
 let grid = CanvasTiles(width: 2732, height: 2048, side: 16)
@@ -231,7 +243,7 @@ require(zip(formedDabs, formedDabs.dropFirst()).allSatisfy { $0.travel <= $1.tra
 let doc = StrokeDocument(name: "Test", size: SIMD2(2000, 1500), scale: 2, surface: 0)
 require(doc.canvasSize == (4000, 3000), "canvas size is the document size times its scale")
 func docTool(_ seed: Float) -> RecordedTool {
-    RecordedTool(kind: .ink, radius: 10, load: 1, water: 0.3, presence: 0.5, color: SIMD3(0, 0, 0), seed: seed)
+    RecordedTool(kind: .ink, radius: 10, load: 0.8, water: 0.3, presence: 0.5, color: SIMD3(0, 0, 0), seed: seed)
 }
 func docSample(_ x: Float, _ y: Float, _ t: Double) -> StylusSample {
     StylusSample(position: SIMD2(x, y), force: 0.3, altitude: 1.2, azimuth: SIMD2(1, 0), timestamp: t)
