@@ -10,6 +10,8 @@ public enum ToolKind: Int, CaseIterable {
     case ink = 0
     case pencil = 1
     case oil = 2
+    /// Drinks wet ink (SPLAT_TOOL_SPONGE); lays nothing.
+    case sponge = 3
 }
 
 /// One raw stylus sample in canvas pixel space.
@@ -133,6 +135,7 @@ public final class StrokeEngine {
         case .ink: return 0.613
         case .pencil: return 0.271
         case .oil: return 0.457
+        case .sponge: return 0.839
         }
     }
 
@@ -253,7 +256,7 @@ public final class StrokeEngine {
                     ds: spacing(for: smoothPressure), taper: false)
         } else if config.kind != .oil, let last = points.last {
             let elapsed = max(last.timestamp - lastDabTime, 0)
-            let held = config.kind == .ink && elapsed > 0 && last.timestamp - lastMotionTime >= 0.012
+            let held = (config.kind == .ink || config.kind == .sponge) && elapsed > 0 && last.timestamp - lastMotionTime >= 0.012
             if carry > 0.05 || held {
                 updateDirection(towards: last.position)
                 emitDab(at: last, pressure: smoothPressure, dt: Float(min(elapsed, 1.0 / 15.0)), ds: carry)
@@ -268,7 +271,8 @@ public final class StrokeEngine {
     public func tick(now: Double) {
         guard isActive, let last = points.last else { return }
         if config.kind != .oil || now - last.timestamp > 0.012 { flushTail() }
-        guard config.kind == .ink else { return }
+        // A sponge held still keeps drinking, as an ink brush keeps feeding.
+        guard config.kind == .ink || config.kind == .sponge else { return }
 
         if now - lastMotionTime < 0.012 {
             // Wide brushes may move less than one spacing for several frames.
@@ -339,6 +343,10 @@ public final class StrokeEngine {
             let p = min(max(pressure, 0), 1)
             let f = max(p * (0.75 + 0.25 * p), 0.02)
             return max(1.0, 0.09 * R * f)
+        case .sponge:
+            // inkSpongeRadius() in SplatCore.h.
+            let r = R * (0.45 + 0.55 * min(max(pressure, 0), 1))
+            return max(0.5, 0.25 * max(r, 1))
         }
     }
 
@@ -348,6 +356,7 @@ public final class StrokeEngine {
         case .pencil: return config.radius * 5.05 + 2
         case .ink: return config.radius * 1.5 + 3
         case .oil: return config.radius * 1.42 + 3
+        case .sponge: return config.radius + 3
         }
     }
 
@@ -483,7 +492,7 @@ public final class StrokeEngine {
         case .oil:
             let use = 0.0105 * ds / R * pf / max(config.load, 0.05)
             reservoir = max(0, reservoir - use)
-        case .pencil:
+        case .pencil, .sponge:
             break
         }
         travel += ds

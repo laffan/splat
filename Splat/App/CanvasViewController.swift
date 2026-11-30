@@ -28,10 +28,12 @@ final class CanvasViewController: UIViewController {
     private var renderer: Renderer?
     private var canvasView: CanvasView?
 
-    private static let toolNames: [ToolKind: String] = [.ink: "Ink brush", .pencil: "Pencil 4B", .oil: "Oil"]
-    private static let toolCaptions: [ToolKind: String] = [.ink: "Ink", .pencil: "Pencil", .oil: "Oil"]
+    private static let toolNames: [ToolKind: String] = [.ink: "Ink brush", .pencil: "Pencil 4B", .oil: "Oil",
+                                                        .sponge: "Sponge"]
+    private static let toolCaptions: [ToolKind: String] = [.ink: "Ink", .pencil: "Pencil", .oil: "Oil",
+                                                           .sponge: "Sponge"]
     private static let toolSymbols: [ToolKind: String] = [
-        .ink: "paintbrush.pointed.fill", .pencil: "pencil", .oil: "paintbrush.fill",
+        .ink: "paintbrush.pointed.fill", .pencil: "pencil", .oil: "paintbrush.fill", .sponge: "humidity.fill",
     ]
     /// The brush palette's buttons, one per tool.
     private var paletteButtons: [ToolKind: UIButton] = [:]
@@ -80,6 +82,8 @@ final class CanvasViewController: UIViewController {
         // Graphite by default; any colour gives a coloured pencil.
         .pencil: ToolPrefs(radius: 3.5, load: 1.0, color: CanvasViewController.srgb(13, 14, 17), sizeRange: 1...24),
         .oil: ToolPrefs(radius: 40, load: 1.0, color: CanvasViewController.srgb(28, 52, 170), sizeRange: 8...400),
+        // Load is how fast the sponge drinks (Absorb); it has no colour.
+        .sponge: ToolPrefs(radius: 20, load: 0.8, color: CanvasViewController.srgb(255, 255, 255), sizeRange: 4...200),
     ]
 
     private static func srgb(_ r: Int, _ g: Int, _ b: Int) -> UIColor {
@@ -434,7 +438,7 @@ final class CanvasViewController: UIViewController {
         presenceSlider.value = p.presence
         densitySlider.value = p.paintDensity
         colorWell.selectedColor = p.color
-        loadTitle.text = kind == .oil ? "Paint" : "Load"
+        loadTitle.text = kind == .oil ? "Paint" : kind == .sponge ? "Absorb" : "Load"
         loadTitle.isHidden = kind == .pencil
         loadSlider.isHidden = kind == .pencil
         let usesWater = kind == .ink
@@ -445,6 +449,7 @@ final class CanvasViewController: UIViewController {
         presenceSlider.isHidden = !usesWater
         densityTitle.isHidden = kind != .oil
         densitySlider.isHidden = kind != .oil
+        colorWell.isHidden = kind == .sponge
         pushTool()
     }
 

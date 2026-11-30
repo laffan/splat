@@ -179,13 +179,21 @@ void Engine::inkDeposit(const std::vector<SplatDab>& dabs, double now)
     if (dabs.empty()) return;
     ++frameSeed;
     float3 density = inkDensity(U.tool.color.xyz);
-    float reach = U.tool.radius * 1.5f + 2.0f;
+    bool sponge = U.tool.kind == SPLAT_TOOL_SPONGE;
+    float reach = sponge ? U.tool.radius + 2.0f : U.tool.radius * 1.5f + 2.0f;
     Rect r = dabRect(dabs, reach);
     #pragma omp parallel for schedule(dynamic, 4)
     for (int y = r.y0; y < r.y1; ++y) {
         for (int xx = r.x0; xx < r.x1; ++xx) {
             float2 x = f2(float(xx) + 0.5f, float(y) + 0.5f);
             float4 w4 = ink.read(xx, y);
+            if (sponge) {
+                // As k_inkDeposit: the sponge only drinks.
+                float4 left = w4;
+                for (const SplatDab& d : dabs) left = inkSponge(x, d, U.tool, left);
+                if (left.w < w4.w) ink.write(store16(left, xx, y, 0), xx, y);
+                continue;
+            }
             float paperH = paper.read(xx, y).x;
             float water = w4.w;
             float addedPigment = 0.0f, pressed = 0.0f;
@@ -199,6 +207,14 @@ void Engine::inkDeposit(const std::vector<SplatDab>& dabs, double now)
             }
             if (addedPigment > 0.0f || water > w4.w) {
                 ink.write(store16(f4(w4.xyz + density * addedPigment, water), xx, y, 0), xx, y);
+            }
+            // As k_inkDeposit: ink poured into standing water stirs the
+            // puddle, but not a stroke's own trail on paper it wetted itself.
+            bool mayStir = !stirTiles.empty() && stirTiles[size_t(tileOf(xx, y))];
+            if (mayStir && inkStirs(w4, water - w4.w, addedPigment)) {
+                int qx = xx / SPLAT_INK_COARSE, qy = y / SPLAT_INK_COARSE;
+                float4 f = cField.read(qx, qy);
+                if (f.w < 1.0f) cField.write(f4(f.xyz, 1.0f), qx, qy);
             }
             float body = inkScatter(U.tool.color.xyz) * (addedPigment + pressed);
             if (pressed > 0.0f || body > 0.0f) {
@@ -291,7 +307,7 @@ void Engine::inkFine(const std::vector<int>& tiles, std::vector<uint8_t>& flags)
                 if (o.h > 0.0f) bits |= SPLAT_TILE_WET | SPLAT_TILE_CHANGED;
                 bool carried = me.h > 0.0f && length(me.u) > INK_FLOWING * S.resScale;
                 bool advanced = me.h <= INK_HWET && o.h > INK_HWET;
-                bool stirred = inkStirred(me, l, r, up, dn, S);
+                bool stirred = inkStirred(me, l, r, up, dn, S) || inkUnlevel(me, l, r, up, dn);
                 if (carried || advanced || stirred) bits |= SPLAT_TILE_FLOWING;
                 if (me.h > 0.0f || moved > 0.0f) bits |= SPLAT_TILE_CHANGED;
                 float4 sf = surf.read(x, y);
@@ -358,7 +374,12 @@ void Engine::inkCoarse(const std::vector<int>& tiles, const std::vector<bool>& f
                 float m = cField.read(qx, qy).z;
                 float m2 = inkMoisture(m, moistAt(qx - 1, qy, m), moistAt(qx + 1, qy, m), moistAt(qx, qy - 1, m),
                                        moistAt(qx, qy + 1, m), fineRan[ti] ? w.z : 0.0f, me.frac > 0.0f, cp.y, S, dt);
-                cFieldNext.write(toHalf(halfDither(f4(u, m2, 0.0f), hash2i(qx, qy, frameSeed + 11U))), qx, qy);
+                auto stirAt = [&](int ax, int ay) {
+                    return (ax < 0 || ay < 0 || ax >= CW || ay >= CH) ? 0.0f : cField.read(ax, ay).w;
+                };
+                float stir = inkStirNext(cField.read(qx, qy).w, stirAt(qx - 1, qy), stirAt(qx + 1, qy),
+                                         stirAt(qx, qy - 1), stirAt(qx, qy + 1), me.frac > 0.0f, me.h, dt);
+                cFieldNext.write(toHalf(halfDither(f4(u, m2, stir), hash2i(qx, qy, frameSeed + 11U))), qx, qy);
                 if (m2 > 0.0f) flags[ti] = SPLAT_TILE_MOIST;
             }
         }
@@ -597,8 +618,9 @@ void Engine::brushDab(const SplatDab& dab, int mode, double now)
                 float4 ol = oil.read(p.x, p.y);
                 float k = oilMode ? oilContact(uv, dab, U.tool, pa.x, ol.w + sf.z, brush.v, U.surface)
                                   : inkBrushContact(x, dab, U.tool, U.surface);
-                if (k > 0.002f) {
-                    if (oilMode || ol.w > 0.0f || brush.v > 0.0f) {
+                float body = oilMode ? 0.0f : inkBrushBody(x, dab, U.tool, U.surface);
+                if (max(k, body) > 0.002f) {
+                    if (k > 0.002f && (oilMode || ol.w > 0.0f || brush.v > 0.0f)) {
                         OilBakeOut bk = oilBake(base.read(p.x, p.y), ol.xyz, stain.read(p.x, p.y), 0.0f, float3(0.0f));
                         OilSide canvas = oilCanvasForPickup(bk.oil, ol.w, sf.x, lead.read(p.x, p.y).xyz);
                         brush = oilBrushExchange(k, q, pr, canvas, brush);
@@ -611,7 +633,7 @@ void Engine::brushDab(const SplatDab& dab, int mode, double now)
                             carried = f4(carried.xyz * (1.0f - share), carried.w);
                         }
                     } else {
-                        carried = inkBrushMix(k, ink.read(p.x, p.y), carried).brush;
+                        carried = inkBrushWork(k, body, ink.read(p.x, p.y), carried, U.tool).brush;
                     }
                 }
             }
@@ -643,7 +665,8 @@ void Engine::brushDab(const SplatDab& dab, int mode, double now)
             float4 ol = oil.read(xx, y);
             float k = oilMode ? oilContact(uv, dab, U.tool, pa.x, ol.w + sf.z, brush.v, U.surface)
                               : inkBrushContact(x, dab, U.tool, U.surface);
-            if (k <= 0.002f) continue;
+            float body = oilMode ? 0.0f : inkBrushBody(x, dab, U.tool, U.surface);
+            if (max(k, body) <= 0.002f) continue;
             float2 q = uv / oilFootprint(pr);
             float4 wet = ink.read(xx, y);
             float4 st = stain.read(xx, y);
@@ -656,8 +679,8 @@ void Engine::brushDab(const SplatDab& dab, int mode, double now)
                     st = f4(st.xyz - lifted, st.w * (1.0f - share));
                     wet = f4(wet.xyz + lifted, wet.w);
                 }
-                wet = inkBrushMix(k, wet, sampleBrushInk(brushInkA, uv)).canvas;
-                if (ol.w <= 0.0f && brush.v <= 0.0f) {
+                wet = inkBrushWork(k, body, wet, sampleBrushInk(brushInkA, uv), U.tool).canvas;
+                if ((ol.w <= 0.0f && brush.v <= 0.0f) || k <= 0.002f) {
                     if (lift) stain.write(store16(st, xx, y, 7), xx, y);
                     ink.write(store16(wet, xx, y, 0), xx, y);
                     continue;

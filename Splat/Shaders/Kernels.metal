@@ -187,6 +187,7 @@ kernel void k_inkDeposit(constant SplatUniforms& U                [[buffer(BUF_U
                          texture2d<float, access::read_write> ink  [[texture(TEX_INK)]],
                          texture2d<float, access::read_write> stain [[texture(TEX_STAIN)]],
                          texture2d<float, access::read_write> lead [[texture(TEX_LEAD)]],
+                         texture2d<float, access::read_write> field [[texture(TEX_CFIELD)]],
                          uint2 tg [[threadgroup_position_in_grid]],
                          uint2 tid [[thread_position_in_threadgroup]])
 {
@@ -197,6 +198,14 @@ kernel void k_inkDeposit(constant SplatUniforms& U                [[buffer(BUF_U
     float2 x = splat::toF2(p) + 0.5f;
 
     float4 wet = ink.read(c);
+    if (U.tool.kind == SPLAT_TOOL_SPONGE) {
+        // The sponge only drinks: water and the pigment suspended in it.
+        float4 left = wet;
+        for (uint mask = bin.y; mask != 0; mask &= mask - 1u)
+            left = splat::inkSponge(x, dabs[ctz(mask)], U.tool, left);
+        if (left.w < wet.w) ink.write(splat::halfDither(left, ditherSeed(p, U)), c);
+        return;
+    }
     float paperH = paper.read(c).x;
     float water = wet.w;
     float addedPigment = 0.0f;
@@ -215,6 +224,15 @@ kernel void k_inkDeposit(constant SplatUniforms& U                [[buffer(BUF_U
     if (addedPigment > 0.0f || water > wet.w) {
         float3 pigment = wet.xyz + density * addedPigment;
         ink.write(splat::halfDither(splat::f4(pigment, water), seed), c);
+    }
+    // Ink poured into standing water stirs the puddle (every pixel of a
+    // coarse cell that writes, writes the same value), but only in tiles
+    // that were wet when the stroke began (bit 31 of the packed tile): a
+    // stroke does not stir its own trail on paper it wetted itself.
+    if ((bin.x & 0x80000000u) != 0u && splat::inkStirs(wet, water - wet.w, addedPigment)) {
+        uint2 cq = c / uint(SPLAT_INK_COARSE);
+        float4 f = field.read(cq);
+        if (f.w < 1.0f) field.write(splat::f4(f.xyz, 1.0f), cq);
     }
     if (pressed > 0.0f || body > 0.0f) {
         float4 st = stain.read(c);
@@ -336,7 +354,7 @@ kernel void k_inkFine(constant SplatUniforms& U                     [[buffer(BUF
         if (o.h > 0.0f) bits |= uint(SPLAT_TILE_WET) | uint(SPLAT_TILE_CHANGED);
         bool carried = me.h > 0.0f && length(me.u) > splat::INK_FLOWING * U.surface.resScale;
         bool advanced = me.h <= splat::INK_HWET && o.h > splat::INK_HWET;
-        bool stirred = splat::inkStirred(me, l, r, up, dn, U.surface);
+        bool stirred = splat::inkStirred(me, l, r, up, dn, U.surface) || splat::inkUnlevel(me, l, r, up, dn);
         if (carried || advanced || stirred) bits |= uint(SPLAT_TILE_FLOWING);
         // A cell that just dried still needs its final stain composited.
         if (me.h > 0.0f || moved > 0.0f) bits |= uint(SPLAT_TILE_CHANGED);
@@ -410,6 +428,12 @@ static inline float coarseMoisture(int2 q, float fallback, constant SplatUniform
     return field.read(splat::toU2(q)).z;
 }
 
+static inline float coarseStir(int2 q, constant SplatUniforms& U, texture2d<float, access::read> field)
+{
+    if (q.x < 0 || q.y < 0 || q.x >= U.coarseW || q.y >= U.coarseH) return 0.0f;
+    return field.read(splat::toU2(q)).w;
+}
+
 kernel void k_inkCoarse(constant SplatUniforms& U                  [[buffer(BUF_UNIFORMS)]],
                         device const uint* tiles                    [[buffer(BUF_TILES)]],
                         device uchar* flags                         [[buffer(BUF_WET_FLAGS)]],
@@ -449,8 +473,12 @@ kernel void k_inkCoarse(constant SplatUniforms& U                  [[buffer(BUF_
                                       coarseMoisture(q + splat::i2(0, -1), m, U, field),
                                       coarseMoisture(q + splat::i2(0, 1), m, U, field),
                                       fineRan ? w.z : 0.0f, me.frac > 0.0f, cp.y, U.surface, dt);
+        float stir = splat::inkStirNext(field.read(cq).w, coarseStir(q + splat::i2(-1, 0), U, field),
+                                        coarseStir(q + splat::i2(1, 0), U, field),
+                                        coarseStir(q + splat::i2(0, -1), U, field),
+                                        coarseStir(q + splat::i2(0, 1), U, field), me.frac > 0.0f, me.h, dt);
         uint seed = splat::hash2i(q.x, q.y, uint(U.seed * 16777216.0f) + 11U);
-        fieldNext.write(splat::halfDither(splat::f4(u, m2, 0.0f), seed), cq);
+        fieldNext.write(splat::halfDither(splat::f4(u, m2, stir), seed), cq);
         if (m2 > 0.0f) atomic_store_explicit(&moist, uint(SPLAT_TILE_MOIST), memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -578,8 +606,9 @@ kernel void k_oilBrush(constant SplatUniforms& U                     [[buffer(BU
         float4 ol = oil.read(c);
         float k = oilMode ? splat::oilContact(uv, U.dab, U.tool, pa.x, ol.w + sf.z, brush.v, U.surface)
                           : splat::inkBrushContact(x, U.dab, U.tool, U.surface);
-        if (k > 0.002f) {
-            if (oilMode || ol.w > 0.0f || brush.v > 0.0f) {
+        float body = oilMode ? 0.0f : splat::inkBrushBody(x, U.dab, U.tool, U.surface);
+        if (max(k, body) > 0.002f) {
+            if (k > 0.002f && (oilMode || ol.w > 0.0f || brush.v > 0.0f)) {
                 // Dry ink and pencil under the paint, as the canvas side bakes them.
                 splat::OilBakeOut bk = splat::oilBake(base.read(c), ol.xyz, stain.read(c), 0.0f, float3(0.0f));
                 splat::OilSide canvas = splat::oilCanvasForPickup(bk.oil, ol.w, sf.x, lead.read(c).xyz);
@@ -594,7 +623,7 @@ kernel void k_oilBrush(constant SplatUniforms& U                     [[buffer(BU
                     carried = splat::f4(carried.xyz * (1.0f - share), carried.w);
                 }
             } else {
-                carried = splat::inkBrushMix(k, ink.read(c), carried).brush;
+                carried = splat::inkBrushWork(k, body, ink.read(c), carried, U.tool).brush;
             }
         }
     }
@@ -645,7 +674,8 @@ kernel void k_oilCanvas(constant SplatUniforms& U                     [[buffer(B
     float4 ol = oil.read(c);
     float k = oilMode ? splat::oilContact(uv, U.dab, U.tool, pa.x, ol.w + sf.z, brush.v, U.surface)
                       : splat::inkBrushContact(x, U.dab, U.tool, U.surface);
-    if (k <= 0.002f) return;
+    float body = oilMode ? 0.0f : splat::inkBrushBody(x, U.dab, U.tool, U.surface);
+    if (max(k, body) <= 0.002f) return;
 
     float pr = saturate(U.dab.pressure);
     float2 q = uv / splat::oilFootprint(pr);
@@ -660,8 +690,8 @@ kernel void k_oilCanvas(constant SplatUniforms& U                     [[buffer(B
             st = splat::f4(st.xyz - lifted, st.w * (1.0f - share));
             wet = splat::f4(wet.xyz + lifted, wet.w);
         }
-        wet = splat::inkBrushMix(k, wet, sampleBrushInk(brushInkIn, uv)).canvas;
-        if (ol.w <= 0.0f && brush.v <= 0.0f) {
+        wet = splat::inkBrushWork(k, body, wet, sampleBrushInk(brushInkIn, uv), U.tool).canvas;
+        if ((ol.w <= 0.0f && brush.v <= 0.0f) || k <= 0.002f) {
             if (lift) stain.write(splat::halfDither(st, seed + 7U), c);
             ink.write(splat::halfDither(wet, seed), c);
             return;

@@ -25,6 +25,7 @@
 #define SPLAT_TOOL_INK      0
 #define SPLAT_TOOL_PENCIL   1
 #define SPLAT_TOOL_OIL      2
+#define SPLAT_TOOL_SPONGE   3   // drinks wet ink (k_inkDeposit)
 
 #define SPLAT_SURFACE_FLAT        0
 #define SPLAT_SURFACE_GRAPH       1
@@ -52,7 +53,7 @@
 #define TEX_OIL         3   // rgb = wet paint colour, a = wet paint volume
 #define TEX_INK         4   // fine ink (authoritative): rgb = suspended pigment, a = water depth
 #define TEX_INK_NEXT    5   // fine ink pass output, copied back to TEX_INK
-#define TEX_CFIELD      6   // coarse: rg = velocity (fine px / s), b = fibre moisture
+#define TEX_CFIELD      6   // coarse: rg = velocity (fine px / s), b = fibre moisture, a = puddle stir
 #define TEX_CFIELD_NEXT 7
 #define TEX_STAIN       8   // rgb = deposited ink optical density, a = light ink body (scattering)
 #define TEX_DISPLAY     9   // composited sRGB image
@@ -244,7 +245,7 @@ static inline SplatSurfaceParams SplatDefaultSurface(int kind)
     p.resScale = 1.0f;
     // Eddies in a puddle: ink dropped into standing water wanders through
     // it before the water soaks in.
-    p.swirl = 48.0f;
+    p.swirl = 25.0f;
     return p;
 }
 

@@ -638,6 +638,34 @@ struct InkDeposit {
     float stain;    // stock ink pressed straight into the paper by the hairs
 };
 
+// Sponge: pressed into wet ink it drinks the water under it within a
+// fraction of a second, with the pigment still suspended in it; what has
+// settled or been pressed into the paper stays. It leaves a thin standing
+// film rather than dry paper, so while it is held there the wash around it
+// keeps running in toward it and drags its ink along. Absorb (the load
+// slider) sets how fast it drinks.
+SPL_CONSTANT float INK_SPONGE_RATE  = 30.0f;   // per second at the centre, full absorb
+SPL_CONSTANT float INK_SPONGE_FLOOR = 0.10f;   // film it leaves (water depth)
+
+// Radius of the sponge's contact at pressure p (pixels on the canvas).
+SPL_INLINE float inkSpongeRadius(float p, SplatToolParams T)
+{
+    return max(T.radius * (0.45f + 0.55f * saturate(p)), 1.0f);
+}
+
+// Ink texel (pigment rgb, water) after a sponge dab at canvas point x.
+SPL_INLINE float4 inkSponge(float2 x, SplatDab d, SplatToolParams T, float4 ink)
+{
+    float h = ink.w;
+    if (h <= INK_SPONGE_FLOOR) return ink;
+    float q = length(x - d.pos) / inkSpongeRadius(d.pressure, T);
+    if (q >= 1.0f) return ink;
+    float f = 1.0f - smoothstep(0.55f, 1.0f, q);
+    float rate = INK_SPONGE_RATE * (0.2f + 0.8f * saturate(T.load));
+    float h2 = INK_SPONGE_FLOOR + (h - INK_SPONGE_FLOOR) * exp(-rate * f * max(d.dt, 0.0f));
+    return f4(max(ink.xyz, float3(0.0f)) * (h2 / h), h2);
+}
+
 // Water and pigment a single ink-brush dab adds at canvas point x.
 // `existing` is the water already there; a soaked spot takes less.
 SPL_INLINE InkDeposit inkBrushDeposit(float2 x, SplatDab d, SplatToolParams T,
@@ -760,22 +788,47 @@ SPL_CONSTANT float INK_FLOWING  = 2.0f;    // coarse speed (px / s) that needs f
 // Edges and tide marks form only where the water has thinned toward dry.
 SPL_CONSTANT float INK_STAND_LO = 0.06f;
 SPL_CONSTANT float INK_STAND_HI = 0.30f;
-SPL_CONSTANT float INK_SWIRL_SIZE = 40.0f;  // eddy size, reference px
-SPL_CONSTANT float INK_SWIRL_TURN = 0.9f;   // how fast the eddy pattern changes, rad / s
+SPL_CONSTANT float INK_SWIRL_SIZE = 120.0f;  // eddy size, reference px
+SPL_CONSTANT float INK_SWIRL_TURN = 0.3f;   // how fast the eddy pattern changes, rad / s
 SPL_CONSTANT float INK_STAND_MIX = 0.06f;    // pigment dispersion cap per face per step in standing water
 // Eddies stir ink that lands in a puddle (a pre-wetted patch, a pooled
-// stroke): water at least this deep, not the film under an ordinary
-// stroke, which would be churned into blotches. Between these depths they
-// go from still to full.
-SPL_CONSTANT float INK_SWIRL_H0 = 1.5f;
-SPL_CONSTANT float INK_SWIRL_H1 = 2.5f;
-// ... and they are driven by the ink itself (suspended pigment per unit
-// depth): clear water stays still, ink between these strengths goes from
-// still to full, and the strongest ink churns up to INK_SWIRL_BOOST times
-// harder, so a loaded tap writhes as it lands and settles as it thins out.
-SPL_CONSTANT float INK_SWIRL_K0 = 2.0f;
-SPL_CONSTANT float INK_SWIRL_K1 = 6.0f;
-SPL_CONSTANT float INK_SWIRL_BOOST = 3.0f;
+// stroke): water at least this deep on average over a coarse cell, not
+// the film under an ordinary stroke, which would be churned into
+// blotches. Between these depths they go from still to full.
+SPL_CONSTANT float INK_SWIRL_H0 = 1.2f;
+SPL_CONSTANT float INK_SWIRL_H1 = 2.4f;
+// Ink at least this strong (suspended pigment per unit depth) keeps a
+// stirred tile stepping at the full rate; clear stirred water may slow.
+SPL_CONSTANT float INK_SWIRL_K0 = 0.3f;
+// Only where two liquids met: ink laid into standing water (or water into
+// standing ink) stirs the puddle there (TEX_CFIELD.a, 0..1). The stir
+// runs quickly through the whole connected puddle (INK_STIR_SPREAD, per
+// second), so the eddies have the puddle's shape, not the dab's,
+// and dies away over INK_STIR_LIFE seconds; a stroke laid on dry paper
+// never stirs, so its film is not churned into blotches.
+SPL_CONSTANT float INK_STIR_LIFE = 6.0f;
+SPL_CONSTANT float INK_STIR_SPREAD = 30.0f;
+
+// Does this deposit pour one liquid into another? `before` is what stood
+// here before the dabs (pigment rgb, water).
+SPL_INLINE bool inkStirs(float4 before, float addedWater, float addedPigment)
+{
+    if (before.w < INK_STAND_LO) return false;
+    bool inkIn = addedPigment > 1e-3f;
+    bool waterIntoInk = addedWater > 1e-3f && (before.x + before.y + before.z) > 0.05f * before.w;
+    return inkIn || waterIntoInk;
+}
+
+// Coarse pass: the stir spreads to wet neighbours and dies away; it is
+// held down where the puddle (mean depth h over the cell's wet part) is
+// too shallow to stir.
+SPL_INLINE float inkStirNext(float s, float sl, float sr, float su, float sd, bool wet, float h, float dt)
+{
+    if (!wet) return 0.0f;
+    float n = max(max(sl, sr), max(su, sd));
+    s = max(s, s + saturate(dt * INK_STIR_SPREAD) * (n - s));
+    return min(saturate(s * exp(-dt / INK_STIR_LIFE)), smoothstep(INK_SWIRL_H0, INK_SWIRL_H1, h));
+}
 // A drying edge leaves pigment at its contact line (the tide line). Until
 // the fibres under it have dried (moisture below INK_FIX_M) that pigment
 // is not fixed: water standing over it again takes it back into
@@ -798,6 +851,7 @@ struct InkFine {
     float  pore;   // absorbency after sealing by paint and graphite
     float  grain;  // paper relief 0..1 (fibres and tooth)
     float2 u;      // coarse velocity at this pixel, px / s
+    float  stir;   // how stirred the puddle here is (coarse field), 0..1
     float2 sw;     // eddy flow out through the right and bottom faces, px / s
 };
 
@@ -813,6 +867,7 @@ SPL_INLINE InkFine inkFineMake(float4 ink, float4 paper, float4 surf, float4 oil
     c.pore = paper.y * (1.0f - surfaceSealing(oil.w, surf.z, surf.x));
     c.grain = paper.x;
     c.u = field.xy;
+    c.stir = saturate(field.w);
     c.sw = f2(0.0f, 0.0f);   // filled in from inkSwirlCorner by the caller
     return c;
 }
@@ -829,12 +884,16 @@ SPL_INLINE float inkSwirlCorner(float2 x, InkFine a, InkFine b, InkFine c, InkFi
 {
     float ha = a.dt > 0.0f ? a.h : 0.0f, hb = b.dt > 0.0f ? b.h : 0.0f;
     float hc = c.dt > 0.0f ? c.h : 0.0f, hd = d.dt > 0.0f ? d.h : 0.0f;
-    float g = smoothstep(INK_SWIRL_H0, INK_SWIRL_H1, min(min(ha, hb), min(hc, hd)));
+    // The gain comes only from fields that are smooth at the pixel scale
+    // (the stir, a coarse field that already fades out where the puddle
+    // is shallow), apart from a hard edge where the water ends. The flow is
+    // the difference of the function across a face, and the function's
+    // size is the eddy's size: anything that varies from pixel to pixel in
+    // the gain (paper grain in the depth, ink strength) would turn into
+    // fast pixel-scale flow and churn the ink into grain.
+    float hmin = min(min(ha, hb), min(hc, hd));
+    float g = hmin > INK_STAND_LO ? min(min(a.stir, b.stir), min(c.stir, d.stir)) : 0.0f;
     if (S.swirl <= 0.0f || g <= 0.0f) return 0.0f;
-    float ca = (a.p.x + a.p.y + a.p.z) / ha, cb = (b.p.x + b.p.y + b.p.z) / hb;
-    float cc = (c.p.x + c.p.y + c.p.z) / hc, cd = (d.p.x + d.p.y + d.p.z) / hd;
-    float hi = max(max(ca, cb), max(cc, cd));
-    g *= smoothstep(INK_SWIRL_K0, INK_SWIRL_K1, hi) * clamp(1.5f * hi / INK_SWIRL_K1, 1.0f, INK_SWIRL_BOOST);
     float L = INK_SWIRL_SIZE * max(S.resScale, 0.05f);
     float phase = INK_SWIRL_TURN * t;
     float2 q = x / L;
@@ -933,12 +992,28 @@ SPL_INLINE InkFlux inkFaceFlux(InkFine a, InkFine b, float2 n, SplatSurfaceParam
 // full rate until the ink has thinned out or the water has soaked away.
 SPL_INLINE bool inkStirred(InkFine me, InkFine l, InkFine r, InkFine u, InkFine d, SplatSurfaceParams S)
 {
-    if (S.swirl <= 0.0f || me.h < INK_SWIRL_H0) return false;
+    if (S.swirl <= 0.0f || me.h < INK_SWIRL_H0 || me.stir < 0.02f) return false;
     float most = 0.0f;
     InkFine n[5] = { me, l, r, u, d };
     for (int k = 0; k < 5; ++k)
         if (n[k].h > INK_STAND_LO) most = max(most, (n[k].p.x + n[k].p.y + n[k].p.z) / n[k].h);
     return most > INK_SWIRL_K0;
+}
+
+// True where a standing puddle's surface is not yet level with its
+// neighbours'. Such tiles step at the full rate: a puddle stepped at the
+// settled rate next to one stepped at the full rate would otherwise keep
+// a small step in its surface along the tile border, which shows as a
+// straight ridge in the water's sheen.
+SPL_CONSTANT float INK_LEVEL_TOL = 0.04f;
+SPL_INLINE bool inkUnlevel(InkFine me, InkFine l, InkFine r, InkFine u, InkFine d)
+{
+    if (me.h < INK_STAND_HI) return false;
+    float s = me.h + me.z, most = 0.0f;
+    InkFine n[4] = { l, r, u, d };
+    for (int k = 0; k < 4; ++k)
+        if (n[k].h > INK_STAND_HI && n[k].dt > 0.0f) most = max(most, abs(n[k].h + n[k].z - s));
+    return most > INK_LEVEL_TOL;
 }
 
 struct InkLocalOut {
@@ -1371,6 +1446,10 @@ SPL_CONSTANT float INK_BRUSH_MIX    = 0.30f;  // share of the shallower liquid m
 SPL_CONSTANT float INK_BRUSH_THIRST = 0.30f;  // surface water a part-empty brush soaks up per dab
 SPL_CONSTANT float INK_BRUSH_FLUSH  = 0.03f;  // tip liquid replaced from the belly per dab
 SPL_CONSTANT float INK_LIFT         = 0.18f;  // settled pigment a clean wet brush lifts per dab
+SPL_CONSTANT float INK_DRY_LIFT     = 0.03f;  // ... from paper that has dried
+SPL_CONSTANT float INK_DRAG_PICK    = 0.80f;  // standing wet pigment a clean brush sweeps up per dab
+SPL_CONSTANT float INK_DRAG_GIVE    = 0.25f;  // share of swept pigment it lets go per dab
+SPL_CONSTANT float INK_BODY         = 0.35f;  // brush body radius at no pressure, share of R
 
 SPL_INLINE float4 inkBrushLoadTexel(SplatToolParams T, float reservoir)
 {
@@ -1398,20 +1477,52 @@ SPL_INLINE InkPair inkBrushMix(float k, float4 canvasInk, float4 brushInk)
     return o;
 }
 
-// The belly keeps flushing the tip with the brush's own mixture.
+// Where the belly of an ink brush sits in standing liquid at canvas point
+// x (0..1). Wider than the nib's paper contact: a lightly touching brush
+// still trails its hairs through a wet bead.
+SPL_INLINE float inkBrushBody(float2 x, SplatDab d, SplatToolParams T, SplatSurfaceParams S)
+{
+    float p = saturate(d.pressure);
+    float r = max(T.radius * (INK_BODY + (1.0f - INK_BODY) * p), 0.8f);
+    float2 nib = inkNibCoords(x, d, T, S.resScale, r);
+    float q = nib.x * nib.x + nib.y * nib.y;
+    return q >= 1.0f ? 0.0f : sqrt(1.0f - q);
+}
+
+// Everything an ink brush's tip trades with the canvas in one dab: the
+// liquids mix under the nib (inkBrushMix), and where the belly passes
+// through standing ink a clean brush sweeps pigment along with it and lets
+// it go gradually, so a water brush drawn out of a wet line pulls a tail
+// that thins as it goes. A loaded brush lays its own ink instead.
+SPL_INLINE InkPair inkBrushWork(float k, float body, float4 canvasInk, float4 brushInk, SplatToolParams T)
+{
+    InkPair o = inkBrushMix(k, canvasInk, brushInk);
+    float clean = (1.0f - inkStockShare(T)) * (0.5f + 0.5f * saturate(T.water));
+    float standing = smoothstep(INK_HWET, INK_STAND_LO, o.canvas.w);
+    float pick = saturate(body * INK_DRAG_PICK * clean * standing);
+    float give = saturate(body * INK_DRAG_GIVE * clean);
+    float3 moved = pick * max(o.canvas.xyz, float3(0.0f)) - give * max(o.brush.xyz, float3(0.0f));
+    o.canvas = f4(max(o.canvas.xyz - moved, float3(0.0f)), o.canvas.w);
+    o.brush = f4(max(o.brush.xyz + moved, float3(0.0f)), o.brush.w);
+    return o;
+}
+
+// The belly keeps flushing the tip with the brush's own ink, pushing out
+// what the tip picked up. A clean brush has no ink to flush with: whatever
+// it swept up stays in the tip until it is laid down.
 SPL_INLINE float4 inkBrushFlush(float4 brushInk, SplatToolParams T, float reservoir)
 {
-    float f = INK_BRUSH_FLUSH * sqrt(saturate(reservoir)) * inkLiquid(T);
+    float f = INK_BRUSH_FLUSH * sqrt(saturate(reservoir)) * inkLiquid(T) * inkStockShare(T);
     return lerp(brushInk, inkBrushLoadTexel(T, reservoir), f);
 }
 
 // Pigment that settled into still-damp fibres can be lifted again by a
-// cleaner, wetter brush; once the paper is dry the stain is fixed.
+// cleaner, wetter brush; once the paper is dry only a little comes up.
 SPL_INLINE float inkLiftShare(float k, float moisture, float water, SplatToolParams T)
 {
     if (water <= INK_HWET) return 0.0f;
     float clean = (1.0f - inkStockShare(T)) * saturate(T.water);
-    return saturate(k * INK_LIFT * clean * saturate(moisture));
+    return saturate(k * clean * (INK_LIFT * saturate(moisture) + INK_DRY_LIFT));
 }
 
 

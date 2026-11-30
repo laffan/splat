@@ -127,6 +127,7 @@ int main(int argc, char** argv)
                 e.oilBrushLoad(dabs[0], load, SPLAT_EXCHANGE_INK);
                 inkMixes = false;
                 strokeOrigin = e.trackedWithHalo(time);
+                e.stirTiles = strokeOrigin;   // as Renderer: bit 31 of the tile bins
             }
             e.inkDeposit(dabs, time);
             for (const SplatDab& d : dabs) {
@@ -136,6 +137,8 @@ int main(int argc, char** argv)
                         inkMixes = e.oil.read(x, y).w > 0.0f || strokeOrigin[size_t(e.tileOf(x, y))];
                 if (inkMixes) e.brushDab(d, SPLAT_EXCHANGE_INK, time);
             }
+        } else if (tool == SPLAT_TOOL_SPONGE) {
+            e.inkDeposit(dabs, time);   // as Renderer: the sponge drinks wet ink
         } else if (tool == SPLAT_TOOL_OIL) {
             // As Renderer: a stroke that resumes part-way loads what was left.
             if ((flags & 1) && !dabs.empty())

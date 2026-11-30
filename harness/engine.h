@@ -62,6 +62,11 @@ struct Engine {
     void setSurface(int surfaceKind);
     void pencil(const std::vector<SplatDab>& dabs);
     void inkDeposit(const std::vector<SplatDab>& dabs, double now = 0);
+    // Tiles where the current ink stroke may stir the puddle (wet when it
+    // began, as Renderer's inkStrokeOrigin); empty: nowhere, as a stroke
+    // on dry paper. beginInkStroke() takes them from what is wet now.
+    std::vector<uint8_t> stirTiles;
+    void beginInkStroke(double now) { stirTiles = trackedWithHalo(now); }
     void oilBrushLoad(const SplatDab& first, float load, int mode = SPLAT_EXCHANGE_OIL);
     void brushDab(const SplatDab& d, int mode, double now = 0);    // k_oilBrush + k_oilCanvas
     void oilDab(const SplatDab& d, double now = 0) { brushDab(d, SPLAT_EXCHANGE_OIL, now); }

@@ -1061,7 +1061,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     private func encodeSegment(_ seg: Segment, enc: MTLComputeCommandEncoder, now: Double) {
         let t = seg.tool
 
-        if seg.begins && t.kind != .pencil {
+        if seg.begins && (t.kind == .ink || t.kind == .oil) {
             // Fresh brush: oil loaded with the current colour; the ink brush
             // with no paint and its tip full of its own ink (or water).
             // Load: full at the start of a stroke; a redraw continuing part of
@@ -1107,6 +1107,10 @@ final class Renderer: NSObject, MTKViewDelegate {
 
         case .oil:
             encodeBrushExchange(seg.dabs, tool: t, mode: Int32(SPLAT_EXCHANGE_OIL), enc: enc, now: now)
+
+        case .sponge:
+            // k_inkDeposit drinks the wet ink under it (U.tool.kind).
+            encodeDabTiles(seg, enc: enc, now: now)
         }
     }
 
@@ -1152,13 +1156,15 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     private func encodeDabTiles(_ seg: Segment, enc: MTLComputeCommandEncoder, now: Double) {
         let t = seg.tool
-        let isInk = t.kind == .ink
+        // The sponge works on the ink layer through the same kernel.
+        let isInk = t.kind == .ink || t.kind == .sponge
         setUniforms(enc, uniforms(tool: t))
         enc.setTexture(paper, index: Int(TEX_PAPER))
         if isInk {
             enc.setTexture(ink, index: Int(TEX_INK))
             enc.setTexture(stain, index: Int(TEX_STAIN))
             enc.setTexture(lead, index: Int(TEX_LEAD))
+            enc.setTexture(cField, index: Int(TEX_CFIELD))   // .a: puddle stir
         } else {
             enc.setTexture(oil, index: Int(TEX_OIL))
             enc.setTexture(surf, index: Int(TEX_SURF))
@@ -1181,7 +1187,10 @@ final class Renderer: NSObject, MTKViewDelegate {
                 grid.forEachTile(r, margin: 1) { dirty.insert($0) }
             }
             dabBins.drain { tile, mask in
-                bins.append(SIMD2<UInt32>(grid.packed(tile), mask))
+                // Bit 31: the tile was wet when this ink stroke began, so
+                // ink laid here may stir the puddle (k_inkDeposit).
+                let stirs: UInt32 = t.kind == .ink && inkStrokeOrigin.contains(tile) ? 0x8000_0000 : 0
+                bins.append(SIMD2<UInt32>(grid.packed(tile) | stirs, mask))
                 if isInk { inkTiles.markFresh(tile, now: now) }
             }
             guard !bins.isEmpty else { continue }

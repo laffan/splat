@@ -164,6 +164,7 @@ void wetInWet(bool dryFirst)
     e.U.tool.color = {.03f, .12f, 1, 1};
     auto d = contact(28, 24, .8f);
     d.dt = 1.0f / 50;
+    e.beginInkStroke(0);   // a second stroke, into the band
     e.inkDeposit({d, d, d});
     auto initial = e.ink.d;
 
@@ -405,28 +406,84 @@ void waterBlend()
             down.push_back(d);
         }
         e.oilBrushLoad(down[0], 0, SPLAT_EXCHANGE_INK);
+        e.beginInkStroke(.1);
         for (auto& d : down) {
             e.inkDeposit({d}, .1);
             e.brushDab(d, SPLAT_EXCHANGE_INK, .1);
         }
         for (int i = 0; i < 1800 && e.inkActive(); ++i) e.inkSimStep(1.0f / 60);
-        double after = 0, carried = 0;
+        double after = 0, carried = 0, underBrush = 0, stainLost = 0;
         bool fixed = true;
         for (int y = 0; y < e.H; ++y) for (int x = 0; x < e.W; ++x) {
             size_t i = size_t(y) * e.W + x;
             double m = e.ink.d[i].x + e.stain.d[i].x;
             after += m;
             if (y > 45) carried += m;
-            fixed &= e.stain.d[i].x == oldStain[i].x;
+            if (std::abs(x - 40) > 20) fixed &= e.stain.d[i].x >= oldStain[i].x - 1e-4f;
+            else { underBrush += oldStain[i].x; stainLost += oldStain[i].x - e.stain.d[i].x; }
         }
         if (dried) {
-            check(fixed, "a water brush leaves dried ink fixed");
+            double lifted = stainLost / std::max(underBrush, 1e-9);
+            std::printf("water brush over dried ink: %.1f%% of the stain under it lifted\n", lifted * 100);
+            check(fixed, "a water brush leaves dried ink away from it alone");
+            check(lifted > .005 && lifted < .2, "a water brush lifts dried ink only slightly");
         } else {
             std::printf("water brush: %.1f%% of the stroke's pigment carried below it, %.2f%% change in total\n",
                         carried / before * 100, (after - before) / before * 100);
             check(carried > .02 * before, "a clean wet brush carries wet ink along its path");
             // The brush tip keeps some colour and the belly flushes it.
             check(after < before * 1.001 && after > before * .85, "blending neither creates pigment nor loses most of it");
+        }
+    }
+}
+
+// A sponge held on a wet wash drinks the water under it within a fraction
+// of a second, with the pigment suspended in it, and wet ink around it runs
+// in toward it; dried ink is left alone.
+void sponge()
+{
+    for (bool dried : {false, true}) {
+        Engine e;
+        e.init(96, 64, SPLAT_SURFACE_FLAT, 264.0f / 25.4f);
+        e.U.tool.kind = SPLAT_TOOL_INK;
+        e.U.tool.radius = 22;
+        e.U.tool.load = 1;
+        e.U.tool.water = 1;
+        e.U.tool.color = {.05f, .1f, .5f, 1};
+        e.inkDeposit(inkLine(10, 86, 32, .9f), 0);
+        for (int i = 0; i < 6; ++i) e.inkSimStep(1.0f / 60);
+        if (dried) e.dryAll();
+        auto sum = [&](bool water, float r) {
+            double s = 0;
+            for (int y = 0; y < e.H; ++y) for (int x = 0; x < e.W; ++x) {
+                if (std::hypot(x + .5f - 48, y + .5f - 32) > r) continue;
+                float4 v = e.ink.read(x, y);
+                s += water ? v.w : v.x + v.y + v.z + e.stain.read(x, y).x;
+            }
+            return s;
+        };
+        double water0 = sum(true, 6), pigment0 = sum(false, 1e9);
+        auto stain0 = e.stain.d;
+        e.U.tool.kind = SPLAT_TOOL_SPONGE;
+        e.U.tool.radius = 12;
+        e.U.tool.load = .8f;
+        // Held still for a quarter of a second.
+        for (int i = 0; i < 30; ++i) {
+            auto d = contact(48, 32, .7f);
+            d.dt = 1.0f / 120;
+            e.inkDeposit({d}, .1);
+            if (i % 2) e.inkSimStep(1.0f / 60);
+        }
+        double water1 = sum(true, 6), pigment1 = sum(false, 1e9);
+        if (dried) {
+            bool same = true;
+            for (size_t i = 0; i < stain0.size(); ++i) same &= e.stain.d[i].x == stain0[i].x;
+            check(same && water1 == 0, "a sponge leaves dried ink alone");
+        } else {
+            std::printf("sponge, 0.25 s: water under it %.2f -> %.2f, %.1f%% of the wash's pigment taken\n",
+                        water0, water1, (pigment0 - pigment1) / pigment0 * 100);
+            check(water1 < water0 * .25, "a sponge drinks the water under it within a quarter second");
+            check(pigment1 < pigment0 && pigment1 > pigment0 * .5, "a sponge takes suspended pigment with the water, not the wash");
         }
     }
 }
@@ -563,6 +620,7 @@ int main()
     check(marked > smooth * 2, "brush presence leaves lines along the stroke");
     check(washed < marked, "more water softens the hair lines");
     waterBlend();
+    sponge();
     mottling();
     resolutionMatch();
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
