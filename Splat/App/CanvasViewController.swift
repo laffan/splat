@@ -68,7 +68,9 @@ final class CanvasViewController: UIViewController {
     private var currentSurface: SurfaceKind = .flat
 
     private var prefs: [ToolKind: ToolPrefs] = [
-        .ink: ToolPrefs(radius: 14, load: 1.0, color: CanvasViewController.srgb(12, 12, 14), sizeRange: 2...160),
+        // Ink starts at 70% load, 50% water and a 30 px brush.
+        .ink: ToolPrefs(radius: 15, load: 0.7, water: 0.5, color: CanvasViewController.srgb(12, 12, 14),
+                        sizeRange: 2...160),
         // Graphite by default; any colour gives a coloured pencil.
         .pencil: ToolPrefs(radius: 3.5, load: 1.0, color: CanvasViewController.srgb(13, 14, 17), sizeRange: 1...24),
         .oil: ToolPrefs(radius: 40, load: 1.0, color: CanvasViewController.srgb(28, 52, 170), sizeRange: 8...400),

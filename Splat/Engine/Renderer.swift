@@ -129,7 +129,7 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     // MARK: Public state (set by the UI)
 
-    var tool = ToolState(kind: .ink, radius: 14, load: 1, color: SIMD3<Float>(0.004, 0.004, 0.005))
+    var tool = ToolState(kind: .ink, radius: 15, load: 0.7, water: 0.5, color: SIMD3<Float>(0.004, 0.004, 0.005))
     private(set) var surface: SurfaceKind = .flat
 
     /// The drawing as recorded strokes; the canvas is its rendering.
