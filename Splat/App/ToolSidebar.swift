@@ -1,14 +1,15 @@
 // ToolSidebar.swift
 //
 // Pieces of the left-edge sidebar: the settings shown under the selected
-// tool (a word and an amount, changed by holding it and sliding the Pencil
-// or a finger up or down) and the presets saved below the tools.
+// tool (a word and an amount, changed by touching anywhere on it and
+// sliding the Pencil or a finger up or down) and the presets saved below
+// the tools.
 
 import UIKit
 
 /// A tool setting shown as its name and amount ("Size" over "30 px").
-/// Hold it, then slide up to raise the amount or down to lower it; the
-/// whole range takes `travel` points. `value` runs 0...1.
+/// Touch it anywhere, then slide up to raise the amount or down to lower
+/// it; the whole range takes `travel` points. `value` runs 0...1.
 final class ScrubControl: UIControl {
 
     var value: Float = 0 {
@@ -54,13 +55,9 @@ final class ScrubControl: UIControl {
             stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
             stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2),
         ])
-        let hold = UILongPressGestureRecognizer(target: self, action: #selector(held(_:)))
-        hold.minimumPressDuration = 0.12
-        hold.allowableMovement = 12
-        addGestureRecognizer(hold)
         isAccessibilityElement = true
         accessibilityTraits = .adjustable
-        accessibilityHint = "Hold and slide up or down to change."
+        accessibilityHint = "Touch and slide up or down to change."
         refresh()
     }
 
@@ -73,23 +70,36 @@ final class ScrubControl: UIControl {
         accessibilityValue = amount
     }
 
-    @objc private func held(_ g: UILongPressGestureRecognizer) {
-        let y = g.location(in: self).y
-        switch g.state {
-        case .began:
-            startValue = value
-            startY = y
-            backgroundColor = UIColor.tintColor.withAlphaComponent(0.22)
-            UISelectionFeedbackGenerator().selectionChanged()
-        case .changed:
-            let next = startValue + Float((startY - y) / travel)
-            if next != value {
-                value = next
-                sendActions(for: .valueChanged)
-            }
-        default:
-            backgroundColor = .clear
+    // The whole tinted box tracks the touch: put a finger or the Pencil
+    // anywhere on the name or the amount and slide.
+    override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+        startValue = value
+        startY = touch.location(in: self).y
+        backgroundColor = UIColor.tintColor.withAlphaComponent(0.22)
+        UISelectionFeedbackGenerator().selectionChanged()
+        return true
+    }
+
+    override func continueTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+        let next = startValue + Float((startY - touch.location(in: self).y) / travel)
+        if next != value {
+            value = next
+            sendActions(for: .valueChanged)
         }
+        return true
+    }
+
+    override func endTracking(_ touch: UITouch?, with event: UIEvent?) {
+        backgroundColor = .clear
+    }
+
+    override func cancelTracking(with event: UIEvent?) {
+        backgroundColor = .clear
+    }
+
+    // A little slack around the box, so a touch on its edge still counts.
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        bounds.insetBy(dx: -2, dy: -1).contains(point)
     }
 
     override func accessibilityIncrement() {
@@ -138,29 +148,34 @@ struct ToolPreset: Codable, Equatable {
         if let data = try? JSONEncoder().encode(list) { UserDefaults.standard.set(data, forKey: key) }
     }
 
-    /// The preset's icon: a short left-to-right stroke in its colour, as
-    /// thick as the brush (relative to the tool's size range). Ink thins
-    /// with water; the sponge, which has no colour, is a soft grey band.
-    func icon(sizeRange: ClosedRange<Float>) -> UIImage {
-        let size = CGSize(width: 44, height: 26)
-        let lo = sizeRange.lowerBound, hi = sizeRange.upperBound
-        let t = CGFloat(log(Double(max(radius, lo) / lo)) / log(Double(hi / lo)))
-        let width = 2 + 14 * min(max(t, 0), 1)
-        return UIGraphicsImageRenderer(size: size).image { ctx in
+    /// The preset's icon: a short left-to-right stroke in its colour, drawn
+    /// at the brush's real width on screen (its size in px is screen pixels
+    /// on an unzoomed canvas). The icon is laid out against the sidebar's
+    /// right edge, so a wide brush runs off the left edge of the screen.
+    /// Ink fades with water; the sponge, which has no colour, is a grey
+    /// band with holes, fine for a soft kitchen sponge and coarse and
+    /// lumpy for a hard sea sponge.
+    func icon(displayScale: CGFloat) -> UIImage {
+        let width = max(CGFloat(radius) * 2 / max(displayScale, 1), 0.5)
+        let size = CGSize(width: ceil(max(44, width + 40)), height: ceil(max(26, width + 8)))
+        let format = UIGraphicsImageRendererFormat.preferred()
+        format.opaque = false
+        return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
             let g = ctx.cgContext
             var stroke = uiColor
             switch kind {
-            case .sponge: stroke = UIColor.systemGray.withAlphaComponent(0.55)
+            case .sponge: stroke = UIColor.systemGray.withAlphaComponent(0.7)
             case .ink: stroke = stroke.withAlphaComponent(CGFloat(1 - 0.6 * water) * CGFloat(0.4 + 0.6 * load))
             default: break
             }
             let inset = width / 2 + 3
             let mid = size.height / 2
+            let bend = min(3, size.height * 0.1)
             let path = UIBezierPath()
-            path.move(to: CGPoint(x: inset, y: mid + 2))
-            path.addCurve(to: CGPoint(x: size.width - inset, y: mid - 2),
-                          controlPoint1: CGPoint(x: size.width * 0.4, y: mid - 3),
-                          controlPoint2: CGPoint(x: size.width * 0.6, y: mid + 3))
+            path.move(to: CGPoint(x: inset, y: mid + bend * 0.7))
+            path.addCurve(to: CGPoint(x: size.width - inset, y: mid - bend * 0.7),
+                          controlPoint1: CGPoint(x: size.width * 0.4, y: mid - bend),
+                          controlPoint2: CGPoint(x: size.width * 0.6, y: mid + bend))
             path.lineCapStyle = .round
             // A faint outline keeps white or pale colours visible on the panel.
             g.setStrokeColor(UIColor.separator.cgColor)
@@ -169,6 +184,35 @@ struct ToolPreset: Codable, Equatable {
             g.setStrokeColor(stroke.cgColor)
             path.lineWidth = width
             path.stroke()
+            if kind == .sponge { punchSpongeHoles(in: g, size: size, displayScale: displayScale) }
         }
+    }
+
+    /// Holes through the sponge band, at the sizes the sponge prints them:
+    /// a cell of about 3 px for a soft kitchen sponge (softness 1) and 9 px,
+    /// gathered into lumps, for a hard sea sponge (softness 0).
+    private func punchSpongeHoles(in g: CGContext, size: CGSize, displayScale: CGFloat) {
+        let soft = CGFloat(min(max(paintDensity, 0), 1))
+        let px = 1 / max(displayScale, 1)
+        let cell = (9 - 5.8 * soft) * px                 // hole spacing, points
+        var seed = UInt64(abs(radius * 1000).rounded()) &+ UInt64(soft * 977) &+ 0x9E3779B9
+        func rnd() -> CGFloat {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            return CGFloat(Double(seed >> 33) / Double(1 << 31))
+        }
+        g.setBlendMode(.clear)
+        let lumps = (0..<6).map { _ in (CGPoint(x: rnd() * size.width, y: rnd() * size.height), (0.25 + rnd() * 0.35) * size.height) }
+        let n = Int(min(12000, size.width * size.height / (cell * cell)))
+        for _ in 0..<n {
+            let p = CGPoint(x: rnd() * size.width, y: rnd() * size.height)
+            // The sea sponge's lumps: fewer, larger holes away from them.
+            var r = cell * (0.25 + 0.25 * rnd())
+            if soft < 1 {
+                let near = lumps.contains { hypot(p.x - $0.0.x, p.y - $0.0.y) < $0.1 }
+                if !near && rnd() > soft { r *= 1.8 }
+            }
+            g.fillEllipse(in: CGRect(x: p.x - r, y: p.y - r, width: 2 * r, height: 2 * r))
+        }
+        g.setBlendMode(.normal)
     }
 }

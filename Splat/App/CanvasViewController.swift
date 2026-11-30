@@ -84,7 +84,10 @@ final class CanvasViewController: UIViewController {
         .pencil: ToolPrefs(radius: 3.5, load: 1.0, color: CanvasViewController.srgb(13, 14, 17), sizeRange: 1...24),
         .oil: ToolPrefs(radius: 40, load: 1.0, color: CanvasViewController.srgb(28, 52, 170), sizeRange: 3...400),
         // Load is how fast the sponge drinks (Absorb); it has no colour.
-        .sponge: ToolPrefs(radius: 20, load: 0.8, color: CanvasViewController.srgb(255, 255, 255), sizeRange: 4...200),
+        // Its paint density is its softness: 1 a soft kitchen sponge, 0 a
+        // hard sea sponge.
+        .sponge: ToolPrefs(radius: 20, load: 0.8, paintDensity: 0.7, color: CanvasViewController.srgb(255, 255, 255),
+                           sizeRange: 4...200),
     ]
 
     private static func srgb(_ r: Int, _ g: Int, _ b: Int) -> UIColor {
@@ -358,7 +361,7 @@ final class CanvasViewController: UIViewController {
         scroll.showsVerticalScrollIndicator = false
         presetColumn.axis = .vertical
         presetColumn.spacing = 2
-        presetColumn.alignment = .center
+        presetColumn.alignment = .fill
         presetColumn.translatesAutoresizingMaskIntoConstraints = false
         scroll.addSubview(presetColumn)
         let presetStack = UIStackView(arrangedSubviews: [add, scroll])
@@ -387,7 +390,8 @@ final class CanvasViewController: UIViewController {
             presetsPanel.bottomAnchor.constraint(lessThanOrEqualTo: g.bottomAnchor, constant: -12),
             presetStack.topAnchor.constraint(equalTo: presetsPanel.contentView.topAnchor, constant: 4),
             presetStack.bottomAnchor.constraint(equalTo: presetsPanel.contentView.bottomAnchor, constant: -4),
-            presetStack.leadingAnchor.constraint(equalTo: presetsPanel.contentView.leadingAnchor, constant: 4),
+            // Flush with the screen's edge: a wide preset runs off it.
+            presetStack.leadingAnchor.constraint(equalTo: presetsPanel.contentView.leadingAnchor),
             presetStack.trailingAnchor.constraint(equalTo: presetsPanel.contentView.trailingAnchor, constant: -4),
             presetColumn.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
             presetColumn.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
@@ -425,13 +429,17 @@ final class CanvasViewController: UIViewController {
         selectTool(kind)
     }
 
+    /// Each preset is its brush at its real width, against the sidebar's
+    /// right edge; a wide one runs off the left edge of the screen and a
+    /// thick one is as tall as the brush. The column scrolls when they
+    /// don't fit.
     private func rebuildPresets() {
         presetColumn.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        let screenScale = view.traitCollection.displayScale > 0 ? view.traitCollection.displayScale : 2
         for (i, preset) in presets.enumerated() {
-            let range = prefs[preset.kind]?.sizeRange ?? 1...100
             var config = UIButton.Configuration.plain()
-            config.image = preset.icon(sizeRange: range).withRenderingMode(.alwaysOriginal)
-            config.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 4)
+            config.image = preset.icon(displayScale: screenScale).withRenderingMode(.alwaysOriginal)
+            config.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 4)
             let b = UIButton(configuration: config)
             b.accessibilityLabel = "\(Self.toolNames[preset.kind] ?? "Tool") preset, size \(Int((preset.radius * 2).rounded())) px"
             b.addAction(UIAction { [weak self] _ in self?.applyPreset(preset) }, for: .touchUpInside)
@@ -444,8 +452,18 @@ final class CanvasViewController: UIViewController {
                     self.rebuildPresets()
                 },
             ])
-            b.heightAnchor.constraint(equalToConstant: 34).isActive = true
-            presetColumn.addArrangedSubview(b)
+            // The row is the column's width; the button keeps its own width,
+            // pinned to the right, and may stick out to the left.
+            let row = UIView()
+            b.translatesAutoresizingMaskIntoConstraints = false
+            row.addSubview(b)
+            NSLayoutConstraint.activate([
+                b.topAnchor.constraint(equalTo: row.topAnchor),
+                b.bottomAnchor.constraint(equalTo: row.bottomAnchor),
+                b.trailingAnchor.constraint(equalTo: row.trailingAnchor),
+                b.heightAnchor.constraint(greaterThanOrEqualToConstant: 34),
+            ])
+            presetColumn.addArrangedSubview(row)
         }
     }
 
@@ -532,7 +550,8 @@ final class CanvasViewController: UIViewController {
         loadScrub.isHidden = kind == .pencil
         waterScrub.isHidden = kind != .ink
         presenceScrub.isHidden = kind != .ink
-        densityScrub.isHidden = kind != .oil
+        densityScrub.title = kind == .sponge ? "Softness" : "Density"
+        densityScrub.isHidden = kind != .oil && kind != .sponge
         colorWell.isHidden = kind == .sponge
         pushTool()
     }

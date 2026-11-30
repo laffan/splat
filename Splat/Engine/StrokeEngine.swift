@@ -287,8 +287,9 @@ public final class StrokeEngine {
         }
 
         // Right after touchdown the brush is usually about to move. Pooling
-        // then would leave a bead where the stroke starts.
-        if !hasMoved && now - strokeStart < StrokeEngine.touchdownGrace { return }
+        // then would leave a bead where the stroke starts. A sponge is
+        // pressed and lifted in a moment, so it drinks from the start.
+        if config.kind != .sponge && !hasMoved && now - strokeStart < StrokeEngine.touchdownGrace { return }
         let idle = now - lastDabTime
         guard idle >= 1.0 / 240.0 else { return }
         var s = last

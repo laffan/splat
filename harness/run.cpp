@@ -112,7 +112,9 @@ int main(int argc, char** argv)
         e.U.tool.load = load;
         e.U.tool.water = water;
         e.U.tool.presence = presence;
-        e.U.tool.paintDensity = 0.5f;   // not in the .dabs format: the app's default
+        // Not in the .dabs format: the app's default; a sponge's softness
+        // travels in the presence field.
+        e.U.tool.paintDensity = tool == SPLAT_TOOL_SPONGE ? presence : 0.5f;
         e.U.tool.color = simd_float4{cr, cg, cb, 1.0f};
         // Bristles follow the brush's size on the paper.
         e.U.tool.bristles = std::max(16.0f, std::min(radius * scale / density * 0.5f, 80.0f));
