@@ -44,7 +44,7 @@ struct CanvasTiles {
             extent = SIMD2(repeating: radius * 1.42 + 3)
         case .sponge:
             // inkSpongeRadius() in SplatCore.h.
-            extent = SIMD2(repeating: max(radius * (0.45 + 0.55 * min(max(dab.pressure, 0), 1)), 1) + 0.65)
+            extent = SIMD2(repeating: max(radius, 1) + 0.65)
         }
         return PixelRect(x0: max(0, Int(floor(centre.x - extent.x))),
                          y0: max(0, Int(floor(centre.y - extent.y))),

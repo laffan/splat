@@ -17,6 +17,7 @@
 #include <vector>
 #include <algorithm>
 #include <cstdlib>
+#include <cmath>
 
 static bool readAll(const char* path, std::vector<uint8_t>& out)
 {
@@ -72,6 +73,7 @@ int main(int argc, char** argv)
     e.init(W, H, surface, 264.0f / 25.4f * density, density);
     // Tuning: SPLAT_SWIRL overrides the strength of eddies in standing ink.
     if (getenv("SPLAT_SWIRL")) e.U.surface.swirl = float(atof(getenv("SPLAT_SWIRL")));
+    if (getenv("SPLAT_FEATHER")) e.U.surface.feather = float(atof(getenv("SPLAT_FEATHER")));
     // SPLAT_DRY_K scales every drying rate (Renderer's dry-time slider).
     const float dryK = getenv("SPLAT_DRY_K") ? float(atof(getenv("SPLAT_DRY_K"))) : 1.0f;
     e.U.surface = SplatSurfaceDrying(e.U.surface, dryK);
@@ -112,8 +114,12 @@ int main(int argc, char** argv)
         e.U.tool.load = load;
         e.U.tool.water = water;
         e.U.tool.presence = presence;
-        e.U.tool.paintDensity = 0.5f;   // not in the .dabs format: the app's default
+        // Not in the .dabs format: the app's default; a sponge's softness
+        // travels in the presence field.
+        e.U.tool.paintDensity = tool == SPLAT_TOOL_SPONGE ? presence : 0.5f;
         e.U.tool.color = simd_float4{cr, cg, cb, 1.0f};
+        // Not in the .dabs format either: the sponge's outline.
+        e.U.tool.shape = getenv("SPLAT_SPONGE_SHAPE") ? float(atof(getenv("SPLAT_SPONGE_SHAPE"))) : 0.0f;
         // Bristles follow the brush's size on the paper.
         e.U.tool.bristles = std::max(16.0f, std::min(radius * scale / density * 0.5f, 80.0f));
 
@@ -167,6 +173,28 @@ int main(int argc, char** argv)
             }
             fprintf(stderr, "f%5d wet=%7ld meanH=%.3f maxH=%.3f maxM=%.3f fineTiles=%ld coarseTiles=%ld\n", frames, wetN,
                     wetN ? sumH / wetN : 0.0f, maxH, maxM, e.fineTileSteps, e.coarseTileSteps);
+        }
+        if (snap >= 0 && getenv("SPLAT_RAW")) {
+            // Stain and suspended pigment sums, as greys, for tuning.
+            std::vector<uint8_t> g(size_t(W) * H * 3);
+            for (int y = 0; y < e.H; ++y) for (int x = 0; x < e.W; ++x) {
+                simd_float4 st = e.stain.read(x, y), in = e.ink.read(x, y);
+                float a = st.x + st.y + st.z, b = in.x + in.y + in.z;
+                size_t i = (size_t(y) * W + x) * 3;
+                g[i] = uint8_t(255 * std::exp(-a / 12)); g[i + 1] = uint8_t(255 * std::exp(-b / 12)); g[i + 2] = uint8_t(std::min(255.0f, in.w * 800));
+            }
+            writePPM(prefix + "_raw" + std::to_string(snap) + ".ppm", W, H, g);
+        }
+        if (snap >= 0 && getenv("SPLAT_CSTATS")) {
+            std::vector<float> cs;
+            for (int y = 0; y < e.H; ++y) for (int x = 0; x < e.W; ++x) {
+                simd_float4 v = e.ink.read(x, y);
+                if (v.w > 0.012f) cs.push_back((v.x + v.y + v.z) / v.w);
+            }
+            std::sort(cs.begin(), cs.end());
+            if (!cs.empty())
+                fprintf(stderr, "snap %d: %zu wet, strength p10 %.3f p50 %.3f p90 %.3f p99 %.3f max %.3f\n", snap, cs.size(),
+                        cs[cs.size() / 10], cs[cs.size() / 2], cs[cs.size() * 9 / 10], cs[cs.size() * 99 / 100], cs.back());
         }
         if (snap >= 0) {
             std::vector<uint8_t> rgb;

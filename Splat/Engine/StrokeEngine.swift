@@ -287,8 +287,9 @@ public final class StrokeEngine {
         }
 
         // Right after touchdown the brush is usually about to move. Pooling
-        // then would leave a bead where the stroke starts.
-        if !hasMoved && now - strokeStart < StrokeEngine.touchdownGrace { return }
+        // then would leave a bead where the stroke starts. A sponge is
+        // pressed and lifted in a moment, so it drinks from the start.
+        if config.kind != .sponge && !hasMoved && now - strokeStart < StrokeEngine.touchdownGrace { return }
         let idle = now - lastDabTime
         guard idle >= 1.0 / 240.0 else { return }
         var s = last
@@ -344,9 +345,10 @@ public final class StrokeEngine {
             let f = max(p * (0.75 + 0.25 * p), 0.02)
             return max(1.0, 0.09 * R * f)
         case .sponge:
-            // inkSpongeRadius() in SplatCore.h.
-            let r = R * (0.45 + 0.55 * min(max(pressure, 0), 1))
-            return max(0.5, 0.25 * max(r, 1))
+            // inkSpongeRadius() in SplatCore.h: the same width at any
+            // pressure. Close dabs, as the oil brush's, since it works wet
+            // paint as an empty oil brush does.
+            return max(0.5, 0.1 * max(R, 1))
         }
     }
 

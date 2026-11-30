@@ -644,26 +644,141 @@ struct InkDeposit {
 // film rather than dry paper, so while it is held there the wash around it
 // keeps running in toward it and drags its ink along. Absorb (the load
 // slider) sets how fast it drinks.
-SPL_CONSTANT float INK_SPONGE_RATE  = 30.0f;   // per second at the centre, full absorb
-SPL_CONSTANT float INK_SPONGE_FLOOR = 0.10f;   // film it leaves (water depth)
+SPL_CONSTANT float INK_SPONGE_RATE  = 45.0f;   // per second at the centre, full absorb
+SPL_CONSTANT float INK_SPONGE_FLOOR = 0.04f;   // film it leaves under its holes (water depth)
+SPL_CONSTANT float INK_SPONGE_WALL  = 0.006f;  // damp paper it leaves under its walls
 
 // Radius of the sponge's contact at pressure p (pixels on the canvas).
 SPL_INLINE float inkSpongeRadius(float p, SplatToolParams T)
 {
-    return max(T.radius * (0.45f + 0.55f * saturate(p)), 1.0f);
+    // A sponge is as wide at a light touch as at a hard one; pressure sets
+    // how much it moves (spongePress), not its size.
+    (void)p;
+    return max(T.radius, 1.0f);
+}
+
+// How hard the sponge bears, 0..1: a light touch takes little, pressing
+// down takes much more.
+SPL_INLINE float spongePress(float p)
+{
+    p = saturate(p);
+    return 0.08f + 0.92f * p * (0.55f + 0.45f * p);
+}
+
+// The sponge's outline: canvas point x's distance from the centre of a
+// sponge pressed at d, as a share of the way to its edge in that direction
+// (1 = on the edge). The outline is turned by the stroke's seed, so it
+// lies differently each time the sponge is pressed (or the same way when
+// the pattern is kept); T.shape picks a roughly round sponge (0), a
+// roughly square one (1) or a torn piece (2). It stays inside the radius.
+SPL_INLINE float spongeQ(float2 x, SplatDab d, SplatToolParams T)
+{
+    float2 rel = (x - d.pos) / inkSpongeRadius(d.pressure, T);
+    float r = length(rel);
+    if (r >= 1.0f) return r;
+    float a = d.seed * 6.2831853f;
+    float2 u = r > 1e-5f ? rel / r : f2(1.0f, 0.0f);
+    u = f2(u.x * cos(a) - u.y * sin(a), u.x * sin(a) + u.y * cos(a));
+    uint seed = uint(saturate(d.seed) * 16777215.0f) * 2654435761U + 0x3c6ef372U;
+    int shape = int(clamp(T.shape + 0.5f, 0.0f, 2.0f));
+    float rim;
+    if (shape == 1) {
+        // Rounded square, its sides a little bowed and uneven.
+        float n = 5.0f;
+        float sq5 = pow(pow(abs(u.x), n) + pow(abs(u.y), n), -1.0f / n);
+        rim = 0.77f * sq5 * (1.0f + 0.09f * gnoise(u * 2.2f, seed));
+    } else if (shape == 2) {
+        // Torn: big bites and tongues, with a ragged fringe along them.
+        rim = 0.82f + 0.40f * gnoise(u * 1.25f, seed) + 0.20f * gnoise(u * 3.6f, seed ^ 0x9e3779b9U)
+            + 0.09f * gnoise(u * 11.0f, seed ^ 0x7f4a7c15U);
+    } else {
+        rim = 0.93f + 0.13f * gnoise(u * 1.6f, seed);
+    }
+    return r / clamp(rim, 0.4f, 1.0f);
+}
+
+// The sponge's face: which points of it touch the paper (0..1) at canvas
+// point x. Its walls touch, its holes do not. Softness (T.paintDensity)
+// runs from a hard sea sponge (0: big, irregular holes in a lumpy face,
+// with fine pores in its walls) to a soft kitchen sponge (1: an even, fine
+// open-cell foam). Pressing harder squashes the walls wider. Pressed, it
+// prints its face, turned by the stroke's seed. Dragged, each wall that
+// touches draws a streak along the path: the face is then read in the
+// paper's frame along the path (across it the sponge's, along it stretched
+// out), so the dabs of a stroke agree point for point and the smear is
+// continuous rather than a row of stamps.
+SPL_CONSTANT float SPONGE_FOAM_CELL = 3.2f;   // kitchen sponge cell, reference px
+SPL_CONSTANT float SPONGE_SEA_CELL  = 9.0f;   // sea sponge hole, reference px
+SPL_CONSTANT float SPONGE_SEA_LUMP  = 34.0f;  // sea sponge lumps, reference px
+SPL_CONSTANT float SPONGE_STREAK    = 10.0f;   // how far a dragged wall's streak is drawn out
+SPL_CONSTANT float SPONGE_INK_BLOT  = 2.0f;   // extra pigment the walls take with the water
+SPL_CONSTANT float SPONGE_OIL_WORK  = 2.0f;   // wet paint: the sponge works it as an empty oil brush, this hard
+SPL_CONSTANT float SPONGE_SQUEEZE   = 0.2f;   // contact of a dragged sponge between its walls (paint squeezed out)
+
+// The face pattern at p (reference px, in the sponge's frame).
+SPL_INLINE float spongePattern(float2 p, float soft, float pr, uint seed)
+{
+    // Kitchen sponge: fine foam; walls about half its area, more when pressed.
+    float2 wf = worley(p / SPONGE_FOAM_CELL, seed);
+    float tf = 0.16f + 0.22f * pr;
+    float foam = 1.0f - smoothstep(tf, tf + 0.14f, wf.y - wf.x);
+    // Patches where the foam bears harder or lighter.
+    foam *= 0.45f + 0.55f * smoothstep(-0.30f, 0.30f, fbm(p / 12.0f, 3, seed ^ 0x2c1b3c6dU));
+
+    // Sea sponge: holes of very different sizes in a warped cell pattern,
+    // the walls themselves pitted, and the whole face lumpy.
+    float2 warp = f2(fbm(p / 16.0f, 3, seed ^ 0x297a2d39U), fbm(p / 16.0f + 7.3f, 3, seed ^ 0x6c8e9cf5U));
+    float2 ws = worley(p / SPONGE_SEA_CELL + 1.6f * warp, seed ^ 0x165667b1U);
+    float wall = 0.12f + 0.20f * pr + 0.14f * fbm(p / 6.0f, 2, seed ^ 0x27d4eb2fU);
+    float sea = 1.0f - smoothstep(wall, wall + 0.10f, ws.y - ws.x);
+    float2 wp = worley(p / 2.2f, seed ^ 0x85ebca6bU);
+    sea *= 0.35f + 0.65f * smoothstep(0.08f, 0.30f, wp.x);          // pits in the walls
+    float lump = fbm(p / SPONGE_SEA_LUMP, 3, seed ^ 0xc2b2ae35U);
+    sea *= smoothstep(-0.30f + 0.25f * (1.0f - pr), 0.05f + 0.25f * (1.0f - pr), lump + 0.15f);
+    return saturate(mix(sea, foam, soft));
+}
+
+SPL_INLINE float spongeFace(float2 x, SplatDab d, SplatToolParams T, SplatSurfaceParams S)
+{
+    float soft = saturate(T.paintDensity);
+    float pr = saturate(d.pressure);
+    uint seed = uint(saturate(d.seed) * 16777215.0f) * 747796405U + 0x51ed27U;
+    float rs = max(S.resScale, 0.25f);
+    float2 rel = (x - d.pos) / rs;
+    float a = d.seed * 6.2831853f;
+    float2 pressed = f2(rel.x * cos(a) - rel.y * sin(a), rel.x * sin(a) + rel.y * cos(a));
+    float printFace = spongePattern(pressed, soft, pr, seed);
+    // Once it has moved more than a little, the walls drag streaks.
+    float drag = smoothstep(0.08f, 0.45f, d.travel / inkSpongeRadius(d.pressure, T));
+    if (drag <= 0.0f) return printFace;
+    float2 dir = d.dir;
+    float across = rel.y * dir.x - rel.x * dir.y;
+    float along = dot(rel, dir) + d.travel / rs;
+    float streak = spongePattern(f2(across, along / SPONGE_STREAK), soft, pr, seed);
+    // A dragged sponge's grip comes and goes along the way.
+    float grip = 0.6f + 0.4f * smoothstep(-0.25f, 0.25f, gnoise(f2(along / 26.0f, d.seed * 31.0f), seed ^ 0x9e3779b9U));
+    return mix(printFace, (SPONGE_SQUEEZE + (1.0f - SPONGE_SQUEEZE) * streak) * grip, drag);
 }
 
 // Ink texel (pigment rgb, water) after a sponge dab at canvas point x.
-SPL_INLINE float4 inkSponge(float2 x, SplatDab d, SplatToolParams T, float4 ink)
+SPL_INLINE float4 inkSponge(float2 x, SplatDab d, SplatToolParams T, SplatSurfaceParams S, float4 ink)
 {
     float h = ink.w;
-    if (h <= INK_SPONGE_FLOOR) return ink;
-    float q = length(x - d.pos) / inkSpongeRadius(d.pressure, T);
+    float q = spongeQ(x, d, T);
     if (q >= 1.0f) return ink;
-    float f = 1.0f - smoothstep(0.55f, 1.0f, q);
-    float rate = INK_SPONGE_RATE * (0.2f + 0.8f * saturate(T.load));
-    float h2 = INK_SPONGE_FLOOR + (h - INK_SPONGE_FLOOR) * exp(-rate * f * max(d.dt, 0.0f));
-    return f4(max(ink.xyz, float3(0.0f)) * (h2 / h), h2);
+    // The walls drink the paper nearly dry, so the wash cannot run back over
+    // them; the holes only wick a little and keep a thin film.
+    float face = spongeFace(x, d, T, S);
+    float floorH = mix(INK_SPONGE_FLOOR, INK_SPONGE_WALL, face);
+    if (h <= floorH) return ink;
+    float f = (1.0f - smoothstep(0.55f, 1.0f, q)) * (0.05f + 0.95f * face);
+    float rate = INK_SPONGE_RATE * (0.2f + 0.8f * saturate(T.load)) * spongePress(d.pressure);
+    float h2 = floorH + (h - floorH) * exp(-rate * f * max(d.dt, 0.0f));
+    // Where its walls press, the foam takes the pigment-laden layer at the
+    // paper more readily than the water above it, so the wash there pales;
+    // the holes keep their ink and print the sponge's face.
+    float keep = h2 / h;
+    return f4(max(ink.xyz, float3(0.0f)) * pow(keep, 1.0f + SPONGE_INK_BLOT * f), h2);
 }
 
 // An ink brush with neither ink nor water is thirsty: under its nib it
@@ -680,11 +795,45 @@ SPL_INLINE float4 inkBlot(float k, float dt, float4 ink)
 }
 
 // How firmly the sponge touches canvas point x (0..1).
-SPL_INLINE float spongeContact(float2 x, SplatDab d, SplatToolParams T)
+SPL_INLINE float spongeBear(float2 x, SplatDab d, SplatToolParams T)
 {
-    float q = length(x - d.pos) / inkSpongeRadius(d.pressure, T);
+    float q = spongeQ(x, d, T);
     if (q >= 1.0f) return 0.0f;
-    return (1.0f - smoothstep(0.55f, 1.0f, q)) * (0.35f + 0.65f * saturate(d.pressure));
+    // Pressed, the outline prints crisp; dragged, the sponge bears less
+    // towards its edges (it is rounded there), so each point of the paper
+    // is worked over several dabs and the smear has no dab marks.
+    float drag = smoothstep(0.08f, 0.45f, d.travel / inkSpongeRadius(d.pressure, T));
+    return (1.0f - smoothstep(mix(0.80f, 0.35f, drag), 1.0f, q)) * spongePress(d.pressure);
+}
+
+SPL_INLINE float spongeContact(float2 x, SplatDab d, SplatToolParams T, SplatSurfaceParams S)
+{
+    float bear = spongeBear(x, d, T);
+    return bear > 0.0f ? bear * spongeFace(x, d, T, S) : 0.0f;
+}
+
+// Graphite: dry powder on the paper's tooth, wiped by the whole face that
+// bears on it (the holes' rims too), so the smudge is a soft smear with
+// only a hint of the sponge's streaks.
+SPL_INLINE float spongeLeadContact(float bear, float k)
+{
+    return 0.5f * bear + 0.5f * k;
+}
+
+// Wet ink: ink that has already gone into the paper but is still wet can
+// be lifted. Where its walls scrub, the sponge takes that ink back into the
+// wet film (inkSponge then drinks it with the water), so the walls pull
+// colour out in streaks along the stroke and the holes leave ink behind to
+// dry in new shapes. A slow pass or a firm one lifts more.
+SPL_CONSTANT float SPONGE_INK_SCRUB = 40.0f;   // per second at full contact
+
+// Share of the stain at x that a sponge dab takes back into a film of depth h.
+SPL_INLINE float spongeScrub(float2 x, SplatDab d, SplatToolParams T, SplatSurfaceParams S, float h)
+{
+    float wet = smoothstep(INK_HWET, 0.06f, h);   // up to standing water (INK_STAND_LO)
+    if (wet <= 0.0f) return 0.0f;
+    float k = spongeContact(x, d, T, S);
+    return k > 0.0f ? 1.0f - exp(-SPONGE_INK_SCRUB * k * wet * max(d.dt, 0.0f)) : 0.0f;
 }
 
 // Water and pigment a single ink-brush dab adds at canvas point x.
@@ -812,6 +961,15 @@ SPL_CONSTANT float INK_STAND_HI = 0.30f;
 SPL_CONSTANT float INK_SWIRL_SIZE = 120.0f;  // eddy size, reference px
 SPL_CONSTANT float INK_SWIRL_TURN = 0.3f;   // how fast the eddy pattern changes, rad / s
 SPL_CONSTANT float INK_STAND_MIX = 0.06f;    // pigment dispersion cap per face per step in standing water
+// Ink spreading into water it has not coloured yet (see inkFaceFlux):
+// water counts as reached once it holds this share of the ink's strength;
+// below that, ink of strength c gets into paper whose fibre openness
+// (inkFibre) is above c / (c + INK_INVADE_C) short of full, so strong ink
+// goes almost anywhere and dilute ink only along the most open paths;
+// ink carried by the water's own flow is only slowed there.
+SPL_CONSTANT float INK_INVADE_REACHED = 0.3f;
+SPL_CONSTANT float INK_INVADE_C       = 8.0f;
+SPL_CONSTANT float INK_INVADE_FLOW    = 0.35f;   // share of flow-carried ink closed paper still lets by
 // Eddies stir ink that lands in a puddle (a pre-wetted patch, a pooled
 // stroke): water at least this deep on average over a coarse cell, not
 // the film under an ordinary stroke, which would be churned into
@@ -874,12 +1032,37 @@ struct InkFine {
     float2 u;      // coarse velocity at this pixel, px / s
     float  stir;   // how stirred the puddle here is (coarse field), 0..1
     float2 sw;     // eddy flow out through the right and bottom faces, px / s
+    float  fib;    // fibre under this cell (inkFibre), 0..1
 };
 
+// The sheet's fibres (0..1): thin threads about a millimetre and a half
+// long, in three loose families of directions, laid over each other. A
+// wet front runs along them before it crosses the gaps between them, and
+// ink spreading into water follows them, so edges branch and feather
+// instead of blurring. x is in canvas pixels on the sheet.
+SPL_INLINE float inkFibre(float2 x, float resScale)
+{
+    float2 p = x / max(resScale, 0.05f);
+    // Directions 0.35, 2.44 and 4.54 rad; fibres about 22 px long and 1 px
+    // wide, some 6 px apart in each family, over fine pulp between them.
+    const float2 d0 = f2(0.9394f, 0.3429f), d1 = f2(-0.7643f, 0.6448f), d2 = f2(-0.1745f, -0.9847f);
+    float r0 = 1.0f - min(abs(gnoise(f2(dot(p, d0) / 22.0f, (p.y * d0.x - p.x * d0.y) / 6.0f), 0x3F11u)) * 7.0f, 1.0f);
+    float r1 = 1.0f - min(abs(gnoise(f2(dot(p, d1) / 22.0f, (p.y * d1.x - p.x * d1.y) / 6.0f), 0x3F23u)) * 7.0f, 1.0f);
+    float r2 = 1.0f - min(abs(gnoise(f2(dot(p, d2) / 22.0f, (p.y * d2.x - p.x * d2.y) / 6.0f), 0x3F37u)) * 7.0f, 1.0f);
+    float r = max(r0, max(r1, r2));
+    // How open the sheet is between them: clumps of pulp at several sizes,
+    // so a front held back by the closed parts advances in lobes that
+    // branch into smaller lobes (and closes round a few dry flecks).
+    float pulp = 0.5f + 1.0f * (0.5f * gnoise(p / 26.0f, 0x3F41u) + 0.3f * gnoise(p / 11.0f, 0x3F53u)
+                               + 0.2f * gnoise(p / 4.5f, 0x3F67u));
+    return saturate(max(pulp, mix(pulp, 1.0f, 0.35f * r * r)));
+}
+
 SPL_INLINE InkFine inkFineMake(float4 ink, float4 paper, float4 surf, float4 oil, float4 field,
-                               float dt, SplatSurfaceParams S)
+                               float dt, float fib, SplatSurfaceParams S)
 {
     InkFine c;
+    c.fib = fib;
     c.p = max(ink.xyz, float3(0.0f));
     c.h = max(ink.w, 0.0f);
     c.z = inkTerrain(paper.x, surf.z, oil.w, S);
@@ -926,7 +1109,8 @@ SPL_INLINE float inkSwirlCorner(float2 x, InkFine a, InkFine b, InkFine c, InkFi
 // which gives the wet edge a fine, irregular texture.
 SPL_INLINE float inkPin(InkFine r, SplatSurfaceParams S)
 {
-    float fibre = max(1.0f + S.edgeTexture * 1.6f * (r.grain - 0.5f), 0.3f);
+    float fibre = max(1.0f + S.edgeTexture * 1.6f * (r.grain - 0.5f), 0.3f)
+                * exp(S.feather * (1.07f - 2.2f * r.fib));
     return S.tauDry * (1.0f - 0.90f * r.m) / (0.25f + r.pore) * fibre;
 }
 
@@ -987,6 +1171,7 @@ SPL_INLINE InkFlux inkFaceFlux(InkFine a, InkFine b, float2 n, SplatSurfaceParam
     w = sign(w) * min(abs(w), 0.2f * donor.h);
     f.w = w;
     if (donor.h > 1e-6f) f.p = donor.p * (w / donor.h);
+    float3 carried = f.p;   // pigment riding the water flow itself
 
     if (aWet && bWet) {
         // Dye disperses within a connected wash even where it is level.
@@ -1011,9 +1196,34 @@ SPL_INLINE InkFlux inkFaceFlux(InkFine a, InkFine b, float2 n, SplatSurfaceParam
         // Capped well below the budget in a thinning film: faster dispersion
         // would carry the pigment back from the evaporating rim and flatten
         // the tide mark. Standing water has no rim to feed and mixes freely.
-        float rate = min((1.2f + 12.3f * depth / (0.40f + depth)) * s2 * dt,
+        // Ink disperses along the fibres more readily than across them.
+        float spread = exp(S.feather * (0.8f * (a.fib + b.fib) - 0.84f));
+        float rate = min((1.2f + 12.3f * depth / (0.40f + depth)) * s2 * dt * spread,
                          min(budget, mix(0.06f, INK_STAND_MIX, stand)));
         f.p += rate * depth * (a.p / a.h - b.p / b.h);
+        budget -= rate;
+
+        float ca = (a.p.x + a.p.y + a.p.z) / a.h, cb = (b.p.x + b.p.y + b.p.z) / b.h;
+        float cHi = max(ca, cb);
+
+        // Ink reaching water it has not yet coloured gets in only where the
+        // paper opens a way (inkFibre); elsewhere it waits behind its front
+        // while the water itself flows on. Strong ink finds a way almost
+        // everywhere; as it thins at the front only the more open paths
+        // let it on, so it advances in lobes that branch and stops with
+        // sharp tips, and the front dries as it stood.
+        float toward = f.p.x + f.p.y + f.p.z;
+        bool fromA = ca >= cb;
+        if (S.feather > 0.0f && (fromA ? toward > 0.0f : toward < 0.0f)
+            && min(ca, cb) < INK_INVADE_REACHED * max(ca, cb)) {
+            float into = fromA ? b.fib : a.fib;
+            float theta = 1.0f - cHi / (cHi + INK_INVADE_C);
+            float gate = mix(1.0f, smoothstep(theta - 0.05f, theta + 0.05f, into), saturate(S.feather));
+            // Pigment the water flow carries still gets through closed
+            // paper, only slower, so colour keeps travelling through a wet
+            // wash and its front fingers ahead along the open paths.
+            f.p = carried * mix(INK_INVADE_FLOW, 1.0f, gate) + (f.p - carried) * gate;
+        }
     }
     return f;
 }
@@ -1559,10 +1769,10 @@ SPL_INLINE float4 inkBrushFlush(float4 brushInk, SplatToolParams T, float reserv
 // tooth onto itself and onto the paper further on: a smudge. Wet paint it
 // picks up and lays down with the paint exchange (oilCanvasExchange), so
 // colours it drags through mix.
-SPL_CONSTANT float SPONGE_INK_PICK  = 0.45f;  // standing wet pigment swept up per dab, full contact
-SPL_CONSTANT float SPONGE_INK_GIVE  = 0.30f;  // share of carried pigment let go per dab
-SPL_CONSTANT float SPONGE_LEAD_PICK = 0.22f;  // graphite wiped up per dab, full contact
-SPL_CONSTANT float SPONGE_LEAD_GIVE = 0.26f;  // share of carried graphite rubbed back per dab
+SPL_CONSTANT float SPONGE_INK_PICK  = 0.21f;  // standing wet pigment swept up per dab, full contact
+SPL_CONSTANT float SPONGE_INK_GIVE  = 0.13f;  // share of carried pigment let go per dab
+SPL_CONSTANT float SPONGE_LEAD_PICK = 0.095f;  // graphite wiped up per dab, full contact
+SPL_CONSTANT float SPONGE_LEAD_GIVE = 0.11f;  // share of carried graphite rubbed back per dab
 
 SPL_INLINE InkPair spongeInkWork(float k, float4 canvasInk, float4 brushInk)
 {

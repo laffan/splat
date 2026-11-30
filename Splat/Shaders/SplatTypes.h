@@ -131,7 +131,8 @@ typedef struct {
     float resScale;         // canvas pixels per reference pixel (264 ppi)
     float swirl;            // eddies in a puddle that stir ink dropped in, px / s
     float frontRate;        // how fast a wet front advances onto dry paper (dry time), 1 = natural
-    float padS0, padS1, padS2;
+    float feather;          // how strongly the fibres steer wet fronts and ink in water (branching)
+    float padS1, padS2;
 } SplatSurfaceParams;       // 80 bytes
 
 // ---------------------------------------------------------------------------
@@ -146,7 +147,7 @@ typedef struct {
     float water;            // ink: 0 = straight ink .. 1 = very dilute wash
     float presence;         // ink: 0 = smooth film .. 1 = strong hair marks
     float paintDensity;     // oil: 0 = soft paint that levels smooth .. 1 = stiff impasto
-    float pad2;
+    float shape;            // sponge: outline, 0 = roughly round, 1 = roughly square, 2 = torn
 } SplatToolParams;          // 48 bytes
 
 // ---------------------------------------------------------------------------
@@ -252,7 +253,8 @@ static inline SplatSurfaceParams SplatDefaultSurface(int kind)
     // it before the water soaks in.
     p.swirl = 25.0f;
     p.frontRate = 1.0f;
-    p.padS0 = p.padS1 = p.padS2 = 0.0f;
+    p.feather = 1.0f;
+    p.padS1 = p.padS2 = 0.0f;
     return p;
 }
 

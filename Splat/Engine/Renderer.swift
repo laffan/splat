@@ -29,6 +29,11 @@ struct ToolState {
     var presence: Float = 0.5
     /// Oil: 0 = soft paint that levels smooth .. 1 = stiff impasto.
     var paintDensity: Float = 0.5
+    /// Sponge outline: 0 = roughly round, 1 = roughly square, 2 = torn.
+    var shape: Float = 0
+    /// Sponge: a pattern to keep (the seed of the stroke it came from);
+    /// nil gives every press a new one.
+    var keptSeed: Float?
     /// Linear-light RGB.
     var color: SIMD3<Float>
     /// Canvas pixels per reference pixel, set when a stroke begins.
@@ -53,6 +58,7 @@ struct ToolState {
         p.water = kind == .ink ? water : 0
         p.presence = kind == .ink ? presence : 0
         p.paintDensity = paintDensity
+        p.shape = kind == .sponge ? shape : 0
         return p
     }
 
@@ -67,12 +73,12 @@ struct ToolState {
 
     var recorded: RecordedTool {
         RecordedTool(kind: kind, radius: radius, load: load, water: water, presence: presence,
-                     paintDensity: paintDensity, color: color, seed: seed)
+                     paintDensity: paintDensity, color: color, seed: seed, shape: shape)
     }
 
     init(kind: ToolKind, radius: Float, load: Float, water: Float = 0, presence: Float = 0.5,
          paintDensity: Float = 0.5, color: SIMD3<Float>, resScale: Float = 1, density: Float = 1,
-         seed: Float = 0.5) {
+         seed: Float = 0.5, shape: Float = 0) {
         self.kind = kind
         self.radius = radius
         self.load = load
@@ -83,11 +89,13 @@ struct ToolState {
         self.resScale = resScale
         self.density = density
         self.seed = seed
+        self.shape = shape
     }
 
     init(_ r: RecordedTool, for doc: StrokeDocument) {
         self.init(kind: r.kind, radius: r.radius, load: r.load, water: r.water, presence: r.presence,
-                  paintDensity: r.paintDensity, color: r.color, resScale: doc.scale, density: doc.density, seed: r.seed)
+                  paintDensity: r.paintDensity, color: r.color, resScale: doc.scale, density: doc.density, seed: r.seed,
+                  shape: r.shape)
     }
 }
 
@@ -130,6 +138,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     // MARK: Public state (set by the UI)
 
     var tool = ToolState(kind: .ink, radius: 15, load: 0.7, water: 0.5, color: SIMD3<Float>(0.004, 0.004, 0.005))
+    /// The pattern of the most recent sponge stroke (what "Keep pattern" keeps).
+    private(set) var lastSpongeSeed: Float?
     private(set) var surface: SurfaceKind = .flat
     /// Dry time the paint is simulated with (render side; see setDryTime).
     private var dryTime: Float?
@@ -518,7 +528,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         t.radius = tool.radius / document.magnification
         t.resScale = document.scale
         t.density = document.density
-        t.seed = Float.random(in: 0..<1)     // a freshly formed brush
+        // A freshly formed brush; a sponge whose pattern is kept presses the
+        // same face (and outline) every time.
+        t.seed = t.kind == .sponge ? (t.keptSeed ?? Float.random(in: 0..<1)) : Float.random(in: 0..<1)
+        if t.kind == .sponge { lastSpongeSeed = t.seed }
         beginStroke(s, tool: t)
         document.beginStroke(tool: t.recorded, sample: documentSample(s))
     }

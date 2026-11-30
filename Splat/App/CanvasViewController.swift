@@ -22,9 +22,17 @@ final class CanvasViewController: UIViewController {
         var water: Float = 0
         var presence: Float = 0.5
         var paintDensity: Float = 0.5
+        /// Sponge outline: 0 = roughly round, 1 = roughly square, 2 = torn.
+        var shape: Float = 0
+        /// Sponge: the pattern kept from one press to the next, or nil.
+        var keptSeed: Float?
         var color: UIColor
         var sizeRange: ClosedRange<Float>
     }
+
+    private static let spongeShapes: [(name: String, symbol: String)] = [
+        ("Round", "circle.fill"), ("Square", "square.fill"), ("Torn", "seal.fill"),
+    ]
 
     private var renderer: Renderer?
     private var canvasView: CanvasView?
@@ -48,6 +56,9 @@ final class CanvasViewController: UIViewController {
     private let waterScrub = ScrubControl(title: "Water")
     private let presenceScrub = ScrubControl(title: "Presence")
     private let densityScrub = ScrubControl(title: "Density")
+    // Sponge: its outline, and whether each press keeps the same pattern.
+    private let shapeButton = UIButton(type: .system)
+    private let keepPatternButton = UIButton(type: .system)
     private let colorWell = UIColorWell()
     private let toolOptions = UIStackView()
     private let toolColumn = UIStackView()
@@ -84,7 +95,10 @@ final class CanvasViewController: UIViewController {
         .pencil: ToolPrefs(radius: 3.5, load: 1.0, color: CanvasViewController.srgb(13, 14, 17), sizeRange: 1...24),
         .oil: ToolPrefs(radius: 40, load: 1.0, color: CanvasViewController.srgb(28, 52, 170), sizeRange: 3...400),
         // Load is how fast the sponge drinks (Absorb); it has no colour.
-        .sponge: ToolPrefs(radius: 20, load: 0.8, color: CanvasViewController.srgb(255, 255, 255), sizeRange: 4...200),
+        // Its paint density is its softness: 1 a soft kitchen sponge, 0 a
+        // hard sea sponge.
+        .sponge: ToolPrefs(radius: 20, load: 0.8, paintDensity: 0.7, color: CanvasViewController.srgb(255, 255, 255),
+                           sizeRange: 4...200),
     ]
 
     private static func srgb(_ r: Int, _ g: Int, _ b: Int) -> UIColor {
@@ -327,7 +341,8 @@ final class CanvasViewController: UIViewController {
         colorWell.supportsAlpha = false
         colorWell.title = "Colour"
         colorWell.addTarget(self, action: #selector(colorChanged), for: .valueChanged)
-        for v in [sizeScrub, loadScrub, waterScrub, presenceScrub, densityScrub] as [UIView] {
+        buildSpongeOptions()
+        for v in [sizeScrub, loadScrub, waterScrub, presenceScrub, densityScrub, shapeButton, keepPatternButton] as [UIView] {
             v.widthAnchor.constraint(equalToConstant: 68).isActive = true
             toolOptions.addArrangedSubview(v)
         }
@@ -358,7 +373,7 @@ final class CanvasViewController: UIViewController {
         scroll.showsVerticalScrollIndicator = false
         presetColumn.axis = .vertical
         presetColumn.spacing = 2
-        presetColumn.alignment = .center
+        presetColumn.alignment = .fill
         presetColumn.translatesAutoresizingMaskIntoConstraints = false
         scroll.addSubview(presetColumn)
         let presetStack = UIStackView(arrangedSubviews: [add, scroll])
@@ -387,7 +402,8 @@ final class CanvasViewController: UIViewController {
             presetsPanel.bottomAnchor.constraint(lessThanOrEqualTo: g.bottomAnchor, constant: -12),
             presetStack.topAnchor.constraint(equalTo: presetsPanel.contentView.topAnchor, constant: 4),
             presetStack.bottomAnchor.constraint(equalTo: presetsPanel.contentView.bottomAnchor, constant: -4),
-            presetStack.leadingAnchor.constraint(equalTo: presetsPanel.contentView.leadingAnchor, constant: 4),
+            // Flush with the screen's edge: a wide preset runs off it.
+            presetStack.leadingAnchor.constraint(equalTo: presetsPanel.contentView.leadingAnchor),
             presetStack.trailingAnchor.constraint(equalTo: presetsPanel.contentView.trailingAnchor, constant: -4),
             presetColumn.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
             presetColumn.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
@@ -399,13 +415,75 @@ final class CanvasViewController: UIViewController {
         rebuildPresets()
     }
 
+    /// The sponge's own settings: a menu of outlines, and a toggle that
+    /// keeps the pattern of the last press for every press after it. Each
+    /// press otherwise forms a new sponge face and outline.
+    private func buildSpongeOptions() {
+        for b in [shapeButton, keepPatternButton] {
+            var config = UIButton.Configuration.plain()
+            config.imagePlacement = .top
+            config.imagePadding = 2
+            config.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0)
+            config.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 15, weight: .regular)
+            config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { a in
+                var a = a
+                a.font = UIFont.preferredFont(forTextStyle: .caption2)
+                return a
+            }
+            config.titleAlignment = .center
+            b.configuration = config
+        }
+        shapeButton.showsMenuAsPrimaryAction = true
+        shapeButton.accessibilityLabel = "Sponge Shape"
+        keepPatternButton.accessibilityLabel = "Keep Pattern"
+        keepPatternButton.addAction(UIAction { [weak self] _ in self?.toggleKeepPattern() }, for: .touchUpInside)
+    }
+
+    private func updateSpongeOptions() {
+        guard let p = prefs[.sponge] else { return }
+        let i = min(max(Int(p.shape.rounded()), 0), Self.spongeShapes.count - 1)
+        shapeButton.configuration?.title = Self.spongeShapes[i].name
+        shapeButton.configuration?.image = UIImage(systemName: Self.spongeShapes[i].symbol)
+        shapeButton.accessibilityValue = Self.spongeShapes[i].name
+        shapeButton.menu = UIMenu(title: "Sponge Shape", children: Self.spongeShapes.enumerated().map { j, s in
+            UIAction(title: s.name, image: UIImage(systemName: s.symbol), state: j == i ? .on : .off) { [weak self] _ in
+                self?.setSpongeShape(Float(j))
+            }
+        })
+        let kept = p.keptSeed != nil
+        keepPatternButton.configuration?.title = "Keep pattern"
+        keepPatternButton.configuration?.image = UIImage(systemName: kept ? "pin.fill" : "pin")
+        keepPatternButton.configuration?.baseForegroundColor = kept ? UIColor.tintColor : UIColor.secondaryLabel
+        keepPatternButton.accessibilityValue = kept ? "On" : "Off"
+    }
+
+    private func setSpongeShape(_ shape: Float) {
+        guard var p = prefs[.sponge] else { return }
+        p.shape = shape
+        prefs[.sponge] = p
+        updateSpongeOptions()
+        pushTool()
+    }
+
+    /// On: every press after this one has the last press's face and outline
+    /// (a fresh one if the sponge has not been used yet). Off: new each press.
+    private func toggleKeepPattern() {
+        guard var p = prefs[.sponge] else { return }
+        p.keptSeed = p.keptSeed == nil ? (renderer?.lastSpongeSeed ?? Float.random(in: 0..<1)) : nil
+        prefs[.sponge] = p
+        updateSpongeOptions()
+        pushTool()
+    }
+
     // MARK: - Presets
 
     private func savePreset() {
         guard let p = prefs[currentTool] else { return }
+        let sponge = currentTool == .sponge
         let preset = ToolPreset(tool: currentTool.rawValue, radius: p.radius, load: p.load, water: p.water,
                                 presence: p.presence, paintDensity: p.paintDensity,
-                                color: ToolPreset.components(of: p.color))
+                                color: ToolPreset.components(of: p.color),
+                                shape: sponge ? p.shape : nil, patternSeed: sponge ? p.keptSeed : nil)
         guard !presets.contains(preset) else { return }
         presets.append(preset)
         ToolPreset.save(presets)
@@ -420,18 +498,26 @@ final class CanvasViewController: UIViewController {
         p.water = preset.water
         p.presence = preset.presence
         p.paintDensity = preset.paintDensity
+        if kind == .sponge {
+            p.shape = preset.shape ?? 0
+            p.keptSeed = preset.patternSeed
+        }
         p.color = preset.uiColor
         prefs[kind] = p
         selectTool(kind)
     }
 
+    /// Each preset is its brush at its real width, against the sidebar's
+    /// right edge; a wide one runs off the left edge of the screen and a
+    /// thick one is as tall as the brush. The column scrolls when they
+    /// don't fit.
     private func rebuildPresets() {
         presetColumn.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        let screenScale = view.traitCollection.displayScale > 0 ? view.traitCollection.displayScale : 2
         for (i, preset) in presets.enumerated() {
-            let range = prefs[preset.kind]?.sizeRange ?? 1...100
             var config = UIButton.Configuration.plain()
-            config.image = preset.icon(sizeRange: range).withRenderingMode(.alwaysOriginal)
-            config.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 4)
+            config.image = preset.icon(displayScale: screenScale).withRenderingMode(.alwaysOriginal)
+            config.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 4)
             let b = UIButton(configuration: config)
             b.accessibilityLabel = "\(Self.toolNames[preset.kind] ?? "Tool") preset, size \(Int((preset.radius * 2).rounded())) px"
             b.addAction(UIAction { [weak self] _ in self?.applyPreset(preset) }, for: .touchUpInside)
@@ -444,8 +530,18 @@ final class CanvasViewController: UIViewController {
                     self.rebuildPresets()
                 },
             ])
-            b.heightAnchor.constraint(equalToConstant: 34).isActive = true
-            presetColumn.addArrangedSubview(b)
+            // The row is the column's width; the button keeps its own width,
+            // pinned to the right, and may stick out to the left.
+            let row = UIView()
+            b.translatesAutoresizingMaskIntoConstraints = false
+            row.addSubview(b)
+            NSLayoutConstraint.activate([
+                b.topAnchor.constraint(equalTo: row.topAnchor),
+                b.bottomAnchor.constraint(equalTo: row.bottomAnchor),
+                b.trailingAnchor.constraint(equalTo: row.trailingAnchor),
+                b.heightAnchor.constraint(greaterThanOrEqualToConstant: 34),
+            ])
+            presetColumn.addArrangedSubview(row)
         }
     }
 
@@ -532,16 +628,22 @@ final class CanvasViewController: UIViewController {
         loadScrub.isHidden = kind == .pencil
         waterScrub.isHidden = kind != .ink
         presenceScrub.isHidden = kind != .ink
-        densityScrub.isHidden = kind != .oil
+        densityScrub.title = kind == .sponge ? "Softness" : "Density"
+        densityScrub.isHidden = kind != .oil && kind != .sponge
+        shapeButton.isHidden = kind != .sponge
+        keepPatternButton.isHidden = kind != .sponge
+        updateSpongeOptions()
         colorWell.isHidden = kind == .sponge
         pushTool()
     }
 
     private func pushTool() {
         guard let p = prefs[currentTool] else { return }
-        renderer?.tool = ToolState(kind: currentTool, radius: p.radius, load: p.load, water: p.water,
-                                   presence: p.presence, paintDensity: p.paintDensity,
-                                   color: Self.linear(p.color))
+        var t = ToolState(kind: currentTool, radius: p.radius, load: p.load, water: p.water,
+                          presence: p.presence, paintDensity: p.paintDensity,
+                          color: Self.linear(p.color), shape: p.shape)
+        t.keptSeed = currentTool == .sponge ? p.keptSeed : nil
+        renderer?.tool = t
     }
 
     private func sliderValue(forRadius r: Float, range: ClosedRange<Float>) -> Float {

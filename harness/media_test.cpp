@@ -576,6 +576,53 @@ void spongeSmears()
         check(red > .1 * blue && blue > .1 * red, "a sponge drags two wet colours together");
         check(in1 + beyond1 <= in0 + beyond0 + 1e-3, "a smear creates no paint");
     }
+    {   // Its face: a sponge pressed into wet paint prints its holes,
+        // fine for a soft kitchen sponge, coarse for a hard sea sponge.
+        double lag[2], spread[2];
+        for (int hard = 0; hard < 2; ++hard) {
+            Engine e;
+            e.init(96, 96, SPLAT_SURFACE_FLAT, 264.0f / 25.4f);
+            e.U.tool.kind = SPLAT_TOOL_OIL;
+            e.U.tool.radius = 30;
+            e.U.tool.load = 1;
+            e.U.tool.bristles = 30;
+            e.U.tool.color = splat::f4(.6f, .05f, .03f, 1);
+            std::vector<SplatDab> stroke;
+            for (float x = 10; x <= 86; x += 2) {
+                auto d = contact(x, 48, .9f);
+                d.ds = 2;
+                d.dt = 1.0f / 120;
+                d.reservoir = 1;
+                stroke.push_back(d);
+            }
+            e.oilBrushLoad(stroke[0], 1);
+            for (auto& d : stroke) e.oilDab(d);
+            e.U.tool.kind = SPLAT_TOOL_SPONGE;
+            e.U.tool.radius = 24;
+            e.U.tool.load = .8f;
+            e.U.tool.paintDensity = hard ? 0.0f : 1.0f;
+            auto d = contact(48, 48, .8f);
+            d.dt = 1.0f / 120;
+            d.seed = .37f;
+            e.oilBrushLoad(d, e.U.tool.load, SPLAT_EXCHANGE_SPONGE);
+            for (int i = 0; i < 4; ++i) e.brushDab(d, SPLAT_EXCHANGE_SPONGE, .1);
+            // Paint left in the middle of the print: its spread, and how alike
+            // neighbours 2 px apart are (high when the holes are large).
+            double n = 0, m = 0, m2 = 0, c = 0;
+            for (int y = 36; y < 60; ++y) for (int x = 36; x < 56; ++x) {
+                double a = e.oil.read(x, y).w, b = e.oil.read(x + 2, y).w;
+                n++; m += a; m2 += a * a; c += a * b;
+            }
+            m /= n;
+            double var = m2 / n - m * m;
+            spread[hard] = std::sqrt(std::max(var, 0.0)) / std::max(m, 1e-6);
+            lag[hard] = var > 0 ? (c / n - m * m) / var : 0;
+        }
+        std::printf("sponge print in wet paint: spread %.2f soft, %.2f hard; likeness 2 px apart %.2f soft, %.2f hard\n",
+                    spread[0], spread[1], lag[0], lag[1]);
+        check(spread[0] > .1 && spread[1] > .1, "a sponge's face prints a texture into wet paint");
+        check(lag[1] > lag[0] + .2, "a hard sea sponge prints coarser than a soft kitchen sponge");
+    }
     for (int mode : {SPLAT_EXCHANGE_SPONGE, SPLAT_EXCHANGE_INK}) {
         // Wet ink: the sponge smears it on; an empty dry brush lifts it.
         Engine e;
