@@ -1,9 +1,10 @@
 // CanvasViewController.swift
 //
 // Full-screen canvas with a two-row control panel on top:
-//   Canvas ▾ (tabs: background, scale) | Tool ▾ | tool options (size, load,
-//     water, brush presence, density, colour)  ·  undo, dry, clear (centre)  ·  export (right)
+//   Canvas ▾ (tabs: background, scale) | options of the current tool (size,
+//     load, water, brush presence, density, colour)  ·  undo, dry, clear (centre)  ·  export (right)
 //   functions: replay resize, replay crop | documents | redraw progress
+// and a brush palette on the left edge, centred: one icon per tool.
 // Two fingers zoom and pan the view; a two-finger tap undoes.
 
 import MetalKit
@@ -28,7 +29,12 @@ final class CanvasViewController: UIViewController {
     private var canvasView: CanvasView?
 
     private static let toolNames: [ToolKind: String] = [.ink: "Ink brush", .pencil: "Pencil 4B", .oil: "Oil"]
-    private var toolButton = UIButton()
+    private static let toolCaptions: [ToolKind: String] = [.ink: "Ink", .pencil: "Pencil", .oil: "Oil"]
+    private static let toolSymbols: [ToolKind: String] = [
+        .ink: "paintbrush.pointed.fill", .pencil: "pencil", .oil: "paintbrush.fill",
+    ]
+    /// The brush palette's buttons, one per tool.
+    private var paletteButtons: [ToolKind: UIButton] = [:]
     private var canvasButton = UIButton()
     private var canvasSettings: CanvasSettingsViewController?
     private let surfaceControl = UISegmentedControl(items: ["Flat", "Graph", "Watercolor", "Dot"])
@@ -159,11 +165,8 @@ final class CanvasViewController: UIViewController {
         canvasButton = makeDropdown("Canvas")
         canvasButton.addTarget(self, action: #selector(canvasTapped), for: .touchUpInside)
 
-        // Tool: a pull-down menu; its options sit beside it.
-        toolButton = makeDropdown(Self.toolNames[.ink] ?? "")
-        toolButton.showsMenuAsPrimaryAction = true
-        toolButton.widthAnchor.constraint(equalToConstant: 132).isActive = true
-
+        // The current tool's options; the tool itself is picked in the
+        // brush palette on the left edge.
         let sizeTitle = UILabel()
         sizeTitle.text = "Size"
         sizeSlider.minimumValue = 0
@@ -219,11 +222,10 @@ final class CanvasViewController: UIViewController {
         toolOptions.setCustomSpacing(16, after: presenceSlider)
         toolOptions.setCustomSpacing(16, after: densitySlider)
 
-        let leftGroup = UIStackView(arrangedSubviews: [canvasButton, toolButton, toolOptions])
+        let leftGroup = UIStackView(arrangedSubviews: [canvasButton, toolOptions])
         leftGroup.axis = .horizontal
-        leftGroup.spacing = 10
+        leftGroup.spacing = 16
         leftGroup.alignment = .center
-        leftGroup.setCustomSpacing(16, after: toolButton)
 
         let undo = makeButton("Undo", #selector(undoTapped))
         let dry = makeButton("Dry", #selector(dryTapped))
@@ -304,6 +306,56 @@ final class CanvasViewController: UIViewController {
             errorLabel.centerYAnchor.constraint(equalTo: view.centerYAnchor),
             errorLabel.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, multiplier: 0.8),
         ])
+
+        buildToolPalette()
+    }
+
+    /// Brush palette: a column of tool icons attached to the left edge of
+    /// the screen, centred vertically. The current tool is filled.
+    private func buildToolPalette() {
+        let palette = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterial))
+        palette.translatesAutoresizingMaskIntoConstraints = false
+        palette.layer.cornerRadius = 14
+        palette.layer.maskedCorners = [.layerMaxXMinYCorner, .layerMaxXMaxYCorner]
+        palette.clipsToBounds = true
+        view.addSubview(palette)
+
+        let column = UIStackView()
+        column.axis = .vertical
+        column.spacing = 6
+        column.translatesAutoresizingMaskIntoConstraints = false
+        for kind in ToolKind.allCases {
+            var config = UIButton.Configuration.plain()
+            config.image = UIImage(systemName: Self.toolSymbols[kind] ?? "circle")
+            config.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 22, weight: .regular)
+            config.title = Self.toolCaptions[kind]
+            config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { a in
+                var a = a
+                a.font = UIFont.preferredFont(forTextStyle: .caption2)
+                return a
+            }
+            config.imagePlacement = .top
+            config.imagePadding = 4
+            config.cornerStyle = .medium
+            config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 2, bottom: 6, trailing: 2)
+            let b = UIButton(configuration: config)
+            b.accessibilityLabel = Self.toolNames[kind]
+            b.addAction(UIAction { [weak self] _ in self?.selectTool(kind) }, for: .touchUpInside)
+            b.widthAnchor.constraint(equalToConstant: 60).isActive = true
+            b.heightAnchor.constraint(equalToConstant: 60).isActive = true
+            column.addArrangedSubview(b)
+            paletteButtons[kind] = b
+        }
+        palette.contentView.addSubview(column)
+
+        NSLayoutConstraint.activate([
+            palette.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            palette.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            column.topAnchor.constraint(equalTo: palette.contentView.topAnchor, constant: 8),
+            column.bottomAnchor.constraint(equalTo: palette.contentView.bottomAnchor, constant: -8),
+            column.leadingAnchor.constraint(equalTo: palette.contentView.leadingAnchor, constant: 6),
+            column.trailingAnchor.constraint(equalTo: palette.contentView.trailingAnchor, constant: -6),
+        ])
     }
 
     /// Preferred width that may shrink (to `minimum`) when the panel is
@@ -374,7 +426,7 @@ final class CanvasViewController: UIViewController {
 
     private func selectTool(_ kind: ToolKind) {
         currentTool = kind
-        updateToolMenu()
+        updateToolPalette()
         guard let p = prefs[kind] else { return }
         sizeSlider.value = sliderValue(forRadius: p.radius, range: p.sizeRange)
         loadSlider.value = p.load
@@ -428,15 +480,16 @@ final class CanvasViewController: UIViewController {
 
     // MARK: - Actions
 
-    /// The tool dropdown shows the current tool and ticks it in its menu.
-    private func updateToolMenu() {
-        toolButton.configuration?.title = Self.toolNames[currentTool]
-        let actions = ToolKind.allCases.map { kind -> UIAction in
-            UIAction(title: Self.toolNames[kind] ?? "", state: kind == currentTool ? .on : .off) { [weak self] _ in
-                self?.selectTool(kind)
-            }
+    /// The brush palette fills the current tool's button.
+    private func updateToolPalette() {
+        for (kind, b) in paletteButtons {
+            let on = kind == currentTool
+            var config = b.configuration
+            config?.background.backgroundColor = on ? UIColor.tintColor : UIColor.clear
+            config?.baseForegroundColor = on ? UIColor.white : UIColor.label
+            b.configuration = config
+            b.accessibilityTraits = on ? [.button, .selected] : .button
         }
-        toolButton.menu = UIMenu(title: "Tool", children: actions)
     }
 
     @objc private func canvasTapped() {
