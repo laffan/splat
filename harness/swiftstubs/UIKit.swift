@@ -127,7 +127,8 @@ public class UIMenu: UIMenuElement { public init(title: String = "", children: [
 public class UIAction: UIMenuElement { public init(title: String = "", state: UIMenuElement.State = .off, handler: @escaping (UIAction) -> Void) {} }
 public enum UIGestureRecognizerState: Int { case possible, began, changed, ended, cancelled, failed }
 open class UIGestureRecognizer { public init(target: Any?, action: Selector?) {}; public var allowedTouchTypes: [NSNumber] = []
-  public var state: UIGestureRecognizerState = .possible; public func location(in view: UIView?) -> CGPoint { .zero } }
+  public var state: UIGestureRecognizerState = .possible; public func location(in view: UIView?) -> CGPoint { .zero }
+  public func require(toFail other: UIGestureRecognizer) {} }
 public class UIPinchGestureRecognizer: UIGestureRecognizer { public var scale: CGFloat = 1 }
 public class UIPanGestureRecognizer: UIGestureRecognizer { public var minimumNumberOfTouches = 1
   public func translation(in view: UIView?) -> CGPoint { .zero }; public func setTranslation(_ t: CGPoint, in view: UIView?) {} }

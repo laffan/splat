@@ -16,6 +16,9 @@ final class CanvasView: MTKView {
     private var heldSamples: [StylusSample] = []
     private var strokeStarted = false
 
+    /// True while the Pencil is down on the canvas.
+    var isDrawing: Bool { activeTouch != nil }
+
     override init(frame: CGRect, device: MTLDevice?) {
         super.init(frame: frame, device: device)
         isMultipleTouchEnabled = true
