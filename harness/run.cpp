@@ -118,6 +118,8 @@ int main(int argc, char** argv)
         // travels in the presence field.
         e.U.tool.paintDensity = tool == SPLAT_TOOL_SPONGE ? presence : 0.5f;
         e.U.tool.color = simd_float4{cr, cg, cb, 1.0f};
+        // Not in the .dabs format either: the sponge's outline.
+        e.U.tool.shape = getenv("SPLAT_SPONGE_SHAPE") ? float(atof(getenv("SPLAT_SPONGE_SHAPE"))) : 0.0f;
         // Bristles follow the brush's size on the paper.
         e.U.tool.bristles = std::max(16.0f, std::min(radius * scale / density * 0.5f, 80.0f));
 

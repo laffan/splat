@@ -29,9 +29,11 @@ public struct RecordedTool {
     public var color: SIMD3<Float>
     /// The stroke's brush form (bristle clumps, hair pattern, nib shape).
     public var seed: Float
+    /// Sponge outline: 0 = roughly round, 1 = roughly square, 2 = torn.
+    public var shape: Float
 
     public init(kind: ToolKind, radius: Float, load: Float, water: Float, presence: Float,
-                paintDensity: Float = 0.5, color: SIMD3<Float>, seed: Float) {
+                paintDensity: Float = 0.5, color: SIMD3<Float>, seed: Float, shape: Float = 0) {
         self.kind = kind
         self.radius = radius
         self.load = load
@@ -40,6 +42,7 @@ public struct RecordedTool {
         self.paintDensity = paintDensity
         self.color = color
         self.seed = seed
+        self.shape = shape
     }
 }
 

@@ -147,7 +147,7 @@ typedef struct {
     float water;            // ink: 0 = straight ink .. 1 = very dilute wash
     float presence;         // ink: 0 = smooth film .. 1 = strong hair marks
     float paintDensity;     // oil: 0 = soft paint that levels smooth .. 1 = stiff impasto
-    float pad2;
+    float shape;            // sponge: outline, 0 = roughly round, 1 = roughly square, 2 = torn
 } SplatToolParams;          // 48 bytes
 
 // ---------------------------------------------------------------------------
