@@ -2,7 +2,7 @@
 // frame by frame exactly as Renderer.swift schedules GPU work, and writes
 // PPM snapshots.
 //
-// Usage: run <in.dabs> <surface 0|1|2> <out-prefix> [scale [density [x y w h]]]
+// Usage: run <in.dabs> <surface 0-3, +16 dark> <out-prefix> [scale [density [x y w h]]]
 //
 // A canvas scale s renders the same strokes on an s-times denser canvas,
 // as the app does at that resolution: positions, sizes and speeds of the
