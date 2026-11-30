@@ -1,13 +1,13 @@
-// CropOverlayView.swift
+// ReplayCropOverlayView.swift
 //
-// Bounding-box editing over the canvas: drag inside the box to move it,
+// Replay Crop's bounding-box editing over the canvas: drag inside the box to move it,
 // drag a corner or edge handle to resize it. Crop / New / Cancel and the
 // "only strokes in the box" switch sit below the box (inside it when there
 // is no room). Works with finger or Pencil.
 
 import UIKit
 
-final class CropOverlayView: UIView {
+final class ReplayCropOverlayView: UIView {
 
     /// The box in this view's coordinates, and whether to redraw only the
     /// parts of strokes near it (faster) rather than every stroke whole.
