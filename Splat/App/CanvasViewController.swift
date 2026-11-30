@@ -30,7 +30,8 @@ final class CanvasViewController: UIViewController {
     private var toolButton = UIButton()
     private var canvasButton = UIButton()
     private var canvasSettings: CanvasSettingsViewController?
-    private let surfaceControl = UISegmentedControl(items: ["Flat", "Graph", "Watercolor", "Dot", "Dark"])
+    private let surfaceControl = UISegmentedControl(items: ["Flat", "Graph", "Watercolor", "Dot"])
+    private let toneControl = UISegmentedControl(items: ["Light", "Dark"])
     private let sizeSlider = UISlider()
     private let sizeValue = UILabel()
     private let loadTitle = UILabel()
@@ -135,6 +136,13 @@ final class CanvasViewController: UIViewController {
         // Canvas settings: a dropdown (popover) with a tab per kind of setting.
         surfaceControl.selectedSegmentIndex = 0
         surfaceControl.addTarget(self, action: #selector(surfaceChanged), for: .valueChanged)
+        // Light or dark stock, for any texture.
+        toneControl.selectedSegmentIndex = 0
+        toneControl.addTarget(self, action: #selector(surfaceChanged), for: .valueChanged)
+        toneControl.setContentHuggingPriority(.required, for: .horizontal)
+        let backgroundPage = UIStackView(arrangedSubviews: [surfaceControl, toneControl])
+        backgroundPage.axis = .horizontal
+        backgroundPage.spacing = 12
         // New canvas at a multiple of the screen's resolution.
         scaleControl.selectedSegmentIndex = 0
         scaleControl.addTarget(self, action: #selector(scaleChanged), for: .valueChanged)
@@ -142,7 +150,7 @@ final class CanvasViewController: UIViewController {
         let scalePage = UIStackView(arrangedSubviews: [scaleControl, canvasLabel])
         scalePage.axis = .vertical
         scalePage.spacing = 8
-        canvasSettings = CanvasSettingsViewController(tabs: [("Texture", surfaceControl), ("Scale", scalePage)])
+        canvasSettings = CanvasSettingsViewController(tabs: [("Background", backgroundPage), ("Scale", scalePage)])
         canvasButton = makeDropdown("Canvas")
         canvasButton.addTarget(self, action: #selector(canvasTapped), for: .touchUpInside)
 
@@ -425,7 +433,9 @@ final class CanvasViewController: UIViewController {
 
     // The paper changes under the existing marks.
     @objc private func surfaceChanged() {
-        guard let next = SurfaceKind(rawValue: surfaceControl.selectedSegmentIndex), next != currentSurface else { return }
+        guard let texture = SurfaceKind.Texture(rawValue: surfaceControl.selectedSegmentIndex) else { return }
+        let next = SurfaceKind(texture, dark: toneControl.selectedSegmentIndex == 1)
+        guard next != currentSurface else { return }
         currentSurface = next
         renderer?.setSurface(next)
     }
@@ -512,8 +522,9 @@ final class CanvasViewController: UIViewController {
     }
 
     private func afterLoad() {
-        surfaceControl.selectedSegmentIndex = renderer?.document.surface ?? 0
-        currentSurface = SurfaceKind(rawValue: surfaceControl.selectedSegmentIndex) ?? .flat
+        currentSurface = renderer.flatMap { SurfaceKind(rawValue: $0.document.surface) } ?? .flat
+        surfaceControl.selectedSegmentIndex = currentSurface.texture.rawValue
+        toneControl.selectedSegmentIndex = currentSurface.dark ? 1 : 0
         updateCanvasControls()
     }
 
@@ -522,6 +533,7 @@ final class CanvasViewController: UIViewController {
         for b in editButtons { b.isEnabled = !busy }
         scaleControl.isEnabled = !busy
         surfaceControl.isEnabled = !busy
+        toneControl.isEnabled = !busy
         progressLabel.text = p.map { String(format: "Redrawing %.0f%%", $0 * 100) }
         if !busy { updateCanvasControls() }
     }
@@ -726,7 +738,7 @@ final class CanvasViewController: UIViewController {
 }
 
 /// Canvas settings, shown as a popover under the Canvas button: a tab per
-/// kind of setting (texture, scale), each with its own page of controls.
+/// kind of setting (background, scale), each with its own page of controls.
 /// The controls belong to the canvas view controller; this only lays them
 /// out. Add a tab by passing another (title, page).
 private final class CanvasSettingsViewController: UIViewController {
@@ -739,7 +751,7 @@ private final class CanvasSettingsViewController: UIViewController {
         pages = tabs.map { $0.1 }
         super.init(nibName: nil, bundle: nil)
         modalPresentationStyle = .popover
-        preferredContentSize = CGSize(width: 460, height: 132)
+        preferredContentSize = CGSize(width: 540, height: 132)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }

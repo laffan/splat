@@ -85,12 +85,38 @@ struct ToolState {
     }
 }
 
-enum SurfaceKind: Int, CaseIterable {
-    case flat = 0
-    case graph = 1
-    case watercolor = 2
-    case dot = 3
-    case dark = 4
+/// The paper: a texture (SPLAT_SURFACE_FLAT ... DOT) in light or dark stock.
+/// Stored in documents as `texture | SPLAT_SURFACE_DARK_BIT` when dark.
+struct SurfaceKind: Equatable, CustomStringConvertible {
+    enum Texture: Int, CaseIterable {
+        case flat = 0
+        case graph = 1
+        case watercolor = 2
+        case dot = 3
+    }
+    var texture: Texture
+    var dark: Bool
+
+    init(_ texture: Texture, dark: Bool = false) {
+        self.texture = texture
+        self.dark = dark
+    }
+
+    init?(rawValue: Int) {
+        // 4 was a "dark" texture (flat stock) before light/dark applied to all.
+        if rawValue == 4 { self.init(.flat, dark: true); return }
+        guard let t = Texture(rawValue: rawValue & ~Int(SPLAT_SURFACE_DARK_BIT)) else { return nil }
+        self.init(t, dark: rawValue & Int(SPLAT_SURFACE_DARK_BIT) != 0)
+    }
+
+    var rawValue: Int { texture.rawValue | (dark ? Int(SPLAT_SURFACE_DARK_BIT) : 0) }
+
+    static let flat = SurfaceKind(.flat)
+    static let graph = SurfaceKind(.graph)
+    static let watercolor = SurfaceKind(.watercolor)
+    static let dot = SurfaceKind(.dot)
+
+    var description: String { "\(texture)\(dark ? " dark" : "")" }
 }
 
 final class Renderer: NSObject, MTKViewDelegate {

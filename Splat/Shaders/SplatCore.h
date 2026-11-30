@@ -294,18 +294,30 @@ struct PaperSample {
 
 SPL_INLINE float3 paperWhite(int kind)
 {
-    if (kind == SPLAT_SURFACE_GRAPH || kind == SPLAT_SURFACE_DOT) return srgbToLinear(f3(0.984f, 0.984f, 0.976f));
-    // Nearly black slate grey.
-    if (kind == SPLAT_SURFACE_DARK) return srgbToLinear(f3(0.145f, 0.157f, 0.173f));
-    if (kind == SPLAT_SURFACE_WATERCOLOR) return srgbToLinear(f3(0.965f, 0.950f, 0.912f));
+    int t = SPLAT_SURFACE_TEXTURE(kind);
+    if (SPLAT_SURFACE_IS_DARK(kind)) {
+        // Nearly black slate grey; the cotton sheet a touch warmer.
+        if (t == SPLAT_SURFACE_WATERCOLOR) return srgbToLinear(f3(0.157f, 0.157f, 0.165f));
+        return srgbToLinear(f3(0.145f, 0.157f, 0.173f));
+    }
+    if (t == SPLAT_SURFACE_GRAPH || t == SPLAT_SURFACE_DOT) return srgbToLinear(f3(0.984f, 0.984f, 0.976f));
+    if (t == SPLAT_SURFACE_WATERCOLOR) return srgbToLinear(f3(0.965f, 0.950f, 0.912f));
     return srgbToLinear(f3(0.976f, 0.976f, 0.966f));
 }
 
 // Linear reflectance of the bare paper from the stored shade and rule.
 SPL_INLINE float3 paperAlbedo(int kind, float shade, float line)
 {
-    float3 rule = kind == SPLAT_SURFACE_DOT ? srgbToLinear(f3(0.62f, 0.65f, 0.70f))
-                                            : srgbToLinear(f3(0.56f, 0.74f, 0.88f));
+    bool dot = SPLAT_SURFACE_TEXTURE(kind) == SPLAT_SURFACE_DOT;
+    float3 rule;
+    if (SPLAT_SURFACE_IS_DARK(kind)) {
+        // Printed lighter than the slate, and quieter than on white.
+        rule = dot ? srgbToLinear(f3(0.36f, 0.38f, 0.41f))
+                   : srgbToLinear(f3(0.24f, 0.33f, 0.42f));
+    } else {
+        rule = dot ? srgbToLinear(f3(0.62f, 0.65f, 0.70f))
+                   : srgbToLinear(f3(0.56f, 0.74f, 0.88f));
+    }
     return lerp(paperWhite(kind) * (1.0f - shade), rule, line);
 }
 
@@ -415,6 +427,7 @@ SPL_INLINE PaperSample paperWatercolor(float2 p, float mm)
 // takes water and pigment a little differently.
 SPL_INLINE float paperSizing(int kind, float2 p, float mm)
 {
+    kind = SPLAT_SURFACE_TEXTURE(kind);
     float scale = kind == SPLAT_SURFACE_WATERCOLOR ? 3.2f
                 : (kind == SPLAT_SURFACE_GRAPH || kind == SPLAT_SURFACE_DOT ? 1.8f : 2.6f);
     float n = fbm(p / (scale * mm), 3, 131U) + 0.35f * fbm(p / (0.7f * mm), 2, 137U);
@@ -423,10 +436,11 @@ SPL_INLINE float paperSizing(int kind, float2 p, float mm)
 
 SPL_INLINE PaperSample paperSample(int kind, float2 p, float mm)
 {
+    kind = SPLAT_SURFACE_TEXTURE(kind);
     if (kind == SPLAT_SURFACE_GRAPH) return paperGraph(p, mm);
     if (kind == SPLAT_SURFACE_DOT) return paperDot(p, mm);
     if (kind == SPLAT_SURFACE_WATERCOLOR) return paperWatercolor(p, mm);
-    return paperFlat(p, mm);   // flat and dark
+    return paperFlat(p, mm);
 }
 
 // ---------------------------------------------------------------------------
