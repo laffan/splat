@@ -111,6 +111,11 @@ public final class StrokeEngine {
     private var hasDirection = false
     private var seed: Float = 0.37
     private var travel: Float = 0
+    /// Touchdown point and the furthest the tip has got from it (brushes).
+    private var startPos = SIMD2<Float>(0, 0)
+    private var reach: Float = 0
+    /// Start taper (0...1) at the furthest point reached so far.
+    private var taperScale: Float = 1
 
     public init() {}
 
@@ -156,6 +161,9 @@ public final class StrokeEngine {
         travel = config.resume?.travel ?? 0
         hasMoved = false
         dabCount = 0
+        startPos = s.position
+        reach = 0
+        taperScale = tapersStart ? 0 : 1
         // A pencil marks the paper at first contact. A brush waits until it
         // moves or rests: its first dab would otherwise be a round bead at
         // touchdown pressure, which reads as a dot before the stroke's
@@ -169,6 +177,34 @@ public final class StrokeEngine {
     /// it. Most strokes start moving within this time after touchdown.
     static let touchdownGrace: Double = 0.12
 
+    // MARK: - Touchdown
+
+    // The tip wobbles a pixel or so as it lands and settles, and it starts
+    // slowly. Walked as stroke, the wobble stacks dabs on the touchdown
+    // point and the slow start counts as dwell (ink beads where a brush
+    // lingers), which together leave a dot. So a brush lays nothing until
+    // the tip has left a small dead zone around the touchdown point, then
+    // opens over a short taper: pressure (width) and dwell both scale from
+    // zero. A tap or a deliberate rest still marks (end(), tick()).
+
+    /// Radius around the touchdown point in which a brush lays nothing.
+    var touchdownDeadZone: Float { max(1.0, 0.06 * config.radius) }
+
+    /// Distance past the dead zone over which a brush opens to full pressure.
+    var touchdownTaper: Float { max(2.0, 0.35 * config.radius) }
+
+    /// Brushes taper in; a redraw resuming part-way through a stroke does not.
+    private var tapersStart: Bool { config.kind != .pencil && config.resume == nil }
+
+    /// Start taper at a dab position; also advances the furthest reach.
+    private func startTaper(at pos: SIMD2<Float>) -> Float {
+        reach = max(reach, simd_distance_f(pos, startPos))
+        let dead = touchdownDeadZone
+        let t = min(max((reach - dead) / touchdownTaper, 0), 1)
+        taperScale = t * t * (3 - 2 * t)
+        return taperScale
+    }
+
     public func add(_ s: StylusSample) {
         guard isActive else { return }
         if let last = points.last {
@@ -180,8 +216,10 @@ public final class StrokeEngine {
         if simd_distance_f(lastMotionPos, s.position) >= 0.05 {
             lastMotionTime = s.timestamp
             lastMotionPos = s.position
-            hasMoved = true
         }
+        // Wobble while the tip settles is not moving off: only leaving the
+        // dead zone ends the touchdown grace.
+        if !tapersStart || simd_distance_f(s.position, startPos) >= touchdownDeadZone { hasMoved = true }
         points.append(s)
         if points.count > 4 { points.removeFirst(points.count - 4) }
         // Segment p1 -> p2 is final once p3 exists (one sample of latency,
@@ -204,7 +242,7 @@ public final class StrokeEngine {
             // settled pressure, as much as first contact used to leave.
             let elapsed = max(last.timestamp - lastDabTime, 1.0 / 240.0)
             emitDab(at: last, pressure: smoothPressure, dt: Float(min(elapsed, 1.0 / 15.0)),
-                    ds: spacing(for: smoothPressure))
+                    ds: spacing(for: smoothPressure), taper: false)
         } else if config.kind != .oil, let last = points.last {
             let elapsed = max(last.timestamp - lastDabTime, 0)
             let held = config.kind == .ink && elapsed > 0 && last.timestamp - lastMotionTime >= 0.012
@@ -229,7 +267,8 @@ public final class StrokeEngine {
             // Account for that short travel at the tip before lag is visible.
             if last.timestamp - lastDabTime >= 1.0 / 60.0 && carry > 0.05 {
                 updateDirection(towards: last.position)
-                emitDab(at: last, pressure: smoothPressure, dt: Float(last.timestamp - lastDabTime), ds: carry)
+                let dt = min(last.timestamp - lastDabTime, 1.0 / 15.0)
+                emitDab(at: last, pressure: smoothPressure, dt: Float(dt), ds: carry)
                 carry = 0
             }
             return
@@ -243,7 +282,7 @@ public final class StrokeEngine {
         var s = last
         s.timestamp = now
         smoothSpeed *= Float(exp(-idle * 80))
-        emitDab(at: s, pressure: smoothPressure, dt: Float(min(idle, 1.0 / 15.0)), ds: carry)
+        emitDab(at: s, pressure: smoothPressure, dt: Float(min(idle, 1.0 / 15.0)), ds: carry, taper: false)
         carry = 0
     }
 
@@ -366,7 +405,9 @@ public final class StrokeEngine {
             var walked: Float = 0
             while true {
                 let tNow = (Float(i - 1) + walked / segLen) / Float(steps)
-                let sp = spacing(for: startP + (endP - startP) * tNow)
+                // Tapered dabs are narrower: space them for the size they
+                // are drawn at (taperScale only grows, so this errs dense).
+                let sp = spacing(for: (startP + (endP - startP) * tNow) * taperScale)
                 let need = max(sp - carry, 0)
                 if walked + need > segLen { break }
                 walked += need
@@ -406,7 +447,21 @@ public final class StrokeEngine {
         }
     }
 
-    private func emitDab(at s: StylusSample, pressure: Float, dt: Float, ds: Float) {
+    /// `taper: false` for a tap or a rest, which mark at full pressure.
+    private func emitDab(at s: StylusSample, pressure: Float, dt: Float, ds: Float, taper: Bool = true) {
+        var pressure = pressure, dt = dt
+        if taper && tapersStart {
+            let k = startTaper(at: s.position)
+            if k <= 0 {
+                // Still within the touchdown dead zone: no dab. The distance
+                // and time spent there are not carried into the first dab.
+                lastDabPos = s.position
+                lastDabTime = s.timestamp
+                return
+            }
+            pressure *= k
+            dt *= k
+        }
         // Brush load drains with time on the paper (ink flows) and distance.
         let R = max(config.radius, 1)
         let pf = 0.3 + 0.7 * pressure

@@ -213,7 +213,7 @@ To reproduce the small previews, run `build/strokegen swatch build/sample.dabs p
 * Changing the canvas scale clears the drawing (Replay Resize redraws it instead).
 * A redraw takes about as long as the drawing was active (strokes plus ink drying), longer at higher resolution.
 * At touchdown, a stroke waits (up to about 40 ms) for the first measured Pencil force, and the samples before it take that force instead of iPadOS's placeholder estimate. After that, forces are used as first reported: later refinements (`touchesEstimatedPropertiesUpdated`) and predicted touches are not used, because a stateful wet-media engine can't undo a dab cheaply.
-* Ink and oil lay no dab at touchdown. The first dab comes when the brush moves, when ink has rested long enough to pool (0.12 s), or at lift for a tap.
+* Ink and oil lay no dab at touchdown. The tip wobbles by a pixel or so as it lands, so a brush lays nothing until it leaves a dead zone around the touchdown point (6% of the brush size, at least 1 px), then opens from zero width over 35% of the brush size, with the dwell (pooling) of that slow start scaled down the same way. Ink that rests long enough to pool (0.12 s) and a tap still mark at full pressure. A redraw that resumes part-way through a stroke does not taper.
 * The ink brush ignores tilt.
 * Dried ink is permanent except while the fibres are still damp; there is no re-wetting of fully dry ink.
 * The transparent PNG is exact over white. Glazes recovered by colour-to-alpha are approximations over other backgrounds.

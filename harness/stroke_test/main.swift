@@ -51,6 +51,32 @@ for kind in [ToolKind.ink, .oil] {
     let tap = engine.drainDabs()
     require(tap.count == 1 && tap[0].ds > 0 && tap[0].dt > 0, "a tap leaves one dab")
 }
+// The tip wobbling as it lands lays nothing; the brush then opens from
+// zero width over a short taper, and a redraw resuming mid-stroke does not.
+for kind in [ToolKind.ink, .oil] {
+    let brush = BrushConfig(kind: kind, radius: 40, load: 1)
+    engine.begin(sample(200, 200, 0, force: 0.4), config: brush)
+    for i in 1...16 {
+        let wobble = SIMD2<Float>(i.isMultiple(of: 2) ? 0.8 : -0.7, i.isMultiple(of: 3) ? 0.6 : -0.5)
+        engine.add(sample(200 + wobble.x, 200 + wobble.y, Double(i) / 240, force: 0.4))
+        engine.tick(now: Double(i) / 240)
+    }
+    require(!engine.hasPendingDabs, "touchdown wobble lays no dabs")
+    for i in 1...40 { engine.add(sample(200 + Float(i) * 2, 200, (16 + Double(i)) / 240, force: 0.4)) }
+    engine.end(nil)
+    let opening = engine.drainDabs()
+    let full = opening.map(\.pressure).max()!
+    require(opening[0].pressure < 0.25 * full && opening[0].pos.x > 200 + engine.touchdownDeadZone,
+            "a brush opens from zero width past the dead zone")
+    require(opening.contains { $0.pos.x > 200 + engine.touchdownDeadZone + engine.touchdownTaper && $0.pressure > 0.99 * full },
+            "full width once past the taper")
+    var resumed = brush
+    resumed.resume = StrokeResume(reservoir: 0.8, travel: 300)
+    engine.begin(sample(200, 200, 0, force: 0.4), config: resumed)
+    for i in 1...6 { engine.add(sample(200 + Float(i) * 4, 200, Double(i) / 240, force: 0.4)) }
+    engine.end(nil)
+    require(engine.drainDabs().first.map { $0.pressure > 0.4 } == true, "a resumed stroke does not taper")
+}
 engine.begin(sample(20, 20, 0, force: 0), config: BrushConfig(kind: .pencil, radius: 4, load: 1))
 require(engine.drainDabs().count == 1, "a pencil marks at first contact")
 for i in 1...30 {
