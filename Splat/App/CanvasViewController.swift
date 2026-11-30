@@ -30,7 +30,7 @@ final class CanvasViewController: UIViewController {
     private var toolButton = UIButton()
     private var canvasButton = UIButton()
     private var canvasSettings: CanvasSettingsViewController?
-    private let surfaceControl = UISegmentedControl(items: ["Flat", "Graph", "Watercolor"])
+    private let surfaceControl = UISegmentedControl(items: ["Flat", "Graph", "Watercolor", "Dot", "Dark"])
     private let sizeSlider = UISlider()
     private let sizeValue = UILabel()
     private let loadTitle = UILabel()

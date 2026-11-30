@@ -29,6 +29,8 @@
 #define SPLAT_SURFACE_FLAT        0
 #define SPLAT_SURFACE_GRAPH       1
 #define SPLAT_SURFACE_WATERCOLOR  2
+#define SPLAT_SURFACE_DOT         3   // graph paper's stock, dot grid
+#define SPLAT_SURFACE_DARK        4   // flat bristol's stock, slate black
 
 // Simulation / dirty-region tile edge in pixels. Kernels that run over tile
 // lists use one threadgroup of SPLAT_TILE_SIZE x SPLAT_TILE_SIZE per tile.
@@ -182,7 +184,7 @@ typedef struct {
 static inline SplatSurfaceParams SplatDefaultSurface(int kind)
 {
     SplatSurfaceParams p;
-    if (kind == SPLAT_SURFACE_GRAPH) {
+    if (kind == SPLAT_SURFACE_DOT || kind == SPLAT_SURFACE_GRAPH) {
         // Uncoated 90 gsm paper: smooth, thirsty, fibrous. Ink feathers a
         // little, soaks in fast and leaves a damp halo.
         p.relief          = 0.30f;

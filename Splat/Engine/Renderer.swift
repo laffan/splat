@@ -89,6 +89,8 @@ enum SurfaceKind: Int, CaseIterable {
     case flat = 0
     case graph = 1
     case watercolor = 2
+    case dot = 3
+    case dark = 4
 }
 
 final class Renderer: NSObject, MTKViewDelegate {
