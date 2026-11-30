@@ -188,10 +188,24 @@ void Engine::inkDeposit(const std::vector<SplatDab>& dabs, double now)
             float2 x = f2(float(xx) + 0.5f, float(y) + 0.5f);
             float4 w4 = ink.read(xx, y);
             if (sponge) {
-                // As k_inkDeposit: the sponge only drinks.
+                // As k_inkDeposit: the sponge lifts wet ink out of the
+                // paper into the film, then drinks.
+                if (w4.w <= INK_SPONGE_WALL) continue;
                 float4 left = w4;
-                for (const SplatDab& d : dabs) left = inkSponge(x, d, U.tool, U.surface, left);
-                if (left.w < w4.w) ink.write(store16(left, xx, y, 0), xx, y);
+                float4 st = stain.read(xx, y);
+                bool lifted = false;
+                for (const SplatDab& d : dabs) {
+                    float lift = spongeScrub(x, d, U.tool, U.surface, left.w);
+                    if (lift > 0.0f) {
+                        float3 up = max(st.xyz, float3(0.0f)) * lift;
+                        st = f4(st.xyz - up, st.w * (1.0f - lift));
+                        left = f4(left.xyz + up, left.w);
+                        lifted = true;
+                    }
+                    left = inkSponge(x, d, U.tool, U.surface, left);
+                }
+                if (lifted) stain.write(store16(st, xx, y, 7), xx, y);
+                if (lifted || left.w < w4.w) ink.write(store16(left, xx, y, 0), xx, y);
                 continue;
             }
             if (inkLiquid(U.tool) <= 0.0f) {
@@ -629,18 +643,21 @@ void Engine::brushDab(const SplatDab& dab, int mode, double now)
             if (spongeMode) {
                 // As k_oilBrush: the sponge smears and smudges, no refill.
                 if (inside(p.x, p.y)) {
-                    float k = spongeContact(x, dab, U.tool, U.surface);
-                    if (k > 0.002f) {
+                    float bear = spongeBear(x, dab, U.tool);
+                    float k = bear > 0.0f ? bear * spongeFace(x, dab, U.tool, U.surface) : 0.0f;
+                    if (bear > 0.002f) {
                         float4 ol = oil.read(p.x, p.y);
-                        if (ol.w > 0.0f || brush.v > 0.0f) {
+                        if (k > 0.002f && (ol.w > 0.0f || brush.v > 0.0f)) {
                             OilBakeOut bk = oilBake(base.read(p.x, p.y), ol.xyz, stain.read(p.x, p.y), 0.0f, float3(0.0f));
                             OilSide canvas = oilCanvasForPickup(bk.oil, ol.w, 0.0f, float3(0.0f));
-                            brush = spongeOilExchange(k, canvas, brush, false);
+                            float2 qs = uv * (R / inkSpongeRadius(pr, U.tool));
+                            brush = oilBrushExchange(k * SPONGE_OIL_WORK, qs, pr, canvas, brush);
                         }
                         carried = spongeInkWork(k, ink.read(p.x, p.y), carried).brush;
                         if (ol.w <= 0.0f) {
                             float4 ld = lead.read(p.x, p.y);
-                            carriedLead = spongeLeadWork(k, f4(ld.xyz, surf.read(p.x, p.y).x), carriedLead).brush;
+                            carriedLead = spongeLeadWork(spongeLeadContact(bear, k),
+                                                         f4(ld.xyz, surf.read(p.x, p.y).x), carriedLead).brush;
                         }
                     }
                 }
@@ -701,11 +718,12 @@ void Engine::brushDab(const SplatDab& dab, int mode, double now)
             float4 pa = paper.read(xx, y);
             float4 sf = surf.read(xx, y);
             float4 ol = oil.read(xx, y);
-            float k = spongeMode ? spongeContact(x, dab, U.tool, U.surface)
+            float bear = spongeMode ? spongeBear(x, dab, U.tool) : 0.0f;
+            float k = spongeMode ? (bear > 0.0f ? bear * spongeFace(x, dab, U.tool, U.surface) : 0.0f)
                     : oilMode ? oilContact(uv, dab, U.tool, pa.x, ol.w + sf.z, brush.v, U.surface)
                               : inkBrushContact(x, dab, U.tool, U.surface);
             float body = oilMode || spongeMode ? 0.0f : inkBrushBody(x, dab, U.tool, U.surface);
-            if (max(k, body) <= 0.002f) continue;
+            if (max(max(k, body), bear) <= 0.002f) continue;
             float2 q = spongeMode ? uv * (R / inkSpongeRadius(pr, U.tool)) : uv / oilFootprint(pr);
             float4 wet = ink.read(xx, y);
             float4 st = stain.read(xx, y);
@@ -717,7 +735,7 @@ void Engine::brushDab(const SplatDab& dab, int mode, double now)
                 if (ol.w <= 0.0f) {
                     float4 carriedLead = sampleBrushInk(brushLeadA, uv);
                     if (sf.x > 0.0f || carriedLead.w > 0.0f) {
-                        LeadPair lp = spongeLeadWork(k, f4(ld.xyz, sf.x), carriedLead);
+                        LeadPair lp = spongeLeadWork(spongeLeadContact(bear, k), f4(ld.xyz, sf.x), carriedLead);
                         sf.x = lp.canvas.w;
                         ld = f4(lp.canvas.xyz, ld.w);
                         smudged = true;
@@ -749,7 +767,7 @@ void Engine::brushDab(const SplatDab& dab, int mode, double now)
             OilBakeOut bk = oilBake(base.read(xx, y), ol.xyz, st, sf.x, ld.xyz);
             OilSide canvas; canvas.c = bk.oil; canvas.v = ol.w;
             float before = canvas.v;
-            canvas = spongeMode ? spongeOilExchange(k, canvas, brush, true) : oilCanvasExchange(k, q, pr, canvas, brush);
+            canvas = oilCanvasExchange(spongeMode ? k * SPONGE_OIL_WORK : k, q, pr, canvas, brush);
             if (oilMode) wet = brushInkExchange(k, wet, sampleBrushInk(brushInkA, uv)).canvas;
             float laid = max(canvas.v - before, 0.0f);
             if (canvas.v > 0.0f && wet.x + wet.y + wet.z > 0.0f) {

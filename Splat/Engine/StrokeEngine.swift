@@ -345,9 +345,10 @@ public final class StrokeEngine {
             let f = max(p * (0.75 + 0.25 * p), 0.02)
             return max(1.0, 0.09 * R * f)
         case .sponge:
-            // inkSpongeRadius() in SplatCore.h.
-            let r = R * (0.45 + 0.55 * min(max(pressure, 0), 1))
-            return max(0.5, 0.25 * max(r, 1))
+            // inkSpongeRadius() in SplatCore.h: the same width at any
+            // pressure. Close dabs, as the oil brush's, since it works wet
+            // paint as an empty oil brush does.
+            return max(0.5, 0.1 * max(R, 1))
         }
     }
 
