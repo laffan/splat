@@ -102,3 +102,27 @@ if rows:
 
 for f in sorted(os.listdir(docs)):
     print(f, os.path.getsize(f'{docs}/{f}') // 1024, 'KB')
+
+# Crop: paper magnified with the strokes (before) vs strokes only (now)
+if os.path.exists(f'{out}/crop_strokes_2.png'):
+    src = Image.open(f'{out}/crop_src_2.png').convert('RGB')
+    ImageDraw.Draw(src).rectangle((280, 40, 440, 150), outline=(220, 40, 40), width=2)
+    a = Image.open(f'{out}/crop_paperzoom_2.png'); b = Image.open(f'{out}/crop_strokes_2.png')
+    w, h = a.size; pad = 22
+    sheet = Image.new('RGB', (src.width + w * 2 + 16, max(src.height, h) + pad), grey); d = ImageDraw.Draw(sheet)
+    sheet.paste(src, (0, pad)); d.text((6, 5), 'Original (cold-press) and the crop box', fill=ink)
+    sheet.paste(a, (src.width + 8, pad)); d.text((src.width + 14, 5), 'Crop 3x, paper magnified too (before)', fill=ink)
+    sheet.paste(b, (src.width + w + 16, pad)); d.text((src.width + w + 22, 5), 'Crop 3x, strokes only (now)', fill=ink)
+    sheet.save(f'{docs}/crop-paper.jpg', quality=90)
+
+# Crop redraw: whole strokes vs only the stretches near the box
+if os.path.exists(f'{out}/trim_trimmed_0.png'):
+    a = Image.open(f'{out}/trim_whole_0.png').convert('RGB'); b = Image.open(f'{out}/trim_trimmed_0.png').convert('RGB')
+    for im in (a, b):
+        ImageDraw.Draw(im).rectangle((330, 0, 470, 299), outline=(220, 40, 40), width=2)
+    pad = 22
+    sheet = Image.new('RGB', (a.width, 2 * (a.height + pad)), grey); d = ImageDraw.Draw(sheet)
+    d.text((6, 5), 'Whole strokes redrawn', fill=ink); sheet.paste(a, (0, pad))
+    d.text((6, a.height + pad + 5), 'Only the stretches near the box (resumed with the brush state they had there)', fill=ink)
+    sheet.paste(b, (0, a.height + 2 * pad))
+    sheet.save(f'{docs}/crop-trim.jpg', quality=90)

@@ -117,10 +117,16 @@ iPadOS lets an app use about 5 GB by default on the M1 iPad Pro. The *Increased 
 
 **Recording.** Every stroke is stored as the Pencil samples that made it (position in reference pixels, force, tilt, time), with its tool settings and brush seed, plus Dry, paper changes and Undo (which removes the stroke, as the canvas does). That record is the document (`StrokeDocument.swift`); the canvas is one rendering of it.
 
-**Redraw.** Resize, Crop, New and switching documents reallocate the canvas and replay the record through the same renderer on a simulated clock: samples arrive at their recorded times, the ink flows and dries between strokes as it did, and idle stretches are skipped. A redraw shows progress and ignores input until it finishes. It reproduces the drawing closely but not bit for bit (frame timing and dithering differ). Its cost is roughly the drawing's active time at the new resolution; strokes far outside a crop are skipped.
+**Redraw.** Resize, Crop, New and switching documents reallocate the canvas and replay the record through the same renderer on a simulated clock: samples arrive at their recorded times, the ink flows and dries between strokes as it did, and idle stretches are skipped. A redraw takes most of each display refresh (28 ms of encoding), shows progress and ignores input until it finishes. It reproduces the drawing closely but not bit for bit (frame timing and dithering differ). Its cost is roughly the active time (strokes plus wet ink) of what is redrawn, at the new resolution.
 
 * **Resolution Resize** asks for a width and height and redraws at the largest scale that fits both (the aspect ratio is kept).
-* **Resolution Crop** shows a box to move and resize. **Crop** turns the region into the document, drawn so its long edge has as many pixels as the current canvas's long edge (a 2× magnification of a region half as wide, with brushes, paper and ink scaled up to match rather than enlarged pixels). **New** does the same into a new document and keeps the original; **Documents** switches between them (each switch redraws).
+* **Resolution Crop** shows a box to move and resize. **Crop** turns the region into the document, drawn so its long edge has as many pixels as the current canvas's long edge: a region half as wide is drawn at twice the size. **New** does the same into a new document and keeps the original; **Documents** switches between them (each switch redraws).
+  * Only the strokes are magnified. The paper keeps the density it has on the current canvas, and the paint's physical scale goes with the paper: grain, granulation and mottling, how far ink bleeds and the graphite tooth stay at paper size. The strokes are redrawn larger on the same paper rather than enlarged, so textures inside them are finer than in an enlargement and tones can differ a little. A document keeps two factors for this: `scale` (canvas pixels per unit of stroke geometry) and `density` (canvas pixels per unit of paper); Resize changes both, Crop only the first. On a magnified document the size slider still means pixels on screen; new strokes are recorded correspondingly smaller.
+  * **Only strokes in the box** (on by default) redraws just the stretches of strokes that pass within reach of the box (a margin of three brush radii plus 40 px), each resumed with the brush load and travel it had there, and skips strokes that never come near. Turn it off to redraw every stroke whole, for paint dragged or ink carried in from further away.
+
+![A 3x crop: original with the box, paper magnified with the strokes (before), strokes only (now)](docs/harness/crop-paper.jpg)
+
+![Long ink and oil strokes redrawn whole and trimmed to the stretches near the box](docs/harness/crop-trim.jpg)
 
 ### Stroke latency and rendering
 
@@ -149,6 +155,7 @@ CPU harness (`harness/`), same shared physics as the GPU, 16-bit storage emulate
 | Dried wash on Bristol, variation of 8 × 8 px block means | 5.1% with even sizing, 8.0% with the default uneven sizing. |
 | Transparent export | An empty canvas exports fully transparent; over white the export matches the flat-white composite within one 8-bit level; white paint exports opaque. |
 | The same ink stroke on a 2× canvas (positions, sizes and speeds doubled), averaged 2 × 2 | Pigment per area +0.1%; density field within 9% of the 1× result. Rendered scenes differ by 3–12 sRGB levels on average over the marks, mostly pixel-scale grain. |
+| Crop of a box 140 px wide across long ink and oil strokes, trimmed vs whole | Inside the box the trimmed redraw differs by 1.1 sRGB levels on average over the marks (equal mean darkness). In a test page with one stroke across the box and six elsewhere, the strokes to replay drop from 5.0 s to 0.3 s. |
 | Ink work for the scripted ink, wash and interaction scenes | 2.0× / 2.5× / 2.1× fewer fine tile-steps than the previous full-rate solver would have run on the same strokes, each step reading about a quarter fewer bytes (16-bit fields, moisture on the coarse grid). 3.4× / 4.1× / 3.5× fewer tile composites (flowing tiles recomposite at 30 Hz, settled ones at 10 Hz). |
 | 65-dab diagonal input burst, 2732 × 2048 canvas | Tile bins schedule 84,992 pixel/dab tests where a rectangular dispatch would schedule 1,819,025. |
 
@@ -175,6 +182,7 @@ For an M1 trace, use the **Release** configuration and add `SPLAT_PROFILE=1` und
 | Resolution scaling of the physics | uses of `S.resScale` in `SplatCore.h` |
 | Canvas scales, memory budget | `scales`, `canvasFits()` in `CanvasViewController.swift`; `Renderer.canvasBytes()` |
 | Redraw pacing | `Renderer.replayFrame`, `advanceReplay()` |
+| Crop trimming margin | `StrokeDocument.parts(of:near:size:)` |
 | Colour-mixing weights | `pigmentConcentration()` in `SplatCore.h` |
 | Pencil pressure curve, dab spacing, brush load drain | `StrokeEngine.swift` |
 | Default sizes, slider ranges, swatches | `CanvasViewController.swift` |
@@ -196,7 +204,7 @@ On a Mac, the C++ harness needs Homebrew LLVM (`make CXX=$(brew --prefix llvm)/b
 
 The iPadOS build workflow compiles the unsigned Release app and links its Metal library with Xcode. Its offscreen renderer check compares actual pixels through two undo levels, wet ink, oil, Dry, paper changes, redraws at 1× and 2× and export on a Metal-capable Mac. The physical M1 iPad trace and in-hand Pencil assessment remain open.
 
-To reproduce the small previews, run `build/strokegen swatch build/sample.dabs pencil` or replace `pencil` with a water fraction (and optionally a presence value after it). Use `build/strokegen flow build/flow.dabs` for the wet crossing, `blend` for the water brush and `papers` for the paper switch. Replay any file with `build/run`, a paper index (0–2), an output prefix and optionally a canvas scale (e.g. `2` renders the same strokes on a 2× canvas); with `SPLAT_EXPORT=1` it also writes the transparent export of each snapshot. `stamps` shows the per-stroke brush forms. `python3 make_docs.py` composes the images in `docs/harness/` from those renders.
+To reproduce the small previews, run `build/strokegen swatch build/sample.dabs pencil` or replace `pencil` with a water fraction (and optionally a presence value after it). Use `build/strokegen flow build/flow.dabs` for the wet crossing, `blend` for the water brush and `papers` for the paper switch. Replay any file with `build/run`, a paper index (0–2), an output prefix and optionally a canvas scale (e.g. `2` renders the same strokes on a 2× canvas), a paper density (default: the scale; a smaller one magnifies the strokes as a crop does) and a crop box `x y w h`; with `SPLAT_EXPORT=1` it also writes the transparent export of each snapshot. `stamps` shows the per-stroke brush forms; `trim whole` / `trim trimmed` give the crop-trimming comparison. `python3 make_docs.py` composes the images in `docs/harness/` from those renders.
 
 ## Known limitations of this pass
 

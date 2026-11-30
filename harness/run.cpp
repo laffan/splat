@@ -2,11 +2,13 @@
 // frame by frame exactly as Renderer.swift schedules GPU work, and writes
 // PPM snapshots.
 //
-// Usage: run <in.dabs> <surface 0|1|2> <out-prefix> [canvas scale]
+// Usage: run <in.dabs> <surface 0|1|2> <out-prefix> [scale [density [x y w h]]]
 //
 // A canvas scale s renders the same strokes on an s-times denser canvas,
 // as the app does at that resolution: positions, sizes and speeds of the
-// dabs are scaled and the physics runs with resScale = s.
+// dabs are scaled and the physics runs with resScale = s. A density other
+// than s draws the strokes magnified on paper of that density (as a crop
+// does); x y w h crops to that region (stream pixels) first.
 
 #include "engine.h"
 #include <cstdio>
@@ -47,9 +49,13 @@ static void writePPM(const std::string& path, int W, int H, const std::vector<ui
 
 int main(int argc, char** argv)
 {
-    if (argc < 4) { fprintf(stderr, "usage: run <in.dabs> <surface> <out-prefix> [scale]\n"); return 1; }
+    if (argc < 4) { fprintf(stderr, "usage: run <in.dabs> <surface> <out-prefix> [scale [density [x y w h]]]\n"); return 1; }
     float scale = argc > 4 ? float(atof(argv[4])) : 1.0f;
     if (!(scale > 0.0f)) scale = 1.0f;
+    float density = argc > 5 ? float(atof(argv[5])) : scale;
+    if (!(density > 0.0f)) density = scale;
+    bool cropped = argc > 9;
+    float cropX = cropped ? float(atof(argv[6])) : 0.0f, cropY = cropped ? float(atof(argv[7])) : 0.0f;
     std::vector<uint8_t> buf;
     if (!readAll(argv[1], buf)) { fprintf(stderr, "cannot read %s\n", argv[1]); return 1; }
     int surface = atoi(argv[2]);
@@ -60,9 +66,14 @@ int main(int argc, char** argv)
     r.o = 4;
     if (r.i32() != 3) { fprintf(stderr, "dab stream version 3 expected; rerun strokegen\n"); return 1; }
     int W = int(r.i32() * scale + 0.5f), H = int(r.i32() * scale + 0.5f);
+    if (cropped) { W = int(float(atof(argv[8])) * scale + 0.5f); H = int(float(atof(argv[9])) * scale + 0.5f); }
 
     Engine e;
-    e.init(W, H, surface, 264.0f / 25.4f * scale, scale);
+    e.init(W, H, surface, 264.0f / 25.4f * density, density);
+    if (cropped) {
+        e.U.paperOrigin = simd_float2{cropX, cropY} * density;
+        e.paperInit();
+    }
 
     int frames = 0;
     std::vector<SplatDab> dabs;
@@ -88,7 +99,7 @@ int main(int argc, char** argv)
             d.pressure = r.f32(); d.altitude = r.f32(); d.dt = r.f32(); d.ds = r.f32();
             d.speed = r.f32(); d.reservoir = r.f32(); d.seed = r.f32(); d.strokeTime = r.f32();
             d.travel = r.f32(); d.pad1 = r.f32();
-            d.pos = d.pos * scale; d.ds *= scale; d.speed *= scale; d.travel *= scale;
+            d.pos = (d.pos - simd_float2{cropX, cropY}) * scale; d.ds *= scale; d.speed *= scale; d.travel *= scale;
         }
 
         e.U.tool.kind = tool;
@@ -97,7 +108,8 @@ int main(int argc, char** argv)
         e.U.tool.water = water;
         e.U.tool.presence = presence;
         e.U.tool.color = simd_float4{cr, cg, cb, 1.0f};
-        e.U.tool.bristles = std::max(16.0f, std::min(radius * 0.5f, 80.0f));   // reference size
+        // Bristles follow the brush's size on the paper.
+        e.U.tool.bristles = std::max(16.0f, std::min(radius * scale / density * 0.5f, 80.0f));
 
         if (flags & 4) e.dryAll();
         if (surfaceChange >= 0) e.setSurface(surfaceChange);
@@ -122,7 +134,9 @@ int main(int argc, char** argv)
                 if (inkMixes) e.brushDab(d, SPLAT_EXCHANGE_INK, time);
             }
         } else if (tool == SPLAT_TOOL_OIL) {
-            if ((flags & 1) && !dabs.empty()) e.oilBrushLoad(dabs[0], load);
+            // As Renderer: a stroke that resumes part-way loads what was left.
+            if ((flags & 1) && !dabs.empty())
+                e.oilBrushLoad(dabs[0], load * std::min(1.0f, dabs[0].reservoir / std::max(load, 0.05f)));
             for (const SplatDab& d : dabs) e.oilDab(d, time);
         }
         e.inkFrame(time);

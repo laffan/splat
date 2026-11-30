@@ -61,12 +61,27 @@ public struct BrushConfig {
     /// draws a new one for every stroke; the default is a fixed per-tool
     /// value so scripted harness strokes stay reproducible.
     public var seed: Float
+    /// Continue a stroke part-way: brush load left and distance travelled
+    /// so far (a redraw that skips the part of a stroke outside a crop).
+    public var resume: StrokeResume?
 
-    public init(kind: ToolKind, radius: Float, load: Float, seed: Float? = nil) {
+    public init(kind: ToolKind, radius: Float, load: Float, seed: Float? = nil, resume: StrokeResume? = nil) {
         self.kind = kind
         self.radius = radius
         self.load = load
         self.seed = seed ?? StrokeEngine.seed(for: kind)
+        self.resume = resume
+    }
+}
+
+/// Brush state part-way through a stroke.
+public struct StrokeResume {
+    public var reservoir: Float
+    /// Distance travelled, in the same units as the stroke's samples.
+    public var travel: Float
+    public init(reservoir: Float, travel: Float) {
+        self.reservoir = reservoir
+        self.travel = travel
     }
 }
 
@@ -129,14 +144,14 @@ public final class StrokeEngine {
         lastDabTime = s.timestamp
         lastDabPos = s.position
         carry = 0
-        reservoir = config.kind == .oil ? config.load : 1
+        reservoir = config.resume?.reservoir ?? (config.kind == .oil ? config.load : 1)
         smoothPressure = StrokeEngine.pressureCurve(s.force)
         restingPressure = smoothPressure
         smoothSpeed = 0
         hasDirection = false
         direction = SIMD2<Float>(1, 0)
         seed = config.seed
-        travel = 0
+        travel = config.resume?.travel ?? 0
         // The very first contact leaves a mark at once.
         emitDab(at: s, pressure: smoothPressure, dt: 1.0 / 240.0, ds: spacing(for: smoothPressure))
     }
@@ -231,6 +246,7 @@ public final class StrokeEngine {
     }
 
     public var currentReservoir: Float { reservoir }
+    public var currentTravel: Float { travel }
 
     // MARK: - Spacing
 

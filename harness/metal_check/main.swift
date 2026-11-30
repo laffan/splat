@@ -168,7 +168,7 @@ for _ in 0..<900 { _ = image(after: 1.0 / 60) }    // anything still wet dries a
 let redrawn = image()
 let sameSize = meanDifference(drawn, redrawn)
 precondition(renderer.canvasWidth == width && sameSize < 6, "redraw at the same size differs by \(sameSize)")
-renderer.document.scale = 2
+renderer.document.setScale(2)
 renderer.load(renderer.document)
 for _ in 0..<900 { _ = image(after: 1.0 / 60) }
 let doubled = image()

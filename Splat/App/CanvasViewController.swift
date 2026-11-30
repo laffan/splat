@@ -496,7 +496,7 @@ final class CanvasViewController: UIViewController {
                 self.showMessage("Too large", "A \(c.width) × \(c.height) canvas does not fit this iPad's memory or GPU limits.")
                 return
             }
-            doc.scale = scale
+            doc.setScale(scale)
             r.load(doc)
             self.afterLoad()
         })
@@ -514,8 +514,8 @@ final class CanvasViewController: UIViewController {
         let overlay = CropOverlayView(frame: cv.bounds, limit: canvasRect)
         overlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         overlay.onCancel = { [weak self] in self?.endCrop() }
-        overlay.onCrop = { [weak self] rect in self?.finishCrop(rect, asNew: false) }
-        overlay.onNew = { [weak self] rect in self?.finishCrop(rect, asNew: true) }
+        overlay.onCrop = { [weak self] rect, only in self?.finishCrop(rect, asNew: false, onlyInside: only) }
+        overlay.onNew = { [weak self] rect, only in self?.finishCrop(rect, asNew: true, onlyInside: only) }
         cv.addSubview(overlay)
         cropOverlay = overlay
         for b in editButtons { b.isEnabled = false }
@@ -528,8 +528,10 @@ final class CanvasViewController: UIViewController {
     }
 
     /// Crop: the region becomes the document, its long edge drawn at the
-    /// current canvas's long edge. New: the same, as another document.
-    private func finishCrop(_ rect: CGRect, asNew: Bool) {
+    /// current canvas's long edge; the strokes are magnified, the paper is
+    /// not. New: the same, as another document. `onlyInside` redraws only
+    /// the parts of strokes near the region.
+    private func finishCrop(_ rect: CGRect, asNew: Bool, onlyInside: Bool) {
         guard let r = renderer, let cv = canvasView else { return }
         endCrop()
         let scale = cv.contentScaleFactor
@@ -541,7 +543,8 @@ final class CanvasViewController: UIViewController {
         guard hi.x - lo.x >= 4, hi.y - lo.y >= 4 else { return }
         let size = doc.canvasSize
         let name = asNew ? "Document \(documents.count + 1)" : doc.name
-        let cropped = doc.cropped(origin: lo, size: hi - lo, longEdge: max(size.width, size.height), name: name)
+        let cropped = doc.cropped(origin: lo, size: hi - lo, longEdge: max(size.width, size.height), name: name,
+                                  onlyInside: onlyInside)
         let c = cropped.canvasSize
         guard canvasFits(width: c.width, height: c.height) else {
             showMessage("Too large", "A \(c.width) × \(c.height) canvas does not fit this iPad's memory or GPU limits.")

@@ -113,3 +113,4 @@ public class UIPanGestureRecognizer: UIGestureRecognizer { public var minimumNum
 public class UITapGestureRecognizer: UIGestureRecognizer { public var numberOfTouchesRequired = 1; public var numberOfTapsRequired = 1 }
 public class UIActivity {}
 public class UIActivityViewController: UIViewController { public init(activityItems: [Any], applicationActivities: [UIActivity]?) { super.init() } }
+public class UISwitch: UIControl { public var isOn = false }

@@ -66,6 +66,9 @@ enum Action {
     case snapshot(Int32)
     case dry
     case surface(Int32)     // change the paper under the existing work
+    /// Recorded samples (timestamps relative to the first), as a redraw
+    /// feeds them, optionally resuming part-way through a stroke.
+    case recorded(StrokeSpec, [StylusSample], StrokeResume?)
 }
 
 final class Simulator {
@@ -118,6 +121,29 @@ final class Simulator {
                 emitFrame()
             case .surface(let kind):
                 pendingSurface = kind
+                time += frameDt
+                emitFrame()
+            case .recorded(let s, let samples, let resume):
+                guard let first = samples.first else { continue }
+                lastSpec = s
+                let config = BrushConfig(kind: s.tool, radius: s.radius,
+                                         load: s.tool == .ink ? max(s.load, s.water) : s.load,
+                                         seed: s.seed, resume: resume)
+                let start = time - first.timestamp
+                var head = first
+                head.timestamp = time
+                engine.begin(head, config: config)
+                pendingFlags |= FLAG_BEGIN
+                var nextFrame = time + frameDt
+                for p in samples.dropFirst() {
+                    var q = p
+                    q.timestamp = start + p.timestamp
+                    while nextFrame <= q.timestamp { time = nextFrame; emitFrame(); nextFrame += frameDt }
+                    time = q.timestamp
+                    engine.add(q)
+                }
+                engine.end(nil)
+                pendingFlags |= FLAG_END
                 time += frameDt
                 emitFrame()
             case .stroke(let s):
@@ -504,6 +530,42 @@ func stampScenario() -> [Action] {
     return a
 }
 
+/// Long ink and oil strokes across the page, drawn whole or, as a crop of
+/// the box x 330...470 redraws them, trimmed to the stretches near it.
+func trimScenario(trimmed: Bool, sim: Simulator) -> [Action] {
+    let specs = [
+        StrokeSpec(tool: .ink, radius: 14, water: 0.4, presence: 0.7, color: color(92, 52, 22), duration: 1.6,
+                   path: wave(SIMD2(30, 90), SIMD2(770, 110), amp: 20, cycles: 1.5), pressure: bell(0.5, 0.85)),
+        StrokeSpec(tool: .oil, radius: 22, load: 0.5, color: ultramarine, duration: 1.6,
+                   path: wave(SIMD2(30, 200), SIMD2(770, 190), amp: 15, cycles: 1), pressure: bell(0.5, 0.8)),
+    ]
+    var a: [Action] = []
+    for spec in specs {
+        var samples: [StylusSample] = []
+        var t = 0.0
+        while t <= spec.duration {
+            samples.append(sim.sample(spec, Float(t / spec.duration), at: t))
+            t += sim.sampleDt
+        }
+        let tool = RecordedTool(kind: spec.tool, radius: spec.radius, load: spec.load, water: spec.water,
+                                presence: spec.presence, color: spec.color, seed: spec.seed ?? StrokeEngine.seed(for: spec.tool))
+        let stroke = RecordedStroke(tool: tool, samples: samples)
+        let parts = trimmed ? StrokeDocument.parts(of: stroke, near: SIMD2(330, 0), size: SIMD2(140, 300)) : [stroke]
+        var cursor = 0.0      // stroke time already played
+        for part in parts {
+            let start = part.samples[0].timestamp
+            let rel = part.samples.map { p -> StylusSample in var q = p; q.timestamp -= start; return q }
+            if start - cursor > 0 { a.append(.wait(start - cursor)) }
+            a.append(.recorded(spec, rel, part.resume))
+            cursor = part.samples.last!.timestamp
+        }
+        if spec.duration - cursor > 0 { a.append(.wait(spec.duration - cursor)) }
+    }
+    a.append(.wait(10))
+    a.append(.snapshot(0))
+    return a
+}
+
 func flowScenario() -> [Action] {
     let band = StrokeSpec(tool: .ink, radius: 16, water: 0.95, color: color(209, 151, 69),
                           duration: 0.55, path: line(SIMD2(12, 30), SIMD2(148, 31)),
@@ -528,6 +590,7 @@ case "flow": sim = Simulator(width: 160, height: 64)
 case "blend": sim = Simulator(width: 640, height: 270)
 case "papers": sim = Simulator(width: 600, height: 230)
 case "stamps": sim = Simulator(width: 800, height: 560)
+case "trim": sim = Simulator(width: 800, height: 300)
 default: sim = Simulator(width: W, height: H)
 }
 switch args[1] {
@@ -542,6 +605,7 @@ case "interact": sim.run(interactScenario())
 case "blend": sim.run(blendScenario())
 case "papers": sim.run(paperSwitchScenario())
 case "stamps": sim.run(stampScenario())
+case "trim": sim.run(trimScenario(trimmed: args.count > 3 && args[3] == "trimmed", sim: sim))
 case "swatch":
     guard args.count >= 4, args[3] == "pencil" || Float(args[3]).map({ (0...1).contains($0) }) == true else {
         print("swatch needs pencil or water fraction (0...1)"); exit(1)

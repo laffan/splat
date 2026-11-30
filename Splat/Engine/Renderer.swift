@@ -17,7 +17,8 @@ import UIKit
 import simd
 
 /// Tool parameters; frozen for each stroke. Sizes are in reference pixels
-/// (264 ppi); `resScale` converts them to canvas pixels.
+/// (264 ppi) of the document; `resScale` converts them to canvas pixels and
+/// `density` is the canvas's pixels per reference pixel of paper.
 struct ToolState {
     var kind: ToolKind
     var radius: Float
@@ -30,8 +31,12 @@ struct ToolState {
     var color: SIMD3<Float>
     /// Canvas pixels per reference pixel, set when a stroke begins.
     var resScale: Float = 1
+    /// Canvas pixels per reference pixel of paper (see StrokeDocument).
+    var density: Float = 1
     /// Brush form of this stroke (bristles, hairs, nib); new for each stroke.
     var seed: Float = 0.5
+    /// A redraw continuing part of a stroke (travel in canvas pixels).
+    var resume: StrokeResume?
 
     var canvasRadius: Float { radius * resScale }
 
@@ -41,7 +46,8 @@ struct ToolState {
         p.radius = canvasRadius
         p.load = load
         p.kind = Int32(kind.rawValue)
-        p.bristles = max(16, min(radius * 0.5, 80))
+        // Bristle count follows the brush's size on the paper.
+        p.bristles = max(16, min(canvasRadius / max(density, 0.05) * 0.5, 80))
         p.water = kind == .ink ? water : 0
         p.presence = kind == .ink ? presence : 0
         return p
@@ -52,7 +58,7 @@ struct ToolState {
     var strokeLoad: Float { kind == .ink ? max(load, water) : load }
 
     var brushConfig: BrushConfig {
-        BrushConfig(kind: kind, radius: canvasRadius, load: strokeLoad, seed: seed)
+        BrushConfig(kind: kind, radius: canvasRadius, load: strokeLoad, seed: seed, resume: resume)
     }
 
     var recorded: RecordedTool {
@@ -61,7 +67,7 @@ struct ToolState {
     }
 
     init(kind: ToolKind, radius: Float, load: Float, water: Float = 0, presence: Float = 0.5,
-         color: SIMD3<Float>, resScale: Float = 1, seed: Float = 0.5) {
+         color: SIMD3<Float>, resScale: Float = 1, density: Float = 1, seed: Float = 0.5) {
         self.kind = kind
         self.radius = radius
         self.load = load
@@ -69,12 +75,13 @@ struct ToolState {
         self.presence = presence
         self.color = color
         self.resScale = resScale
+        self.density = density
         self.seed = seed
     }
 
-    init(_ r: RecordedTool, resScale: Float) {
+    init(_ r: RecordedTool, for doc: StrokeDocument) {
         self.init(kind: r.kind, radius: r.radius, load: r.load, water: r.water, presence: r.presence,
-                  color: r.color, resScale: resScale, seed: r.seed)
+                  color: r.color, resScale: doc.scale, density: doc.density, seed: r.seed)
     }
 }
 
@@ -451,8 +458,12 @@ final class Renderer: NSObject, MTKViewDelegate {
     func strokeBegan(_ s: StylusSample) {
         guard replay == nil else { return }
         if strokes.isActive { strokeEnded(nil) }
+        // The size slider is in screen pixels on the paper: on a magnified
+        // (cropped) document the stroke is recorded correspondingly smaller.
         var t = tool
+        t.radius = tool.radius / document.magnification
         t.resScale = document.scale
+        t.density = document.density
         t.seed = Float.random(in: 0..<1)     // a freshly formed brush
         beginStroke(s, tool: t)
         document.beginStroke(tool: t.recorded, sample: documentSample(s))
@@ -659,7 +670,9 @@ final class Renderer: NSObject, MTKViewDelegate {
             switch r.events[r.next] {
             case .stroke(let s):
                 guard let first = s.samples.first else { r.next += 1; continue }
-                beginStroke(replaySample(first, r), tool: ToolState(s.tool, resScale: r.doc.scale))
+                var t = ToolState(s.tool, for: r.doc)
+                t.resume = s.resume.map { StrokeResume(reservoir: $0.reservoir, travel: $0.travel * r.doc.scale) }
+                beginStroke(replaySample(first, r), tool: t)
                 r.stroke = s
                 r.sample = 1
             case .dry:
@@ -674,7 +687,8 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     private func advanceReplay(_ view: MTKView) {
         let wallStart = CACurrentMediaTime()
-        while let r = replay, CACurrentMediaTime() - wallStart < 0.012 {
+        // Redrawing gets most of each refresh; the UI only shows progress.
+        while let r = replay, CACurrentMediaTime() - wallStart < 0.028 {
             let busy = r.stroke != nil || !edits.isEmpty || strokes.isActive || strokes.hasPendingDabs ||
                 inkTiles.isActive || !fastCompositeLater.indices.isEmpty
             if !busy {
@@ -906,16 +920,17 @@ final class Renderer: NSObject, MTKViewDelegate {
         u.canvasSize = SIMD2<Int32>(Int32(canvasWidth), Int32(canvasHeight))
         u.surfaceKind = Int32(surface.rawValue)
         u.dt = 1.0 / 120.0
-        // Paper, brushes and ink physics follow the document's resolution.
-        u.pxPerMM = 264.0 / 25.4 * document.scale
+        // Paper and the physical scale of the paint follow the canvas's
+        // paper density (stroke geometry is already in canvas pixels).
+        u.pxPerMM = 264.0 / 25.4 * document.density
         u.seed = Float.random(in: 0..<1)
         u.coarseW = Int32(coarseW)
         u.coarseH = Int32(coarseH)
         let L = simd_normalize(SIMD3<Float>(-0.45, -0.55, 0.70))
         u.light = SIMD4<Float>(L, 0)
         u.surface = SplatDefaultSurface(Int32(surface.rawValue))
-        u.surface.resScale = document.scale
-        u.paperOrigin = document.paperOrigin * document.scale
+        u.surface.resScale = document.density
+        u.paperOrigin = document.paperOrigin * document.density
         u.tool = (t ?? tool).params
         return u
     }
@@ -1014,8 +1029,14 @@ final class Renderer: NSObject, MTKViewDelegate {
         if seg.begins && t.kind != .pencil {
             // Fresh brush: oil loaded with the current colour; the ink brush
             // with no paint and its tip full of its own ink (or water).
-            var u = uniforms(tool: t)
+            // Load: full at the start of a stroke; a redraw continuing part of
+            // a stroke starts with the load the brush had there.
+            var loaded = t
+            let reservoir = seg.dabs.first?.reservoir ?? 1
+            if t.kind == .oil { loaded.load = t.load * min(1, reservoir / max(t.load, 0.05)) }
+            var u = uniforms(tool: loaded)
             u.dab.seed = t.seed
+            u.dab.reservoir = reservoir
             u.flags = t.kind == .ink ? Int32(SPLAT_EXCHANGE_INK) : Int32(SPLAT_EXCHANGE_OIL)
             setUniforms(enc, u)
             enc.setTexture(brushA, index: Int(TEX_BRUSH_OUT))

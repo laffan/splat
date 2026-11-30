@@ -211,6 +211,8 @@ doc.endStroke()
 let crop = doc.cropped(origin: SIMD2(1400, 1100), size: SIMD2(400, 300), longEdge: 4000, name: "Crop")
 require(abs(crop.scale - 10) < 1e-5 && crop.canvasSize == (4000, 3000),
         "a crop's long edge is drawn at the document's long edge")
+require(abs(crop.density - 2) < 1e-5 && abs(crop.magnification - 5) < 1e-5,
+        "a crop magnifies the strokes, not the paper")
 require(crop.paperOrigin == SIMD2(1400, 1100), "a crop keeps its place on the paper")
 let kept = crop.events.compactMap { e -> RecordedStroke? in if case .stroke(let s) = e { return s } else { return nil } }
 require(kept.count == 1 && kept[0].samples[0].position == SIMD2(150, 120),
@@ -218,4 +220,39 @@ require(kept.count == 1 && kept[0].samples[0].position == SIMD2(150, 120),
 crop.undo()
 require(crop.events.contains { if case .surface = $0 { return true } else { return false } } && crop.events.count == 1,
         "after a redraw, undo removes the latest strokes")
+let resized = StrokeDocument(name: "R", size: SIMD2(1000, 750), scale: 1, surface: 0)
+resized.setScale(3)
+require(resized.scale == 3 && resized.density == 3, "a resize changes the paper density with the strokes")
+
+// Cropping trims strokes to the stretches near the box: a long stroke
+// across the page keeps only the part over the box (plus one sample each
+// side), starting with the brush load and travel it had there.
+let page = StrokeDocument(name: "Page", size: SIMD2(2000, 1500), scale: 1, surface: 0)
+var across: [StylusSample] = []
+for i in 0...200 { across.append(docSample(Float(i) * 10, 700, 10 + Double(i) / 100)) }
+page.beginStroke(tool: docTool(0.5), sample: across[0])
+for p in across.dropFirst() { page.addSample(p) }
+page.endStroke()
+for k in 0..<6 {     // strokes elsewhere on the page
+    page.beginStroke(tool: docTool(0.6), sample: docSample(100 + Float(k) * 50, 100, 20 + Double(k)))
+    page.addSample(docSample(400 + Float(k) * 50, 300, 20.5 + Double(k)))
+    page.endStroke()
+}
+func strokeTime(_ d: StrokeDocument) -> Double {
+    d.events.reduce(0) { t, e in
+        if case .stroke(let s) = e { return t + (s.samples.last!.timestamp - s.samples.first!.timestamp) }
+        return t
+    }
+}
+let trimmed = page.cropped(origin: SIMD2(900, 600), size: SIMD2(200, 150), longEdge: 2000, name: "T")
+let whole = page.cropped(origin: SIMD2(900, 600), size: SIMD2(200, 150), longEdge: 2000, name: "W", onlyInside: false)
+let parts = trimmed.events.compactMap { e -> RecordedStroke? in if case .stroke(let s) = e { return s } else { return nil } }
+require(parts.count == 1, "only the stroke that crosses the box is kept")
+let part = parts[0]
+require(part.samples.first!.position.x < -50 && part.samples.last!.position.x > 250 && part.samples.count < 60,
+        "the kept stretch spans the box and its margin, not the whole stroke")
+require(part.resume.map { $0.reservoir < 0.999 && $0.travel > 700 } == true,
+        "the stretch starts with the brush load and travel the stroke had there")
+require(whole.events.count == page.events.count, "the full option redraws every stroke whole")
+print(String(format: "Crop redraw: %.1f s of strokes trimmed vs %.1f s whole", strokeTime(trimmed), strokeTime(whole)))
 print("Stroke and tile checks passed")

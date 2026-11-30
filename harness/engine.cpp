@@ -490,7 +490,7 @@ void Engine::oilBrushLoad(const SplatDab& first, float load, int mode)
             float2 uv = (f2(float(x), float(y)) + 0.5f) / float(SPLAT_BRUSH_RES) * 2.0f - 1.0f;
             if (mode == SPLAT_EXCHANGE_INK) {
                 brushA.write(float4(0.0f), x, y);
-                brushInkA.write(toHalf(inkBrushLoadTexel(U.tool, 1.0f)), x, y);
+                brushInkA.write(toHalf(inkBrushLoadTexel(U.tool, first.reservoir)), x, y);
             } else {
                 brushA.write(oilBrushLoadTexel(uv, T, first.seed), x, y);
                 brushInkA.write(float4(0.0f), x, y);

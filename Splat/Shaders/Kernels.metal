@@ -447,7 +447,7 @@ kernel void k_oilBrushLoad(constant SplatUniforms& U                   [[buffer(
     if (U.flags == SPLAT_EXCHANGE_INK) {
         // Ink brush: no paint, its tip full of its own ink or water.
         brushOut.write(float4(0.0f), gid);
-        brushInkOut.write(splat::inkBrushLoadTexel(U.tool, 1.0f), gid);
+        brushInkOut.write(splat::inkBrushLoadTexel(U.tool, U.dab.reservoir), gid);
     } else {
         brushOut.write(splat::oilBrushLoadTexel(uv, U.tool, U.dab.seed), gid);
         brushInkOut.write(float4(0.0f), gid);

@@ -1,15 +1,18 @@
 // CropOverlayView.swift
 //
 // Bounding-box editing over the canvas: drag inside the box to move it,
-// drag a corner or edge handle to resize it. Crop / New / Cancel sit below
-// the box (inside it when there is no room). Works with finger or Pencil.
+// drag a corner or edge handle to resize it. Crop / New / Cancel and the
+// "only strokes in the box" switch sit below the box (inside it when there
+// is no room). Works with finger or Pencil.
 
 import UIKit
 
 final class CropOverlayView: UIView {
 
-    var onCrop: ((CGRect) -> Void)?
-    var onNew: ((CGRect) -> Void)?
+    /// The box in this view's coordinates, and whether to redraw only the
+    /// parts of strokes near it (faster) rather than every stroke whole.
+    var onCrop: ((CGRect, Bool) -> Void)?
+    var onNew: ((CGRect, Bool) -> Void)?
     var onCancel: (() -> Void)?
 
     /// The displayed canvas, in this view's coordinates; the box stays inside.
@@ -21,6 +24,7 @@ final class CropOverlayView: UIView {
     private let handles = (0..<8).map { _ in UIView(frame: .zero) }
     private let buttons: UIStackView
     private let sizeLabel = UILabel()
+    private let onlyInside = UISwitch()
 
     // Which edges a drag moves: (left, top, right, bottom); all = move.
     private var dragEdges: (Bool, Bool, Bool, Bool)?
@@ -41,7 +45,10 @@ final class CropOverlayView: UIView {
         let crop = UIButton(configuration: cropConfig)
         let new = UIButton(configuration: newConfig)
         let cancel = UIButton(configuration: cancelConfig)
-        buttons = UIStackView(arrangedSubviews: [cancel, crop, new])
+        let onlyLabel = UILabel()
+        onlyLabel.text = "Only strokes in the box"
+        onlyLabel.textColor = .white
+        buttons = UIStackView(arrangedSubviews: [cancel, crop, new, onlyInside, onlyLabel])
         super.init(frame: frame)
         backgroundColor = .clear
         for v in shades {
@@ -68,8 +75,12 @@ final class CropOverlayView: UIView {
         crop.addTarget(self, action: #selector(cropTapped), for: .touchUpInside)
         new.addTarget(self, action: #selector(newTapped), for: .touchUpInside)
         cancel.addTarget(self, action: #selector(cancelTapped), for: .touchUpInside)
+        // On: strokes are trimmed to the box (faster). Off: every stroke is
+        // redrawn whole, for paint or ink carried in from outside.
+        onlyInside.isOn = true
         buttons.axis = .horizontal
         buttons.spacing = 10
+        buttons.alignment = .center
         addSubview(buttons)
         isMultipleTouchEnabled = false
         layoutBox()
@@ -77,8 +88,8 @@ final class CropOverlayView: UIView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
-    @objc private func cropTapped() { onCrop?(cropRect) }
-    @objc private func newTapped() { onNew?(cropRect) }
+    @objc private func cropTapped() { onCrop?(cropRect, onlyInside.isOn) }
+    @objc private func newTapped() { onNew?(cropRect, onlyInside.isOn) }
     @objc private func cancelTapped() { onCancel?() }
 
     private func layoutBox() {
@@ -99,7 +110,7 @@ final class CropOverlayView: UIView {
         }
         sizeLabel.text = String(format: "%.0f × %.0f pt", r.width, r.height)
         sizeLabel.frame = CGRect(x: r.minX, y: r.minY - 22, width: 200, height: 18)
-        let size = CGSize(width: 260, height: 40)
+        let size = CGSize(width: 470, height: 40)
         let below = r.maxY + 12 + size.height <= b.maxY
         let y = below ? r.maxY + 12 : r.maxY - size.height - 12
         let x = min(max(r.midX - size.width / 2, b.minX + 8), b.maxX - size.width - 8)

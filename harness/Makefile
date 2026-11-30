@@ -26,8 +26,8 @@ $(BUILD):
 $(BUILD)/run: run.cpp engine.cpp engine.h $(SHADERS)/SplatCore.h $(SHADERS)/SplatCompat.h $(SHADERS)/SplatTypes.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) run.cpp engine.cpp -o $@
 
-$(BUILD)/strokegen: strokegen/main.swift ../Splat/Engine/StrokeEngine.swift | $(BUILD)
-	$(SWIFTC) -O ../Splat/Engine/StrokeEngine.swift strokegen/main.swift -o $@
+$(BUILD)/strokegen: strokegen/main.swift ../Splat/Engine/StrokeEngine.swift ../Splat/Engine/StrokeDocument.swift | $(BUILD)
+	$(SWIFTC) -O ../Splat/Engine/StrokeEngine.swift ../Splat/Engine/StrokeDocument.swift strokegen/main.swift -o $@
 
 check:
 	$(CXX) -std=c++17 -fsyntax-only -x c++ -D__METAL_VERSION__=300 -flax-vector-conversions=none \

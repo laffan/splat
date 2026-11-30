@@ -6,8 +6,13 @@
 //
 // Reference units: pixels at 264 ppi (the iPad Pro display), the density at
 // which the paint physics is tuned. A canvas renders a document at `scale`
-// canvas pixels per reference pixel; brush sizes, paper grain and ink flow
-// all scale with it (see SplatSurfaceParams.resScale).
+// canvas pixels per reference pixel: stroke positions and brush sizes.
+// Separately, `density` is the canvas's pixels per reference pixel of the
+// paper itself: paper grain, and everything physical (ink flow distances,
+// hair spacing, graphite tooth) follows it (SplatSurfaceParams.resScale).
+// A resize changes both together. A crop magnifies the strokes (scale)
+// but keeps the paper at the canvas's density, so the strokes are drawn
+// larger on the same paper rather than the paper being enlarged.
 
 import Foundation
 
@@ -39,6 +44,15 @@ public struct RecordedTool {
 public struct RecordedStroke {
     public var tool: RecordedTool
     public var samples: [StylusSample]
+    /// Set when the stroke is a part of a longer one: the brush starts
+    /// with the load and travel it had at the first sample.
+    public var resume: StrokeResume?
+
+    public init(tool: RecordedTool, samples: [StylusSample], resume: StrokeResume? = nil) {
+        self.tool = tool
+        self.samples = samples
+        self.resume = resume
+    }
 }
 
 public enum DocumentEvent {
@@ -64,8 +78,14 @@ public final class StrokeDocument {
     public var paperOrigin: SIMD2<Float>
     /// Paper at the start of the document (later changes are events).
     public var surface: Int
-    /// Canvas pixels per reference pixel when rendered.
-    public var scale: Float
+    /// Canvas pixels per reference pixel when rendered: stroke geometry.
+    public private(set) var scale: Float
+    /// Canvas pixels per reference pixel of paper: paper grain and the
+    /// physical scale of the paint. Equal to `scale` unless cropped.
+    public private(set) var density: Float
+    /// How much larger the strokes are drawn than on the paper they were
+    /// made on (1 except after a magnifying crop).
+    public var magnification: Float { scale / density }
     public var name: String
     /// Document time when it was last shown (a redraw catches up to it).
     public var elapsed: Double = 0
@@ -80,12 +100,20 @@ public final class StrokeDocument {
     private var openStroke: Int?
 
     public init(name: String, size: SIMD2<Float>, scale: Float, surface: Int,
-                paperOrigin: SIMD2<Float> = SIMD2<Float>(0, 0)) {
+                paperOrigin: SIMD2<Float> = SIMD2<Float>(0, 0), density: Float? = nil) {
         self.name = name
         self.size = size
         self.scale = scale
+        self.density = density ?? scale
         self.surface = surface
         self.paperOrigin = paperOrigin
+    }
+
+    /// Render at a new scale (Resize): the paper's density changes with it,
+    /// so the result looks the same, with more or fewer pixels.
+    public func setScale(_ s: Float) {
+        density *= s / scale
+        scale = s
     }
 
     /// Canvas size in pixels at the document's scale.
@@ -178,30 +206,83 @@ public final class StrokeDocument {
 
     /// A document showing only `rect` (reference pixels, in this document's
     /// frame) whose long edge is rendered at `longEdge` canvas pixels.
-    /// Strokes that cannot reach the region are left out.
+    /// The paper keeps the density it has on a canvas of `longEdge` pixels
+    /// for this whole document, so only the strokes are magnified.
+    ///
+    /// `onlyInside` (faster): each stroke keeps just the stretches that
+    /// pass near the region, resumed with the brush load and travel they
+    /// had there; strokes that never come near are left out. Paint or ink
+    /// carried in from far outside the region is then missing. Otherwise
+    /// every stroke is redrawn whole.
     public func cropped(origin: SIMD2<Float>, size cropSize: SIMD2<Float>, longEdge: Int,
-                        name: String) -> StrokeDocument {
+                        name: String, onlyInside: Bool = true) -> StrokeDocument {
         let s = Float(longEdge) / max(cropSize.x, cropSize.y)
+        let fullLong = Float(max(canvasSize.width, canvasSize.height))
         let doc = StrokeDocument(name: name, size: cropSize, scale: s, surface: surface,
-                                 paperOrigin: paperOrigin + origin)
-        let lo = origin, hi = origin + cropSize
+                                 paperOrigin: paperOrigin + origin,
+                                 density: density * Float(longEdge) / fullLong)
         for e in events {
             switch e {
-            case .stroke(var stroke):
-                // Margin: brush reach plus ink that can flow a little way.
-                let margin = stroke.tool.radius * 3 + 40
-                let inside = stroke.samples.contains { p in
-                    p.position.x > lo.x - margin && p.position.y > lo.y - margin &&
-                        p.position.x < hi.x + margin && p.position.y < hi.y + margin
+            case .stroke(let stroke):
+                let parts = onlyInside ? StrokeDocument.parts(of: stroke, near: origin, size: cropSize)
+                                       : [stroke]
+                for var part in parts {
+                    for i in part.samples.indices { part.samples[i].position -= origin }
+                    doc.append(.stroke(part), undoable: false)
                 }
-                guard inside else { continue }
-                for i in stroke.samples.indices { stroke.samples[i].position -= origin }
-                doc.append(.stroke(stroke), undoable: false)
             case .dry, .surface:
                 doc.append(e, undoable: false)
             }
         }
         doc.resetUndoToEnd()
         return doc
+    }
+
+    /// The stretches of `stroke` within reach of a region: runs of samples
+    /// inside it (plus a margin for the brush and a little ink flow), each
+    /// with one sample before and after so it enters and leaves along its
+    /// path. A stretch that does not start at the stroke's beginning resumes
+    /// with the brush load and travel the whole stroke had there.
+    static func parts(of stroke: RecordedStroke, near origin: SIMD2<Float>,
+                      size: SIMD2<Float>) -> [RecordedStroke] {
+        let margin = stroke.tool.radius * 3 + 40
+        let lo = origin - margin, hi = origin + size + margin
+        let samples = stroke.samples
+        func near(_ p: StylusSample) -> Bool {
+            p.position.x > lo.x && p.position.y > lo.y && p.position.x < hi.x && p.position.y < hi.y
+        }
+        var runs: [ClosedRange<Int>] = []
+        var start: Int?
+        for i in samples.indices {
+            if near(samples[i]) {
+                if start == nil { start = i }
+            } else if let s0 = start {
+                runs.append(s0...(i - 1))
+                start = nil
+            }
+        }
+        if let s0 = start { runs.append(s0...(samples.count - 1)) }
+        guard !runs.isEmpty else { return [] }
+        if runs.count == 1 && runs[0] == samples.indices.lowerBound...(samples.count - 1) { return [stroke] }
+
+        // Brush state along the stroke, from the same stroke engine the
+        // renderer uses (load drains with distance and, for ink, time).
+        let engine = StrokeEngine()
+        let config = BrushConfig(kind: stroke.tool.kind, radius: stroke.tool.radius,
+                                 load: stroke.tool.kind == .ink ? max(stroke.tool.load, stroke.tool.water) : stroke.tool.load,
+                                 seed: stroke.tool.seed, resume: stroke.resume)
+        var state: [StrokeResume] = []
+        engine.begin(samples[0], config: config)
+        state.append(StrokeResume(reservoir: engine.currentReservoir, travel: engine.currentTravel))
+        for p in samples.dropFirst() {
+            engine.add(p)
+            _ = engine.drainDabs()
+            state.append(StrokeResume(reservoir: engine.currentReservoir, travel: engine.currentTravel))
+        }
+        return runs.map { run in
+            let a = max(run.lowerBound - 1, 0), b = min(run.upperBound + 1, samples.count - 1)
+            return RecordedStroke(tool: stroke.tool, samples: Array(samples[a...b]),
+                                  resume: a == 0 ? stroke.resume : state[a])
+        }
     }
 }
