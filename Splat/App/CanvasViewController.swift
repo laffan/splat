@@ -512,8 +512,9 @@ final class CanvasViewController: UIViewController {
         updateToolPalette()
         guard let p = prefs[kind] else { return }
         // The settings sit under the selected tool's icon.
+        // (Take the options out first: they may sit above this tool's icon.)
+        toolOptions.removeFromSuperview()
         if let b = paletteButtons[kind], let at = toolColumn.arrangedSubviews.firstIndex(of: b) {
-            toolOptions.removeFromSuperview()
             toolColumn.insertArrangedSubview(toolOptions, at: at + 1)
         }
         let range = p.sizeRange
