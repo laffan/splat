@@ -67,7 +67,10 @@ open class UIView: UIResponder {
   public var topAnchor = NSLayoutYAxisAnchor(); public var bottomAnchor = NSLayoutYAxisAnchor(); public var centerYAnchor = NSLayoutYAxisAnchor()
   public var leadingAnchor = NSLayoutXAxisAnchor(); public var trailingAnchor = NSLayoutXAxisAnchor(); public var centerXAnchor = NSLayoutXAxisAnchor()
   public var widthAnchor = NSLayoutDimension(); public var heightAnchor = NSLayoutDimension()
-  public var safeAreaLayoutGuide = UILayoutGuide() }
+  public var safeAreaLayoutGuide = UILayoutGuide()
+  public struct LayoutRegion { public enum AdaptivityAxis { case horizontal, vertical }
+    public static func safeArea(cornerAdaptation: AdaptivityAxis? = nil) -> LayoutRegion { LayoutRegion() } }
+  public func layoutGuide(for region: LayoutRegion) -> UILayoutGuide { safeAreaLayoutGuide } }
 public struct UIControlEvent: OptionSet { public let rawValue: UInt; public init(rawValue: UInt) { self.rawValue = rawValue }
   public static let valueChanged = UIControlEvent(rawValue: 4096); public static let touchUpInside = UIControlEvent(rawValue: 64) }
 open class UIControl: UIView { public typealias Event = UIControlEvent; public var isEnabled = true

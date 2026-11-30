@@ -97,6 +97,8 @@ public final class StrokeEngine {
 
     private var lastMotionTime: Double = 0
     private var lastMotionPos = SIMD2<Float>(0, 0)
+    private var hasMoved = false
+    private var dabCount = 0
     private var strokeStart: Double = 0
     private var lastDabTime: Double = 0
     private var lastDabPos = SIMD2<Float>(0, 0)
@@ -152,9 +154,20 @@ public final class StrokeEngine {
         direction = SIMD2<Float>(1, 0)
         seed = config.seed
         travel = config.resume?.travel ?? 0
-        // The very first contact leaves a mark at once.
-        emitDab(at: s, pressure: smoothPressure, dt: 1.0 / 240.0, ds: spacing(for: smoothPressure))
+        hasMoved = false
+        dabCount = 0
+        // A pencil marks the paper at first contact. A brush waits until it
+        // moves or rests: its first dab would otherwise be a round bead at
+        // touchdown pressure, which reads as a dot before the stroke's
+        // pressure-shaped body. A tap still leaves a mark (see end()).
+        if config.kind == .pencil {
+            emitDab(at: s, pressure: smoothPressure, dt: 1.0 / 240.0, ds: spacing(for: smoothPressure))
+        }
     }
+
+    /// How long a brush that has not moved yet waits before ink pools under
+    /// it. Most strokes start moving within this time after touchdown.
+    static let touchdownGrace: Double = 0.12
 
     public func add(_ s: StylusSample) {
         guard isActive else { return }
@@ -167,6 +180,7 @@ public final class StrokeEngine {
         if simd_distance_f(lastMotionPos, s.position) >= 0.05 {
             lastMotionTime = s.timestamp
             lastMotionPos = s.position
+            hasMoved = true
         }
         points.append(s)
         if points.count > 4 { points.removeFirst(points.count - 4) }
@@ -185,7 +199,13 @@ public final class StrokeEngine {
         flushTail()
         // Carry is the distance from the last regularly spaced dab to lift.
         // Finish broad strokes at the actual tip using only that remainder.
-        if config.kind != .oil, let last = points.last {
+        if dabCount == 0, let last = points.last {
+            // A tap, or a brush lifted before it moved: one dab at the
+            // settled pressure, as much as first contact used to leave.
+            let elapsed = max(last.timestamp - lastDabTime, 1.0 / 240.0)
+            emitDab(at: last, pressure: smoothPressure, dt: Float(min(elapsed, 1.0 / 15.0)),
+                    ds: spacing(for: smoothPressure))
+        } else if config.kind != .oil, let last = points.last {
             let elapsed = max(last.timestamp - lastDabTime, 0)
             let held = config.kind == .ink && elapsed > 0 && last.timestamp - lastMotionTime >= 0.012
             if carry > 0.05 || held {
@@ -215,6 +235,9 @@ public final class StrokeEngine {
             return
         }
 
+        // Right after touchdown the brush is usually about to move. Pooling
+        // then would leave a bead where the stroke starts.
+        if !hasMoved && now - strokeStart < StrokeEngine.touchdownGrace { return }
         let idle = now - lastDabTime
         guard idle >= 1.0 / 240.0 else { return }
         var s = last
@@ -286,6 +309,9 @@ public final class StrokeEngine {
         let a = p1.position
         let b = p2.position
         let chord = simd_distance_f(a, b)
+        // Time the brush rested after touchdown without pooling deposits
+        // nothing when it starts to move.
+        if dabCount == 0 { lastDabTime = max(lastDabTime, p1.timestamp) }
         // Display ticks may already have accounted for time spent pooling
         // at p1. Resume from the last deposit when that happens.
         let startTime = max(p1.timestamp, lastDabTime)
@@ -407,6 +433,7 @@ public final class StrokeEngine {
                       strokeTime: Float(s.timestamp - strokeStart),
                       travel: travel)
         pending.append(dab)
+        dabCount += 1
         lastDabPos = s.position
         lastDabTime = s.timestamp
     }
