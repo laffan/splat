@@ -67,6 +67,7 @@
                             // lodged ink a drying edge left that water can still lift
 #define TEX_BRUSH_LEAD_IN  17  // sponge: rgb = density of the graphite it carries, a = graphite amount
 #define TEX_BRUSH_LEAD_OUT 18
+#define TEX_SOLUBLE     19  // r = share of the pencil laid here that water can dissolve (water-soluble leads)
 
 #define BUF_UNIFORMS    0
 #define BUF_DABS        1
@@ -144,7 +145,7 @@ typedef struct {
     float load;             // 0..1 ink / paint carried by the brush
     int   kind;             // SPLAT_TOOL_*
     float bristles;         // oil: number of bristles across the brush
-    float water;            // ink: 0 = straight ink .. 1 = very dilute wash
+    float water;            // ink: 0 = straight ink .. 1 = very dilute wash; pencil: 1 = water-soluble lead
     float presence;         // ink: 0 = smooth film .. 1 = strong hair marks
     float paintDensity;     // oil: 0 = soft paint that levels smooth .. 1 = stiff impasto
     float shape;            // sponge: outline, 0 = roughly round, 1 = roughly square, 2 = torn

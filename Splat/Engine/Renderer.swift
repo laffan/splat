@@ -31,6 +31,8 @@ struct ToolState {
     var paintDensity: Float = 0.5
     /// Sponge outline: 0 = roughly round, 1 = roughly square, 2 = torn.
     var shape: Float = 0
+    /// Pencil: a water-soluble lead, whose marks water dissolves.
+    var soluble = false
     /// Sponge: a pattern to keep (the seed of the stroke it came from);
     /// nil gives every press a new one.
     var keptSeed: Float?
@@ -55,7 +57,7 @@ struct ToolState {
         p.kind = Int32(kind.rawValue)
         // Bristle count follows the brush's size on the paper.
         p.bristles = max(16, min(canvasRadius / max(density, 0.05) * 0.5, 80))
-        p.water = kind == .ink ? water : 0
+        p.water = kind == .ink ? water : (kind == .pencil && soluble ? 1 : 0)
         p.presence = kind == .ink ? presence : 0
         p.paintDensity = paintDensity
         p.shape = kind == .sponge ? shape : 0
@@ -73,12 +75,13 @@ struct ToolState {
 
     var recorded: RecordedTool {
         RecordedTool(kind: kind, radius: radius, load: load, water: water, presence: presence,
-                     paintDensity: paintDensity, color: color, seed: seed, shape: shape)
+                     paintDensity: paintDensity, color: color, seed: seed, shape: shape,
+                     soluble: kind == .pencil && soluble)
     }
 
     init(kind: ToolKind, radius: Float, load: Float, water: Float = 0, presence: Float = 0.5,
          paintDensity: Float = 0.5, color: SIMD3<Float>, resScale: Float = 1, density: Float = 1,
-         seed: Float = 0.5, shape: Float = 0) {
+         seed: Float = 0.5, shape: Float = 0, soluble: Bool = false) {
         self.kind = kind
         self.radius = radius
         self.load = load
@@ -90,12 +93,13 @@ struct ToolState {
         self.density = density
         self.seed = seed
         self.shape = shape
+        self.soluble = soluble
     }
 
     init(_ r: RecordedTool, for doc: StrokeDocument) {
         self.init(kind: r.kind, radius: r.radius, load: r.load, water: r.water, presence: r.presence,
                   paintDensity: r.paintDensity, color: r.color, resScale: doc.scale, density: doc.density, seed: r.seed,
-                  shape: r.shape)
+                  shape: r.shape, soluble: r.soluble)
     }
 }
 
@@ -155,6 +159,9 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var replay: Replay?
     /// A document is being redrawn from its strokes; input is ignored.
     var isRedrawing: Bool { replay != nil }
+    /// A document has been handed to `load` and its canvas not made yet:
+    /// `document` and the canvas still show the one before.
+    var hasPendingLoad: Bool { edits.contains { if case .load = $0 { return true } else { return false } } }
     /// Redraw progress 0...1, then nil when it has finished (main thread).
     var onRedrawProgress: ((Double?) -> Void)?
     // View transform: zoom relative to fit; centre in canvas pixels.
@@ -195,6 +202,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var inkNext: MTLTexture!     // TEX_INK_NEXT, fine pass output
     private var stain: MTLTexture!
     private var lead: MTLTexture!        // pencil colour; a = liftable share of a drying ink edge
+    private var soluble: MTLTexture!     // share of the pencil laid that water can dissolve
     private(set) var display: MTLTexture!
     private var exportImage: MTLTexture?
     private var exportList: MTLBuffer?
@@ -270,6 +278,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         case undo
         case load(StrokeDocument)
         case export(transparent: Bool, completion: (Data?) -> Void)
+        case thumbnail(maxSide: Int, completion: (Data?, Int, Int) -> Void)
     }
     private var edits: [Edit] = [.surface(.flat), .clear]
     private var needsFullComposite = true
@@ -377,7 +386,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         canvasHeight = h
         // Release the previous canvas first (frames in flight keep their own references).
         paper = nil; base = nil; surf = nil; oil = nil; ink = nil; inkNext = nil
-        stain = nil; lead = nil; display = nil; exportImage = nil; exportList = nil
+        stain = nil; lead = nil; soluble = nil; display = nil; exportImage = nil; exportList = nil
         fineListBuffers = []; coarseListBuffers = []; tileDtBuffers = []; tileDtWritten = []
         compositeListBuffers = []; wetFlagBuffers = []; coarseFlagBuffers = []
         paper = makeTexture(.rgba16Float, w, h)
@@ -389,6 +398,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         inkNext = makeTexture(.rgba16Float, w, h)
         stain = makeTexture(.rgba16Float, w, h)
         lead = makeTexture(.rgba16Float, w, h)
+        soluble = makeTexture(.r16Float, w, h)
         display = makeTexture(.rgba8Unorm, w, h)
         let br = Int(SPLAT_BRUSH_RES)
         brushA = makeTexture(.rgba32Float, br, br)
@@ -462,6 +472,14 @@ final class Renderer: NSObject, MTKViewDelegate {
         enqueue(.export(transparent: transparent, completion: completion))
     }
 
+    /// A small picture of the canvas as it is shown, at most `maxSide`
+    /// pixels on its long edge: BGRA bytes (sRGB, opaque), its width and
+    /// height. A stroke in progress carries on. `completion` runs on the
+    /// main queue.
+    func thumbnail(maxSide: Int, completion: @escaping (Data?, Int, Int) -> Void) {
+        edits.append(.thumbnail(maxSide: maxSide, completion: completion))
+    }
+
     /// How long a typical ink stroke stays wet, in seconds (nil: the
     /// paper's natural drying). Applies from now on, and in replays.
     func setDryTime(_ seconds: Float?) {
@@ -508,8 +526,9 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// Bytes of GPU memory a canvas of this size needs (textures only;
     /// undo grows with the area each saved edit touches).
     static func canvasBytes(width: Int, height: Int) -> Int {
-        // 8 RGBA16F layers + RGBA8 display + coarse fields (4 x 8 bytes per 16 px).
-        width * height * (8 * 8 + 4 + 2)
+        // 8 RGBA16F layers + R16F soluble pencil + RGBA8 display + coarse
+        // fields (4 x 8 bytes per 16 px).
+        width * height * (8 * 8 + 2 + 4 + 2)
     }
 
     var canvasBytes: Int { canvasWidth > 0 ? Renderer.canvasBytes(width: canvasWidth, height: canvasHeight) : 0 }
@@ -877,6 +896,10 @@ final class Renderer: NSObject, MTKViewDelegate {
                 startReplay(doc)
             case .export(let transparent, let completion):
                 encodeExport(cb, compute: &compute, transparent: transparent, completion: completion)
+            case .thumbnail(let maxSide, let completion):
+                compute?.endEncoding()
+                compute = nil
+                encodeThumbnail(cb, maxSide: maxSide, completion: completion)
             case .dry:
                 // Dry writes only possible wet oil/ink. Snapshot and bake the
                 // same domain; fibre moisture lives on the coarse grid.
@@ -1087,6 +1110,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         enc.setTexture(inkNext, index: Int(TEX_INK_NEXT))
         enc.setTexture(stain, index: Int(TEX_STAIN))
         enc.setTexture(lead, index: Int(TEX_LEAD))
+        enc.setTexture(soluble, index: Int(TEX_SOLUBLE))
         dispatchRect(enc, "k_canvasClear", width: canvasWidth, height: canvasHeight)
         encodeCoarseClear(enc)
     }
@@ -1263,6 +1287,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             enc.setTexture(oil, index: Int(TEX_OIL))
             enc.setTexture(surf, index: Int(TEX_SURF))
             enc.setTexture(lead, index: Int(TEX_LEAD))
+            enc.setTexture(soluble, index: Int(TEX_SOLUBLE))
         }
 
         var dabs: [SplatDab] = []
@@ -1345,6 +1370,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             enc.setTexture(stain, index: Int(TEX_STAIN))
             enc.setTexture(cPaper, index: Int(TEX_CPAPER))
             enc.setTexture(lead, index: Int(TEX_LEAD))
+            enc.setTexture(soluble, index: Int(TEX_SOLUBLE))
             dispatchTiles(enc, "k_inkFine", count: plan.fine.count)
             dispatchTiles(enc, "k_inkCopy", count: plan.fine.count)
         }
@@ -1440,11 +1466,54 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
     }
 
+    // MARK: - Thumbnail
+
+    private func encodeThumbnail(_ cb: MTLCommandBuffer, maxSide: Int,
+                                 completion: @escaping (Data?, Int, Int) -> Void) {
+        let w = canvasWidth, h = canvasHeight
+        let s = min(Float(maxSide) / Float(max(w, h, 1)), 1)
+        let tw = max(1, Int(Float(w) * s)), th = max(1, Int(Float(h) * s))
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: tw, height: th, mipmapped: false)
+        d.usage = [.renderTarget, .shaderRead]
+        d.storageMode = .private
+        let rowBytes = tw * 4
+        guard w > 0, let pipe = displayPipeline, let target = device.makeTexture(descriptor: d),
+              let pixels = device.makeBuffer(length: rowBytes * th, options: .storageModeShared) else {
+            DispatchQueue.main.async { completion(nil, 0, 0) }
+            return
+        }
+        let rpd = MTLRenderPassDescriptor()
+        rpd.colorAttachments[0].texture = target
+        rpd.colorAttachments[0].loadAction = .dontCare
+        rpd.colorAttachments[0].storeAction = .store
+        guard let re = cb.makeRenderCommandEncoder(descriptor: rpd) else {
+            DispatchQueue.main.async { completion(nil, 0, 0) }
+            return
+        }
+        // Exactly the canvas: pixel centres map inside it at this scale.
+        var du = SplatDisplayUniforms(canvasSize: SIMD2<Float>(Float(w), Float(h)), offset: SIMD2<Float>(0, 0),
+                                      scale: Float(tw) / Float(w), pad0: 0, pad1: 0, pad2: 0)
+        re.setRenderPipelineState(pipe)
+        re.setFragmentBytes(&du, length: MemoryLayout<SplatDisplayUniforms>.stride, index: 0)
+        re.setFragmentTexture(display, index: 0)
+        re.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        re.endEncoding()
+        let blit = cb.makeBlitCommandEncoder()!
+        blit.copy(from: target, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                  sourceSize: MTLSize(width: tw, height: th, depth: 1), to: pixels, destinationOffset: 0,
+                  destinationBytesPerRow: rowBytes, destinationBytesPerImage: rowBytes * th)
+        blit.endEncoding()
+        cb.addCompletedHandler { _ in
+            let data = Data(bytes: pixels.contents(), count: rowBytes * th)
+            DispatchQueue.main.async { completion(data, tw, th) }
+        }
+    }
+
     // MARK: - Undo
 
     // Bytes per pixel and order match the private canvas textures above.
     private var undoLayers: [(texture: MTLTexture, bytes: Int)] {
-        [(base, 8), (surf, 8), (oil, 8), (ink, 8), (stain, 8), (lead, 8)]
+        [(base, 8), (surf, 8), (oil, 8), (ink, 8), (stain, 8), (lead, 8), (soluble, 2)]
     }
 
     private func markBlocks(for tiles: [Int]) {

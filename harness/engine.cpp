@@ -63,7 +63,7 @@ void Engine::init(int width, int height, int surfaceKind, float pxPerMM, float r
     float3 L = normalize(f3(-0.45f, -0.55f, 0.70f));
     U.light = f4(L, 0.0f);
     U.tool.paintDensity = 0.5f;
-    for (Tex4* t : {&paper, &base, &surf, &oil, &ink, &inkNext, &stain, &lead}) t->init(W, H);
+    for (Tex4* t : {&paper, &base, &surf, &oil, &ink, &inkNext, &stain, &lead, &soluble}) t->init(W, H);
     for (Tex4* t : {&cWater, &cPaper, &cField, &cFieldNext}) t->init(CW, CH);
     for (Tex4* t : {&brushA, &brushB, &brushInkA, &brushInkB, &brushLeadA, &brushLeadB}) t->init(SPLAT_BRUSH_RES, SPLAT_BRUSH_RES);
     int n = TX * TY;
@@ -80,7 +80,7 @@ void Engine::init(int width, int height, int surfaceKind, float pxPerMM, float r
 void Engine::canvasClear()
 {
     float4 z = float4(0.0f);
-    for (Tex4* t : {&surf, &oil, &ink, &inkNext, &stain, &lead}) std::fill(t->d.begin(), t->d.end(), z);
+    for (Tex4* t : {&surf, &oil, &ink, &inkNext, &stain, &lead, &soluble}) std::fill(t->d.begin(), t->d.end(), z);
     std::fill(base.d.begin(), base.d.end(), float4(1.0f));
     for (Tex4* t : {&cWater, &cField, &cFieldNext}) std::fill(t->d.begin(), t->d.end(), z);
     std::fill(tileState.begin(), tileState.end(), 0);
@@ -167,8 +167,12 @@ void Engine::pencil(const std::vector<SplatDab>& dabs)
             float2 gb = pencilAccumulate(sf.x, sf.y, kSum, bSum);
             surf.write(toHalf(f4(gb.x, gb.y, sf.z, sf.w)), xx, y);
             float added = gb.x - max(sf.x, 0.0f);
-            if (added > 0.0f)
+            if (added > 0.0f) {
                 lead.write(toHalf(f4(leadMix(lead.read(xx, y).xyz, sf.x, leadDensity(U.tool.color.xyz), added), 0.0f)), xx, y);
+                float old = soluble.read(xx, y).x;
+                float mixed = solubleMix(old, sf.x, added, U.tool.water > 0.5f ? 1.0f : 0.0f);
+                if (mixed != old) soluble.write(toHalf(float4(mixed)), xx, y);
+            }
         }
     }
 }
@@ -315,6 +319,20 @@ void Engine::inkFine(const std::vector<int>& tiles, std::vector<uint8_t>& flags)
                 float4 ld = h > 0.0f ? lead.read(x, y) : float4(0.0f);
                 InkLocalOut o = inkLocal(h, pig, st.xyz, ld.w, shallow, me.grain, me.pore, me.m, sizing, S, me.dt);
                 float4 ol = oil.read(x, y);
+                float4 sf = surf.read(x, y);
+                if (o.h > INK_HWET && sf.x > 0.0f) {
+                    float share = soluble.read(x, y).x;
+                    if (share > 0.0f) {
+                        float3 colour = h > 0.0f ? ld.xyz : lead.read(x, y).xyz;
+                        SolubleOut so = pencilDissolve(sf.x, share, colour, o.h, paintCoverAt(sf, ol), me.dt);
+                        if (so.g != sf.x) {
+                            o.p += so.pigment;
+                            sf.x = so.g;
+                            surf.write(toHalf(sf), x, y);
+                            soluble.write(toHalf(float4(so.share)), x, y);
+                        }
+                    }
+                }
                 if (ol.w > 0.0f && o.h > 0.0f) {
                     InkIntoPaint ip = inkIntoPaint(ol.xyz, ol.w, o.p, me.dt);
                     o.p = ip.p;
@@ -332,7 +350,6 @@ void Engine::inkFine(const std::vector<int>& tiles, std::vector<uint8_t>& flags)
                 bool stirred = inkStirred(me, l, r, up, dn, S) || inkUnlevel(me, l, r, up, dn);
                 if (carried || advanced || stirred) bits |= SPLAT_TILE_FLOWING;
                 if (me.h > 0.0f || moved > 0.0f) bits |= SPLAT_TILE_CHANGED;
-                float4 sf = surf.read(x, y);
                 reduced[i] = f4(o.h, o.h > 0.0f ? 1.0f : 0.0f, o.absorbed, ol.w + sf.z);
             }
         }

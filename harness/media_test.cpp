@@ -792,6 +792,66 @@ void resolutionMatch()
 
 } // namespace
 
+
+// Water-soluble pencil: a clean water brush across hatching dissolves a
+// soluble lead's marks into the water, where they dry as a wash; an
+// ordinary lead's marks stay as they were.
+void solublePencil()
+{
+    double kept[2], washed[2];
+    for (int soluble = 0; soluble < 2; ++soluble) {
+        Engine e;
+        e.init(100, 64, SPLAT_SURFACE_WATERCOLOR, 264.0f / 25.4f);
+        e.U.tool.kind = SPLAT_TOOL_PENCIL;
+        e.U.tool.radius = 3;
+        e.U.tool.load = 1;
+        e.U.tool.water = float(soluble);
+        e.U.tool.color = {.6f, .04f, .03f, 1};
+        for (float x = 14; x <= 86; x += 8) {
+            std::vector<SplatDab> line;
+            for (float y = 8; y <= 56; y += 2) {
+                auto d = contact(x, y, .8f);
+                d.dir = {0, 1};
+                d.ds = 2;
+                d.dt = 1.0f / 240;
+                line.push_back(d);
+            }
+            e.pencil(line);
+        }
+        double g0 = 0;
+        for (auto& v : e.surf.d) g0 += v.x;
+        e.U.tool.kind = SPLAT_TOOL_INK;
+        e.U.tool.load = 0;
+        e.U.tool.water = 1;
+        e.U.tool.radius = 10;
+        e.U.tool.color = {.005f, .005f, .006f, 1};
+        std::vector<SplatDab> across;
+        for (float x = 4; x <= 96; x += 3) {
+            auto d = contact(x, 32, .75f);
+            d.ds = 3;
+            d.dt = 1.0f / 120;
+            d.speed = 360;
+            across.push_back(d);
+        }
+        e.oilBrushLoad(across[0], 0, SPLAT_EXCHANGE_INK);
+        e.beginInkStroke(.1);
+        for (auto& d : across) {
+            e.inkDeposit({d}, .1);
+            e.brushDab(d, SPLAT_EXCHANGE_INK, .1);
+        }
+        for (int i = 0; i < 1800 && e.inkActive(); ++i) e.inkSimStep(1.0f / 60);
+        double g1 = 0, stainG = 0;
+        for (size_t i = 0; i < e.surf.d.size(); ++i) { g1 += e.surf.d[i].x; stainG += e.stain.d[i].y; }
+        kept[soluble] = g1 / std::max(g0, 1e-9);
+        washed[soluble] = stainG;
+    }
+    std::printf("water over hatching: pencil kept %.0f%% ordinary, %.0f%% soluble; dried wash (green density) %.1f, %.1f\n",
+                kept[0] * 100, kept[1] * 100, washed[0], washed[1]);
+    check(kept[0] > .999, "water leaves an ordinary pencil's marks alone");
+    check(kept[1] < .85, "water dissolves a soluble pencil's marks under it");
+    check(washed[1] > washed[0] + 20, "a soluble pencil's colour dries in the water as a wash");
+}
+
 int main()
 {
     auto light = pencilLine(.2f), medium = pencilLine(.50f), heavy = pencilLine(1.0f);
@@ -829,6 +889,7 @@ int main()
     paperSwitch();
     transparentExport();
     pencilColour();
+    solublePencil();
     double smooth = hairLines(0, .3f), marked = hairLines(1, .3f), washed = hairLines(1, 1);
     std::printf("hair lines across the stroke: presence 0 %.4f, presence 1 %.4f, presence 1 in a wash %.4f\n",
                 smooth, marked, washed);

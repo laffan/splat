@@ -32,7 +32,7 @@ struct Engine {
     int CW = 0, CH = 0;         // coarse ink grid
     int TX = 0, TY = 0;         // 16 px tiles
     SplatUniforms U{};          // canvas-wide fields kept here
-    Tex4 paper, base, surf, oil, ink, inkNext, stain, lead;
+    Tex4 paper, base, surf, oil, ink, inkNext, stain, lead, soluble;
     Tex4 cWater, cPaper, cField, cFieldNext;
     Tex4 brushA, brushB, brushInkA, brushInkB, brushLeadA, brushLeadB;
     uint32_t frameSeed = 1;

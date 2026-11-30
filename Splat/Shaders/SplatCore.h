@@ -1480,6 +1480,52 @@ SPL_INLINE PencilOut pencilDab(float2 x, SplatDab d, SplatToolParams T, float pa
     return o;
 }
 
+// Water-soluble leads (watercolour pencils, water-soluble graphite). The
+// marks are laid like any pencil; TEX_SOLUBLE keeps the share of the laid
+// amount that water can still take up. Water standing on the marks, from a
+// wet brush, a wash flowing in or wet paper drawn into, dissolves that
+// share into the film, where it flows, mixes and dries like ink. Part of
+// the binder stays put, so a firm line still shows faintly under a wash.
+SPL_CONSTANT float SOLUBLE_SHARE  = 0.94f;  // share of a soluble lead's mark water can take up
+SPL_CONSTANT float SOLUBLE_RATE   = 3.0f;   // 1 / s under standing water
+SPL_CONSTANT float SOLUBLE_DEEPEN = 1.3f;   // ink density per unit of lead amount, per unit of its density
+
+// Share after `added` of a lead (soluble or not) joins `before` of share `old`.
+SPL_INLINE float solubleMix(float old, float before, float added, float soluble)
+{
+    float total = max(before, 0.0f) + max(added, 0.0f);
+    if (total <= 1e-6f) return 0.0f;
+    return (saturate(old) * max(before, 0.0f) + soluble * SOLUBLE_SHARE * max(added, 0.0f)) / total;
+}
+
+struct SolubleOut {
+    float  g;        // pencil amount left
+    float  share;    // its soluble share
+    float3 pigment;  // ink pigment (optical density) put into the film
+};
+
+// Water of depth h over pencil amount g of colour density `lead`, of which
+// `share` is soluble, for dt seconds. Paint over the marks keeps water off.
+SPL_INLINE SolubleOut pencilDissolve(float g, float share, float3 lead, float h, float paintCover, float dt)
+{
+    SolubleOut o;
+    o.g = g;
+    o.share = share;
+    o.pigment = float3(0.0f);
+    float soluble = max(g, 0.0f) * saturate(share);
+    if (soluble <= 0.0f || h <= INK_HWET) return o;
+    float wet = smoothstep(INK_HWET, INK_STAND_LO, h);
+    float a = soluble * (1.0f - exp(-SOLUBLE_RATE * wet * (1.0f - paintCover) * max(dt, 0.0f)));
+    if (a <= 0.0f) return o;
+    o.g = max(g - a, 0.0f);
+    o.share = o.g > 1e-5f ? saturate((soluble - a) / o.g) : 0.0f;
+    // The lead taken up goes into the water as ink of the lead's own
+    // colour. Spread over the paper between the marks a firm hatching
+    // reads about as strong as it did dry; where it pools it is deeper.
+    o.pigment = min(max(lead, float3(0.0f)), float3(4.0f)) * (a * SOLUBLE_DEEPEN);
+    return o;
+}
+
 // ---------------------------------------------------------------------------
 // Oil / heavy-body acrylic
 // ---------------------------------------------------------------------------

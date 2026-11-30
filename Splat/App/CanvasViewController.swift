@@ -1,12 +1,15 @@
 // CanvasViewController.swift
 //
 // Full-screen canvas with a control panel on top:
-//   Canvas ▾ (tabs: background, scale), Replay ▾ (resize, crop), redraw
-//   progress  ·  undo, dry time, dry, clear (centre)  ·  documents ▾, export
+//   Documents ▾ (saved drawings), Export, open/redraw progress  ·  undo,
+//   clear (centre)  ·  Canvas ▾ (tabs: background, scale), Replay ▾
+//   (resize, crop)
 // and a sidebar on the left edge: one icon per tool, the selected tool's
-// settings under it (hold one and slide up or down to change it), and
-// below the tools the saved presets (+ saves the current tool).
+// settings under it (hold one and slide up or down to change it; the ink
+// brush's include the dry time and Dry), the colour, and below it the
+// saved presets (+ saves the current tool).
 // Two fingers zoom and pan the view; a two-finger tap undoes.
+// Drawings save themselves a moment after each change (DocumentLibrary).
 
 import MetalKit
 import UIKit
@@ -26,6 +29,8 @@ final class CanvasViewController: UIViewController {
         var shape: Float = 0
         /// Sponge: the pattern kept from one press to the next, or nil.
         var keptSeed: Float?
+        /// Pencil: a water-soluble lead.
+        var soluble = false
         var color: UIColor
         var sizeRange: ClosedRange<Float>
     }
@@ -39,10 +44,10 @@ final class CanvasViewController: UIViewController {
 
     private static let toolNames: [ToolKind: String] = [.ink: "Ink brush", .pencil: "Pencil 4B", .oil: "Oil",
                                                         .sponge: "Sponge"]
-    private static let toolCaptions: [ToolKind: String] = [.ink: "Ink", .pencil: "Pencil", .oil: "Oil",
-                                                           .sponge: "Sponge"]
+    /// The tools, top to bottom in the sidebar.
+    private static let toolOrder: [ToolKind] = [.pencil, .ink, .oil, .sponge]
     private static let toolSymbols: [ToolKind: String] = [
-        .ink: "paintbrush.pointed.fill", .pencil: "pencil", .oil: "paintbrush.fill", .sponge: "humidity.fill",
+        .ink: "paintbrush.pointed.fill", .pencil: "pencil", .oil: "paintbrush.fill",
     ]
     /// The brush palette's buttons, one per tool.
     private var paletteButtons: [ToolKind: UIButton] = [:]
@@ -59,16 +64,19 @@ final class CanvasViewController: UIViewController {
     // Sponge: its outline, and whether each press keeps the same pattern.
     private let shapeButton = UIButton(type: .system)
     private let keepPatternButton = UIButton(type: .system)
+    // Pencil: a water-soluble lead.
+    private let solubleButton = UIButton(type: .system)
+    // Ink: how long a typical stroke stays wet, and Dry (everything, now).
+    private let dryTimeScrub = ScrubControl(title: "Dry time")
+    private let dryButton = UIButton(type: .system)
+    private static let dryTimeRange: ClosedRange<Float> = 1...120
+    // The colour, between the tools and the presets.
     private let colorWell = UIColorWell()
     private let toolOptions = UIStackView()
     private let toolColumn = UIStackView()
     // Presets: saved tools, below the tools.
     private var presets: [ToolPreset] = []
     private let presetColumn = UIStackView()
-    // Dry time: how long a typical ink stroke stays wet.
-    private let dryTimeLabel = UILabel()
-    private let dryTimeSlider = UISlider()
-    private static let dryTimeRange: ClosedRange<Float> = 1...120
     private var exportButton = UIButton()
     private let errorLabel = UILabel()
 
@@ -77,12 +85,20 @@ final class CanvasViewController: UIViewController {
     private let scaleControl = UISegmentedControl(items: ["1×", "1.5×", "2×", "2.5×", "3×", "4×"])
     private let canvasLabel = UILabel()
     private let progressLabel = UILabel()
+    private let progressBar = UIProgressView(progressViewStyle: .default)
     private var editButtons: [UIButton] = []
     private var undoButton: UIButton?
     private var replayButton = UIButton()
     private var docsButton = UIButton()
-    private var documents: [StrokeDocument] = []
     private var replayCropOverlay: ReplayCropOverlayView?
+    // Saved drawings. Each is saved a moment after it changes; `savedAt`
+    // is the edit time last written for each.
+    private let library = DocumentLibrary()
+    private var savedAt: [UUID: Date] = [:]
+    private var autosaveTimer: Timer?
+    private weak var documentList: DocumentListViewController?
+    /// A document is being read from disk.
+    private var opening = false
 
     private var currentTool: ToolKind = .ink
     private var currentSurface: SurfaceKind = .flat
@@ -125,7 +141,6 @@ final class CanvasViewController: UIViewController {
         cv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         view.addSubview(cv)
         canvasView = cv
-        documents = [r.document]
         r.onRedrawProgress = { [weak self] p in self?.redrawProgress(p) }
 
         // Fingers navigate (the Pencil draws).
@@ -147,6 +162,18 @@ final class CanvasViewController: UIViewController {
         buildPanel()
         selectTool(.ink)
         if let e = r.setupError { showError(e) }
+
+        // Carry on with the drawing edited last; a first launch starts a new one.
+        if let last = library.entries.first {
+            openDocument(last.id)
+        } else {
+            r.document.name = library.nextName()
+        }
+        autosaveTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.autosave() }
+        let center = NotificationCenter.default
+        for name in [UIApplication.willResignActiveNotification, UIApplication.didEnterBackgroundNotification] {
+            center.addObserver(self, selector: #selector(appWillPause), name: name, object: nil)
+        }
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -196,40 +223,32 @@ final class CanvasViewController: UIViewController {
             },
         ])
         progressLabel.font = .monospacedDigitSystemFont(ofSize: 15, weight: .regular)
+        // Opening a drawing (reading it, then redrawing its strokes).
+        progressBar.isHidden = true
+        preferWidth(progressBar, 120, minimum: 60)
+        let progress = UIStackView(arrangedSubviews: [progressLabel, progressBar])
+        progress.axis = .vertical
+        progress.spacing = 3
+        progress.alignment = .leading
 
-        let leftGroup = UIStackView(arrangedSubviews: [canvasButton, replayButton, progressLabel])
+        // Documents: the saved drawings, a new one.
+        docsButton = makeDropdown("Documents")
+        docsButton.addTarget(self, action: #selector(documentsTapped), for: .touchUpInside)
+        exportButton = makeButton("Export", #selector(exportTapped))
+        let leftGroup = UIStackView(arrangedSubviews: [docsButton, exportButton, progress])
         leftGroup.axis = .horizontal
-        leftGroup.spacing = 10
+        leftGroup.spacing = 8
         leftGroup.alignment = .center
-        leftGroup.setCustomSpacing(16, after: replayButton)
-
-        // Dry time: how long a typical ink stroke stays wet (1 s to 2 min,
-        // on a log scale). Dry dries everything now, paint included.
-        dryTimeLabel.font = .monospacedDigitSystemFont(ofSize: 15, weight: .regular)
-        dryTimeLabel.setContentHuggingPriority(.required, for: .horizontal)
-        dryTimeLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 112).isActive = true
-        dryTimeSlider.minimumValue = 0
-        dryTimeSlider.maximumValue = 1
-        dryTimeSlider.addTarget(self, action: #selector(dryTimeMoved), for: .valueChanged)
-        dryTimeSlider.addTarget(self, action: #selector(dryTimeChanged), for: [.touchUpInside, .touchUpOutside, .touchCancel])
-        dryTimeSlider.accessibilityLabel = "Dry time"
-        preferWidth(dryTimeSlider, 140, minimum: 80)
+        leftGroup.setCustomSpacing(16, after: exportButton)
 
         let undo = makeButton("Undo", #selector(undoTapped))
-        let dry = makeButton("Dry", #selector(dryTapped))
-        dry.accessibilityHint = "Dries all ink and paint now."
         let clear = makeButton("Clear", #selector(clearTapped))
-        let centerGroup = UIStackView(arrangedSubviews: [undo, dryTimeLabel, dryTimeSlider, dry, clear])
+        let centerGroup = UIStackView(arrangedSubviews: [undo, clear])
         centerGroup.axis = .horizontal
-        centerGroup.spacing = 8
+        centerGroup.spacing = 16
         centerGroup.alignment = .center
-        centerGroup.setCustomSpacing(16, after: undo)
-        centerGroup.setCustomSpacing(16, after: dry)
 
-        docsButton = makeDropdown("Documents")
-        docsButton.showsMenuAsPrimaryAction = true
-        exportButton = makeButton("Export", #selector(exportTapped))
-        let rightGroup = UIStackView(arrangedSubviews: [docsButton, exportButton])
+        let rightGroup = UIStackView(arrangedSubviews: [canvasButton, replayButton])
         rightGroup.axis = .horizontal
         rightGroup.spacing = 8
         rightGroup.alignment = .center
@@ -260,7 +279,7 @@ final class CanvasViewController: UIViewController {
         ]
         NSLayoutConstraint.activate(rowConstraints)
         undoButton = undo
-        editButtons = [undo, dry, clear, replayButton, docsButton, exportButton]
+        editButtons = [undo, dryButton, clear, replayButton, docsButton, exportButton]
 
         let stack = UIStackView(arrangedSubviews: [topRow])
         stack.axis = .vertical
@@ -307,25 +326,20 @@ final class CanvasViewController: UIViewController {
         toolColumn.spacing = 6
         toolColumn.alignment = .center
         toolColumn.translatesAutoresizingMaskIntoConstraints = false
-        for kind in ToolKind.allCases {
+        // Icons only; the name is the button's accessibility label.
+        for kind in Self.toolOrder {
             var config = UIButton.Configuration.plain()
-            config.image = UIImage(systemName: Self.toolSymbols[kind] ?? "circle")
+            config.image = kind == .sponge ? SidebarIcons.sponge() : UIImage(systemName: Self.toolSymbols[kind] ?? "circle")
             config.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 22, weight: .regular)
-            config.title = Self.toolCaptions[kind]
-            config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { a in
-                var a = a
-                a.font = UIFont.preferredFont(forTextStyle: .caption2)
-                return a
-            }
-            config.imagePlacement = .top
-            config.imagePadding = 4
             config.cornerStyle = .medium
             config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 2, bottom: 6, trailing: 2)
             let b = UIButton(configuration: config)
             b.accessibilityLabel = Self.toolNames[kind]
+            b.largeContentTitle = Self.toolNames[kind]
+            b.showsLargeContentViewer = true
             b.addAction(UIAction { [weak self] _ in self?.selectTool(kind) }, for: .touchUpInside)
-            b.widthAnchor.constraint(equalToConstant: 60).isActive = true
-            b.heightAnchor.constraint(equalToConstant: 60).isActive = true
+            b.widthAnchor.constraint(equalToConstant: 56).isActive = true
+            b.heightAnchor.constraint(equalToConstant: 50).isActive = true
             toolColumn.addArrangedSubview(b)
             paletteButtons[kind] = b
         }
@@ -337,21 +351,45 @@ final class CanvasViewController: UIViewController {
         presenceScrub.addTarget(self, action: #selector(presenceChanged), for: .valueChanged)
         densityScrub.addTarget(self, action: #selector(densityChanged), for: .valueChanged)
         presenceScrub.accessibilityLabel = "Brush Presence"
-        // The system colour picker (grid, spectrum and RGB sliders).
-        colorWell.supportsAlpha = false
-        colorWell.title = "Colour"
-        colorWell.addTarget(self, action: #selector(colorChanged), for: .valueChanged)
+        // Dry time: how long a typical ink stroke stays wet (1 s to 2 min,
+        // on a log scale), set when the finger lifts. Dry dries everything
+        // now, paint included.
+        dryTimeScrub.format = { [weak self] v in self?.dryTimeText(self?.dryTime(forSlider: v) ?? 0) ?? "" }
+        dryTimeScrub.addTarget(self, action: #selector(dryTimeChanged), for: .editingDidEnd)
         buildSpongeOptions()
-        for v in [sizeScrub, loadScrub, waterScrub, presenceScrub, densityScrub, shapeButton, keepPatternButton] as [UIView] {
+        buildSmallButton(dryButton, title: "Dry", image: "sun.max.fill")
+        dryButton.accessibilityLabel = "Dry"
+        dryButton.accessibilityHint = "Dries all ink and paint now."
+        dryButton.addTarget(self, action: #selector(dryTapped), for: .touchUpInside)
+        buildSmallButton(solubleButton, title: "Soluble", image: nil)
+        solubleButton.accessibilityLabel = "Water soluble"
+        solubleButton.accessibilityHint = "Water dissolves the pencil's marks, like a watercolour pencil."
+        solubleButton.addAction(UIAction { [weak self] _ in self?.toggleSoluble() }, for: .touchUpInside)
+        for v in [sizeScrub, loadScrub, waterScrub, presenceScrub, densityScrub, shapeButton, keepPatternButton,
+                  solubleButton, dryTimeScrub, dryButton] as [UIView] {
             v.widthAnchor.constraint(equalToConstant: 68).isActive = true
             toolOptions.addArrangedSubview(v)
         }
-        toolOptions.addArrangedSubview(colorWell)
         toolOptions.axis = .vertical
         toolOptions.spacing = 2
         toolOptions.alignment = .center
         toolOptions.layoutMargins = UIEdgeInsets(top: 0, left: 0, bottom: 6, right: 0)
         toolOptions.isLayoutMarginsRelativeArrangement = true
+
+        // The colour, for every tool but the sponge: the system colour
+        // picker (grid, spectrum and RGB sliders).
+        colorWell.supportsAlpha = false
+        colorWell.title = "Colour"
+        colorWell.accessibilityLabel = "Colour"
+        colorWell.addTarget(self, action: #selector(colorChanged), for: .valueChanged)
+        colorWell.translatesAutoresizingMaskIntoConstraints = false
+        let colorPanel = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterial))
+        colorPanel.translatesAutoresizingMaskIntoConstraints = false
+        colorPanel.layer.cornerRadius = 14
+        colorPanel.layer.maskedCorners = [.layerMaxXMinYCorner, .layerMaxXMaxYCorner]
+        colorPanel.clipsToBounds = true
+        colorPanel.contentView.addSubview(colorWell)
+        view.addSubview(colorPanel)
 
         // Presets: + saves the current tool and its settings; tap one to use
         // it, hold it to delete it.
@@ -396,8 +434,15 @@ final class CanvasViewController: UIViewController {
             toolColumn.trailingAnchor.constraint(equalTo: palette.contentView.trailingAnchor, constant: -4),
             toolColumn.widthAnchor.constraint(equalToConstant: 72),
 
+            colorPanel.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            colorPanel.topAnchor.constraint(equalTo: palette.bottomAnchor, constant: 8),
+            colorPanel.widthAnchor.constraint(equalTo: palette.widthAnchor),
+            colorWell.centerXAnchor.constraint(equalTo: colorPanel.contentView.centerXAnchor),
+            colorWell.topAnchor.constraint(equalTo: colorPanel.contentView.topAnchor, constant: 8),
+            colorWell.bottomAnchor.constraint(equalTo: colorPanel.contentView.bottomAnchor, constant: -8),
+
             presetsPanel.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            presetsPanel.topAnchor.constraint(equalTo: palette.bottomAnchor, constant: 8),
+            presetsPanel.topAnchor.constraint(equalTo: colorPanel.bottomAnchor, constant: 8),
             presetsPanel.widthAnchor.constraint(equalTo: palette.widthAnchor),
             presetsPanel.bottomAnchor.constraint(lessThanOrEqualTo: g.bottomAnchor, constant: -12),
             presetStack.topAnchor.constraint(equalTo: presetsPanel.contentView.topAnchor, constant: 4),
@@ -419,24 +464,45 @@ final class CanvasViewController: UIViewController {
     /// keeps the pattern of the last press for every press after it. Each
     /// press otherwise forms a new sponge face and outline.
     private func buildSpongeOptions() {
-        for b in [shapeButton, keepPatternButton] {
-            var config = UIButton.Configuration.plain()
-            config.imagePlacement = .top
-            config.imagePadding = 2
-            config.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0)
-            config.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 15, weight: .regular)
-            config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { a in
-                var a = a
-                a.font = UIFont.preferredFont(forTextStyle: .caption2)
-                return a
-            }
-            config.titleAlignment = .center
-            b.configuration = config
-        }
+        for b in [shapeButton, keepPatternButton] { buildSmallButton(b, title: nil, image: nil) }
         shapeButton.showsMenuAsPrimaryAction = true
         shapeButton.accessibilityLabel = "Sponge Shape"
         keepPatternButton.accessibilityLabel = "Keep Pattern"
         keepPatternButton.addAction(UIAction { [weak self] _ in self?.toggleKeepPattern() }, for: .touchUpInside)
+    }
+
+    /// A settings button: a small icon over a caption.
+    private func buildSmallButton(_ b: UIButton, title: String?, image: String?) {
+        var config = UIButton.Configuration.plain()
+        config.imagePlacement = .top
+        config.imagePadding = 2
+        config.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0)
+        config.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 15, weight: .regular)
+        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { a in
+            var a = a
+            a.font = UIFont.preferredFont(forTextStyle: .caption2)
+            return a
+        }
+        config.titleAlignment = .center
+        config.title = title
+        config.image = image.flatMap { UIImage(systemName: $0) }
+        b.configuration = config
+    }
+
+    /// The pencil's water-soluble toggle: a drop, checked when on.
+    private func updateSolubleOption() {
+        let on = prefs[.pencil]?.soluble ?? false
+        solubleButton.configuration?.image = SidebarIcons.soluble(on: on)
+        solubleButton.configuration?.baseForegroundColor = on ? UIColor.tintColor : UIColor.secondaryLabel
+        solubleButton.accessibilityValue = on ? "On" : "Off"
+    }
+
+    private func toggleSoluble() {
+        guard var p = prefs[.pencil] else { return }
+        p.soluble.toggle()
+        prefs[.pencil] = p
+        updateSolubleOption()
+        pushTool()
     }
 
     private func updateSpongeOptions() {
@@ -483,7 +549,8 @@ final class CanvasViewController: UIViewController {
         let preset = ToolPreset(tool: currentTool.rawValue, radius: p.radius, load: p.load, water: p.water,
                                 presence: p.presence, paintDensity: p.paintDensity,
                                 color: ToolPreset.components(of: p.color),
-                                shape: sponge ? p.shape : nil, patternSeed: sponge ? p.keptSeed : nil)
+                                shape: sponge ? p.shape : nil, patternSeed: sponge ? p.keptSeed : nil,
+                                soluble: currentTool == .pencil ? p.soluble : nil)
         guard !presets.contains(preset) else { return }
         presets.append(preset)
         ToolPreset.save(presets)
@@ -502,6 +569,7 @@ final class CanvasViewController: UIViewController {
             p.shape = preset.shape ?? 0
             p.keptSeed = preset.patternSeed
         }
+        if kind == .pencil { p.soluble = preset.soluble ?? false }
         p.color = preset.uiColor
         prefs[kind] = p
         selectTool(kind)
@@ -633,7 +701,13 @@ final class CanvasViewController: UIViewController {
         shapeButton.isHidden = kind != .sponge
         keepPatternButton.isHidden = kind != .sponge
         updateSpongeOptions()
-        colorWell.isHidden = kind == .sponge
+        solubleButton.isHidden = kind != .pencil
+        updateSolubleOption()
+        dryTimeScrub.isHidden = kind != .ink
+        dryButton.isHidden = kind != .ink
+        // The sponge has no colour; the well stays in place, dimmed.
+        colorWell.isEnabled = kind != .sponge
+        colorWell.alpha = kind == .sponge ? 0.35 : 1
         pushTool()
     }
 
@@ -641,7 +715,8 @@ final class CanvasViewController: UIViewController {
         guard let p = prefs[currentTool] else { return }
         var t = ToolState(kind: currentTool, radius: p.radius, load: p.load, water: p.water,
                           presence: p.presence, paintDensity: p.paintDensity,
-                          color: Self.linear(p.color), shape: p.shape)
+                          color: Self.linear(p.color), shape: p.shape,
+                          soluble: currentTool == .pencil && p.soluble)
         t.keptSeed = currentTool == .sponge ? p.keptSeed : nil
         renderer?.tool = t
     }
@@ -756,26 +831,25 @@ final class CanvasViewController: UIViewController {
         return Float(log(Double(min(max(s, lo), hi) / lo)) / log(Double(hi / lo)))
     }
 
-    private static func dryTimeText(_ s: Float) -> String {
-        if s < 10 { return String(format: "Dry time %g s", (s * 2).rounded() / 2) }
-        if s < 60 { return String(format: "Dry time %.0f s", s) }
+    private func dryTimeText(_ s: Float) -> String {
+        if s < 10 { return String(format: "%g s", (s * 2).rounded() / 2) }
+        if s < 60 { return String(format: "%.0f s", s) }
         let whole = Int(s.rounded())
-        return String(format: "Dry time %d:%02d", whole / 60, whole % 60)
+        return String(format: "%d:%02d", whole / 60, whole % 60)
     }
 
     /// Shows the document's dry time (the paper's natural one until set).
     private func updateDryTimeControl() {
         let s = renderer?.document.currentDryTime ?? Renderer.naturalDryTime(paper: currentSurface.texture)
-        dryTimeSlider.value = sliderValue(forDryTime: s)
-        dryTimeLabel.text = Self.dryTimeText(s)
+        dryTimeScrub.value = sliderValue(forDryTime: s)
     }
 
-    @objc private func dryTimeMoved() {
-        dryTimeLabel.text = Self.dryTimeText(dryTime(forSlider: dryTimeSlider.value))
-    }
-
+    /// The new dry time applies once the finger lifts.
     @objc private func dryTimeChanged() {
-        renderer?.setDryTime(dryTime(forSlider: dryTimeSlider.value))
+        guard let r = renderer else { return }
+        let s = dryTime(forSlider: dryTimeScrub.value)
+        let now = r.document.currentDryTime ?? Renderer.naturalDryTime(paper: currentSurface.texture)
+        if abs(s - now) > 0.01 { r.setDryTime(s) }
         updateDryTimeControl()
     }
 
@@ -813,16 +887,7 @@ final class CanvasViewController: UIViewController {
         } else {
             scaleControl.selectedSegmentIndex = UISegmentedControl.noSegment
         }
-        // Documents menu: switching redraws the chosen one from its strokes.
-        let actions = documents.enumerated().map { i, d -> UIAction in
-            let c = d.canvasSize
-            return UIAction(title: "\(d.name) — \(c.width) × \(c.height)", state: d === doc ? .on : .off) { [weak self] _ in
-                guard let self = self, let r = self.renderer, d !== r.document else { return }
-                r.load(d)
-                self.afterLoad()
-            }
-        }
-        docsButton.menu = UIMenu(title: "Documents", children: actions)
+        documentList?.refresh()
     }
 
     private func afterLoad() {
@@ -833,23 +898,140 @@ final class CanvasViewController: UIViewController {
         updateDryTimeControl()
     }
 
+    /// Redraw progress from the renderer. While a drawing opens, reading
+    /// it is the first tenth of the bar and redrawing its strokes the rest.
     private func redrawProgress(_ p: Double?) {
+        showBusy(p.map { opening ? 0.1 + 0.9 * $0 : $0 }, opening ? "Opening" : "Redrawing")
+        if p == nil {
+            opening = false
+            updateCanvasControls()
+        }
+    }
+
+    private func showBusy(_ p: Double?, _ verb: String) {
         let busy = p != nil
         for b in editButtons { b.isEnabled = !busy }
-        dryTimeSlider.isEnabled = !busy
+        dryTimeScrub.isEnabled = !busy
         scaleControl.isEnabled = !busy
         surfaceControl.isEnabled = !busy
         toneControl.isEnabled = !busy
-        progressLabel.text = p.map { String(format: "Redrawing %.0f%%", $0 * 100) }
-        if !busy { updateCanvasControls() }
+        progressLabel.text = p.map { String(format: "\(verb) %.0f%%", $0 * 100) }
+        progressBar.isHidden = !busy
+        if let p = p { progressBar.setProgress(Float(p), animated: false) }
     }
 
+    /// A document that takes the current one's place (a new scale or a
+    /// crop) keeps its file.
     private func replaceCurrentDocument(with doc: StrokeDocument) {
-        if let r = renderer, let i = documents.firstIndex(where: { $0 === r.document }) {
-            documents[i] = doc
-        } else {
-            documents.append(doc)
+        guard let r = renderer else { return }
+        doc.id = r.document.id
+        doc.name = r.document.name
+    }
+
+    // MARK: - Documents
+
+    @objc private func documentsTapped() {
+        guard presentedViewController == nil else { return }
+        // The list shows the drawing as it is now.
+        autosave(force: true)
+        let list = DocumentListViewController(library: library) { [weak self] in self?.renderer?.document.id }
+        list.onOpen = { [weak self] id in
+            self?.dismiss(animated: true)
+            self?.openDocument(id)
         }
+        list.onNew = { [weak self] in
+            self?.dismiss(animated: true)
+            self?.newDocument()
+        }
+        list.onRename = { [weak self] id, name in
+            if let doc = self?.renderer?.document, doc.id == id { doc.name = name }
+        }
+        let nav = UINavigationController(rootViewController: list)
+        nav.modalPresentationStyle = .popover
+        nav.preferredContentSize = list.preferredContentSize
+        if let pop = nav.popoverPresentationController {
+            pop.sourceView = docsButton
+            pop.sourceRect = docsButton.bounds
+            pop.permittedArrowDirections = .up
+        }
+        documentList = list
+        present(nav, animated: true)
+    }
+
+    /// Saves the current drawing, then reads the chosen one and redraws it.
+    private func openDocument(_ id: UUID) {
+        guard let r = renderer, !opening else { return }
+        autosave(force: true)
+        opening = true
+        showBusy(0, "Opening")
+        library.open(id, progress: { [weak self] p in
+            guard let self = self, self.opening, !(self.renderer?.isRedrawing ?? false) else { return }
+            self.showBusy(0.1 * p, "Opening")
+        }, completion: { [weak self] doc in
+            guard let self = self else { return }
+            guard let doc = doc else {
+                self.opening = false
+                self.showBusy(nil, "")
+                self.showMessage("Could not open", "The drawing could not be read.")
+                return
+            }
+            // Its strokes as saved: nothing new to write until it changes.
+            self.savedAt[doc.id] = doc.modified
+            let c = doc.canvasSize
+            if !self.canvasFits(width: c.width, height: c.height) {
+                // Too large for this iPad now: fit it to the largest canvas that fits.
+                var scale = doc.scale
+                while scale > 0.25 {
+                    scale *= 0.8
+                    let t = StrokeDocument.canvasSize(size: doc.size, scale: scale)
+                    if self.canvasFits(width: t.width, height: t.height) { break }
+                }
+                doc.setScale(scale)
+            }
+            r.load(doc)
+            self.afterLoad()
+            // An empty drawing has nothing to redraw (no progress follows).
+            if doc.isEmpty {
+                self.opening = false
+                self.showBusy(nil, "")
+            }
+        })
+    }
+
+    /// A new, empty drawing at the current canvas scale; it is in the list
+    /// from the start.
+    private func newDocument() {
+        guard let r = renderer else { return }
+        autosave(force: true)
+        let doc = r.newDocument(scale: r.document.scale, name: library.nextName())
+        library.save(doc)
+        afterLoad()
+    }
+
+    /// Writes the drawing if it changed since it was last written. Skipped
+    /// mid-stroke and while a drawing opens or redraws (its canvas is not
+    /// the drawing yet). A blank drawing is only written once it has a file.
+    private func autosave(force: Bool = false) {
+        guard let r = renderer, !opening, !r.isRedrawing, !r.hasPendingLoad else { return }
+        if !force && canvasView?.isDrawing == true { return }
+        let doc = r.document
+        guard doc.size.x > 0, doc.modified > (savedAt[doc.id] ?? .distantPast) else { return }
+        guard !doc.isEmpty || library.contains(doc.id) else { return }
+        savedAt[doc.id] = doc.modified
+        library.save(doc)
+        let id = doc.id
+        r.thumbnail(maxSide: 360) { [weak self] bytes, w, h in
+            guard let self = self, let bytes = bytes else { return }
+            self.library.saveThumbnail(id, bgra: bytes, width: w, height: h) { [weak self] in
+                self?.documentList?.refresh()
+            }
+        }
+        documentList?.refresh()
+    }
+
+    @objc private func appWillPause() {
+        autosave(force: true)
+        library.flush()
     }
 
     // A new, empty canvas at the chosen multiple of the screen resolution.
@@ -920,14 +1102,14 @@ final class CanvasViewController: UIViewController {
         cv.addSubview(overlay)
         replayCropOverlay = overlay
         for b in editButtons { b.isEnabled = false }
-        dryTimeSlider.isEnabled = false
+        dryTimeScrub.isEnabled = false
     }
 
     private func endReplayCrop() {
         replayCropOverlay?.removeFromSuperview()
         replayCropOverlay = nil
         for b in editButtons { b.isEnabled = true }
-        dryTimeSlider.isEnabled = true
+        dryTimeScrub.isEnabled = true
     }
 
     /// Replay Crop: the region becomes the document, its long edge drawn at the
@@ -945,7 +1127,7 @@ final class CanvasViewController: UIViewController {
         let hi = SIMD2<Float>(min(max(a.x, b.x), doc.size.x), min(max(a.y, b.y), doc.size.y))
         guard hi.x - lo.x >= 4, hi.y - lo.y >= 4 else { return }
         let size = doc.canvasSize
-        let name = asNew ? "Document \(documents.count + 1)" : doc.name
+        let name = asNew ? library.nextName() : doc.name
         let cropped = doc.cropped(origin: lo, size: hi - lo, longEdge: max(size.width, size.height), name: name,
                                   onlyInside: onlyInside)
         let c = cropped.canvasSize
@@ -954,7 +1136,12 @@ final class CanvasViewController: UIViewController {
             return
         }
         cropped.elapsed = doc.elapsed
-        if asNew { documents.append(cropped) } else { replaceCurrentDocument(with: cropped) }
+        if asNew {
+            autosave(force: true)
+            library.save(cropped)
+        } else {
+            replaceCurrentDocument(with: cropped)
+        }
         r.load(cropped)
         afterLoad()
     }
