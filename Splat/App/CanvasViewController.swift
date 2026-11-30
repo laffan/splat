@@ -186,7 +186,7 @@ final class CanvasViewController: UIViewController {
         waterValue.widthAnchor.constraint(equalToConstant: 44).isActive = true
 
         // Ink: how strongly the hairs mark the stroke.
-        presenceTitle.text = "Presence"
+        presenceTitle.text = "Brush Presence"
         presenceSlider.minimumValue = 0
         presenceSlider.maximumValue = 1
         presenceSlider.addTarget(self, action: #selector(presenceChanged), for: .valueChanged)
