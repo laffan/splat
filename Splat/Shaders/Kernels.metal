@@ -295,8 +295,9 @@ kernel void k_inkFine(constant SplatUniforms& U                     [[buffer(BUF
         int2 r = clampToCanvas(q, U);
         uint2 c = splat::toU2(r);
         float dt = in ? tileDt[tileIndexOf(r, U)] : 0.0f;
+        float fib = splat::inkFibre(splat::toF2(r) + U.paperOrigin, U.surface.resScale);
         cells[i] = splat::inkFineMake(ink.read(c), paper.read(c), surf.read(c), oil.read(c),
-                                      coarseAt(field, r, U), dt, U.surface);
+                                      coarseAt(field, r, U), dt, fib, U.surface);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 

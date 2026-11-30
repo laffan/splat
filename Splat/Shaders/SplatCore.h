@@ -869,6 +869,15 @@ SPL_CONSTANT float INK_STAND_HI = 0.30f;
 SPL_CONSTANT float INK_SWIRL_SIZE = 120.0f;  // eddy size, reference px
 SPL_CONSTANT float INK_SWIRL_TURN = 0.3f;   // how fast the eddy pattern changes, rad / s
 SPL_CONSTANT float INK_STAND_MIX = 0.06f;    // pigment dispersion cap per face per step in standing water
+// Ink spreading into water it has not coloured yet (see inkFaceFlux):
+// water counts as reached once it holds this share of the ink's strength;
+// below that, ink of strength c gets into paper whose fibre openness
+// (inkFibre) is above c / (c + INK_INVADE_C) short of full, so strong ink
+// goes almost anywhere and dilute ink only along the most open paths;
+// ink carried by the water's own flow is only slowed there.
+SPL_CONSTANT float INK_INVADE_REACHED = 0.3f;
+SPL_CONSTANT float INK_INVADE_C       = 8.0f;
+SPL_CONSTANT float INK_INVADE_FLOW    = 0.35f;   // share of flow-carried ink closed paper still lets by
 // Eddies stir ink that lands in a puddle (a pre-wetted patch, a pooled
 // stroke): water at least this deep on average over a coarse cell, not
 // the film under an ordinary stroke, which would be churned into
@@ -931,12 +940,37 @@ struct InkFine {
     float2 u;      // coarse velocity at this pixel, px / s
     float  stir;   // how stirred the puddle here is (coarse field), 0..1
     float2 sw;     // eddy flow out through the right and bottom faces, px / s
+    float  fib;    // fibre under this cell (inkFibre), 0..1
 };
 
+// The sheet's fibres (0..1): thin threads about a millimetre and a half
+// long, in three loose families of directions, laid over each other. A
+// wet front runs along them before it crosses the gaps between them, and
+// ink spreading into water follows them, so edges branch and feather
+// instead of blurring. x is in canvas pixels on the sheet.
+SPL_INLINE float inkFibre(float2 x, float resScale)
+{
+    float2 p = x / max(resScale, 0.05f);
+    // Directions 0.35, 2.44 and 4.54 rad; fibres about 22 px long and 1 px
+    // wide, some 6 px apart in each family, over fine pulp between them.
+    const float2 d0 = f2(0.9394f, 0.3429f), d1 = f2(-0.7643f, 0.6448f), d2 = f2(-0.1745f, -0.9847f);
+    float r0 = 1.0f - min(abs(gnoise(f2(dot(p, d0) / 22.0f, (p.y * d0.x - p.x * d0.y) / 6.0f), 0x3F11u)) * 7.0f, 1.0f);
+    float r1 = 1.0f - min(abs(gnoise(f2(dot(p, d1) / 22.0f, (p.y * d1.x - p.x * d1.y) / 6.0f), 0x3F23u)) * 7.0f, 1.0f);
+    float r2 = 1.0f - min(abs(gnoise(f2(dot(p, d2) / 22.0f, (p.y * d2.x - p.x * d2.y) / 6.0f), 0x3F37u)) * 7.0f, 1.0f);
+    float r = max(r0, max(r1, r2));
+    // How open the sheet is between them: clumps of pulp at several sizes,
+    // so a front held back by the closed parts advances in lobes that
+    // branch into smaller lobes (and closes round a few dry flecks).
+    float pulp = 0.5f + 1.0f * (0.5f * gnoise(p / 26.0f, 0x3F41u) + 0.3f * gnoise(p / 11.0f, 0x3F53u)
+                               + 0.2f * gnoise(p / 4.5f, 0x3F67u));
+    return saturate(max(pulp, mix(pulp, 1.0f, 0.35f * r * r)));
+}
+
 SPL_INLINE InkFine inkFineMake(float4 ink, float4 paper, float4 surf, float4 oil, float4 field,
-                               float dt, SplatSurfaceParams S)
+                               float dt, float fib, SplatSurfaceParams S)
 {
     InkFine c;
+    c.fib = fib;
     c.p = max(ink.xyz, float3(0.0f));
     c.h = max(ink.w, 0.0f);
     c.z = inkTerrain(paper.x, surf.z, oil.w, S);
@@ -983,7 +1017,8 @@ SPL_INLINE float inkSwirlCorner(float2 x, InkFine a, InkFine b, InkFine c, InkFi
 // which gives the wet edge a fine, irregular texture.
 SPL_INLINE float inkPin(InkFine r, SplatSurfaceParams S)
 {
-    float fibre = max(1.0f + S.edgeTexture * 1.6f * (r.grain - 0.5f), 0.3f);
+    float fibre = max(1.0f + S.edgeTexture * 1.6f * (r.grain - 0.5f), 0.3f)
+                * exp(S.feather * (1.07f - 2.2f * r.fib));
     return S.tauDry * (1.0f - 0.90f * r.m) / (0.25f + r.pore) * fibre;
 }
 
@@ -1044,6 +1079,7 @@ SPL_INLINE InkFlux inkFaceFlux(InkFine a, InkFine b, float2 n, SplatSurfaceParam
     w = sign(w) * min(abs(w), 0.2f * donor.h);
     f.w = w;
     if (donor.h > 1e-6f) f.p = donor.p * (w / donor.h);
+    float3 carried = f.p;   // pigment riding the water flow itself
 
     if (aWet && bWet) {
         // Dye disperses within a connected wash even where it is level.
@@ -1068,9 +1104,34 @@ SPL_INLINE InkFlux inkFaceFlux(InkFine a, InkFine b, float2 n, SplatSurfaceParam
         // Capped well below the budget in a thinning film: faster dispersion
         // would carry the pigment back from the evaporating rim and flatten
         // the tide mark. Standing water has no rim to feed and mixes freely.
-        float rate = min((1.2f + 12.3f * depth / (0.40f + depth)) * s2 * dt,
+        // Ink disperses along the fibres more readily than across them.
+        float spread = exp(S.feather * (0.8f * (a.fib + b.fib) - 0.84f));
+        float rate = min((1.2f + 12.3f * depth / (0.40f + depth)) * s2 * dt * spread,
                          min(budget, mix(0.06f, INK_STAND_MIX, stand)));
         f.p += rate * depth * (a.p / a.h - b.p / b.h);
+        budget -= rate;
+
+        float ca = (a.p.x + a.p.y + a.p.z) / a.h, cb = (b.p.x + b.p.y + b.p.z) / b.h;
+        float cHi = max(ca, cb);
+
+        // Ink reaching water it has not yet coloured gets in only where the
+        // paper opens a way (inkFibre); elsewhere it waits behind its front
+        // while the water itself flows on. Strong ink finds a way almost
+        // everywhere; as it thins at the front only the more open paths
+        // let it on, so it advances in lobes that branch and stops with
+        // sharp tips, and the front dries as it stood.
+        float toward = f.p.x + f.p.y + f.p.z;
+        bool fromA = ca >= cb;
+        if (S.feather > 0.0f && (fromA ? toward > 0.0f : toward < 0.0f)
+            && min(ca, cb) < INK_INVADE_REACHED * max(ca, cb)) {
+            float into = fromA ? b.fib : a.fib;
+            float theta = 1.0f - cHi / (cHi + INK_INVADE_C);
+            float gate = mix(1.0f, smoothstep(theta - 0.05f, theta + 0.05f, into), saturate(S.feather));
+            // Pigment the water flow carries still gets through closed
+            // paper, only slower, so colour keeps travelling through a wet
+            // wash and its front fingers ahead along the open paths.
+            f.p = carried * mix(INK_INVADE_FLOW, 1.0f, gate) + (f.p - carried) * gate;
+        }
     }
     return f;
 }
