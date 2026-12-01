@@ -11,6 +11,7 @@
 import Metal
 import MetalKit
 import QuartzCore
+import os
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -322,9 +323,17 @@ final class Renderer: NSObject, MTKViewDelegate {
     private struct UndoLevel {
         var blocks: [MTLBuffer?]
         var saved: [Int] = []
+        var bytes = 0
     }
     private var undoStack: [UndoLevel] = []
-    private let maxUndo = 2
+    private let maxUndo = StrokeDocument.undoLevels
+    // Undo levels together stay under this (a block is 200 KB, so a stroke
+    // across a whole 2048 x 1536 canvas holds about 150 MB); the oldest
+    // levels go first, never the newest.
+    private let undoBudget: Int = {
+        let tenth = Int(min(ProcessInfo.processInfo.physicalMemory / 10, UInt64(Int.max)))
+        return min(max(tenth, 128 << 20), 768 << 20)
+    }()
     // Block buffers from discarded levels, reused instead of reallocated
     // (allocation on first write would otherwise stall the stroke).
     private var spareBlocks: [MTLBuffer] = []
@@ -714,6 +723,13 @@ final class Renderer: NSObject, MTKViewDelegate {
     private func endStroke(_ s: StylusSample?) {
         strokes.end(s)
         flushStrokeDabs()
+        // A stroke that laid nothing (a tap inside the dead zone) still
+        // opens its own, empty, undo level: the document records it as a
+        // stroke, and the two must undo one to one.
+        if let start = touchdown, let tool = strokeTool {
+            edits.append(.stroke(Segment(touchdown: start, tool: tool, dabs: [])))
+            touchdown = nil
+        }
         strokeTool = nil
     }
 
@@ -941,7 +957,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     private func finishReplay() {
         guard let r = replay else { return }
         replay = nil
-        r.doc.resetUndoToEnd()
+        r.doc.resetUndoToEnd(levels: undoStack.count)
         documentEpoch = CACurrentMediaTime() - max(r.clock, r.doc.duration) - 1
         needsFullComposite = true
         needsPresent = true
@@ -1100,8 +1116,10 @@ final class Renderer: NSObject, MTKViewDelegate {
                 // same domain; fibre moisture lives on the coarse grid.
                 for tile in inkTiles.candidates { oilTiles.insert(tile) }
                 let tiles = oilTiles.indices
+                // A level even when nothing is wet, so Undo here and in the
+                // document stay one to one.
+                openUndoLevel()
                 if !tiles.isEmpty {
-                    openUndoLevel()
                     markBlocks(for: tiles)
                     saveBlocks(cb: cb, compute: &compute)
                     encodeDryAll(encoder(), tiles: tiles)
@@ -1126,7 +1144,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 }
                 for b in pendingBlocks.indices { contentBlocks.insert(b) }
                 saveBlocks(cb: cb, compute: &compute)
-                encodeSegment(segment, enc: encoder(), now: now)
+                if !segment.dabs.isEmpty { encodeSegment(segment, enc: encoder(), now: now) }
             }
         }
 
@@ -1919,6 +1937,15 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
     }
 
+    /// Less than 300 MB left before iPadOS would stop the app.
+    private static var memoryIsShort: Bool {
+        #if os(iOS)
+        return os_proc_available_memory() < 300 << 20
+        #else
+        return false
+        #endif
+    }
+
     private func openUndoLevel() {
         if undoStack.count >= maxUndo { recycle(undoStack.removeFirst()) }
         undoStack.append(UndoLevel(blocks: Array(repeating: nil, count: blockGrid.count)))
@@ -1939,14 +1966,29 @@ final class Renderer: NSObject, MTKViewDelegate {
             let bytes = layers.reduce(0) { $0 + $1.bytes } * undoBlockSize * undoBlockSize
             guard let buffer = spareBlocks.popLast() ?? device.makeBuffer(length: bytes, options: .storageModePrivate) else {
                 // An incomplete snapshot cannot be restored safely.
+                undoStack.forEach(recycle)
                 undoStack.removeAll()
+                document.dropOldestUndo(Int.max)
                 break
             }
             undoStack[level].saved.append(block)
             undoStack[level].blocks[block] = buffer
+            undoStack[level].bytes += bytes
             transferBlock(block, buffer: buffer, layers: layers, blit: blit!, restore: false)
         }
         blit?.endEncoding()
+        // Over budget: let go of the oldest levels, and tell the document,
+        // whose undoable events match these levels oldest to newest.
+        // Short of memory, they are freed rather than kept as spares.
+        var total = undoStack.reduce(0) { $0 + $1.bytes }
+        while undoStack.count > 1 {
+            let short = Self.memoryIsShort
+            guard short || total > undoBudget else { break }
+            let oldest = undoStack.removeFirst()
+            total -= oldest.bytes
+            if short { spareBlocks.removeAll() } else { recycle(oldest) }
+            document.dropOldestUndo()
+        }
     }
 
     private func blockRegion(_ block: Int) -> (origin: MTLOrigin, size: MTLSize) {

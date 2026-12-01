@@ -157,7 +157,7 @@ iPadOS lets an app use about 5 GB by default on the M1 iPad Pro. The *Increased 
 * Two GPU slots limit queued work. When both are busy, UIKit keeps collecting samples for the next submission.
 * An ink stroke that reaches existing ink or paint adds a brush exchange per dab (a 128 × 128 brush pass and a pass over the dab's footprint), as the oil brush does.
 * Export renders the whole canvas once more (on flat white for the PNG) and reads it back. The transparent PNG takes its alpha from how much paint and pencil hide the paper, raised where needed to reproduce glazes over white (`ImageExport.swift`).
-* Each undo level snapshots 64 × 64 blocks on first write (six 16-bit layers, 192 KiB per block). Block buffers from discarded levels are reused. Dry snapshots only candidate wet ink and oil blocks. Strokes, Dry, Clear, surface changes and Undo execute in input order.
+* Undo keeps up to 50 levels (a stroke, Dry or move each). Each level snapshots 64 × 64 blocks on first write (six 16-bit layers and the soluble layer, 200 KiB per block). The levels together stay under a tenth of the device's memory (128 to 768 MB); past that, or when iPadOS has less than 300 MB left for the app, the oldest levels go first and are no longer undoable. Block buffers from discarded levels are reused. A Pencil tap that lays nothing still takes a level, so Undo always removes the most recent stroke. Dry snapshots only candidate wet ink and oil blocks. Strokes, Dry, Clear, surface changes and Undo execute in input order.
 
 ### Measurements
 
