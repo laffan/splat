@@ -215,7 +215,7 @@ final class CanvasViewController: UIViewController {
     // MARK: - Panel
 
     private func buildPanel() {
-        let panel = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterial))
+        let panel = BarView()
         panel.translatesAutoresizingMaskIntoConstraints = false
         panel.layer.cornerRadius = 14
         panel.clipsToBounds = true
@@ -346,7 +346,7 @@ final class CanvasViewController: UIViewController {
     /// Sidebar on the left edge, under the panel: a column of tool icons with
     /// the selected tool's settings under its icon, and below it the presets.
     private func buildToolPalette(below panel: UIView) {
-        let palette = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterial))
+        let palette = BarView()
         palette.translatesAutoresizingMaskIntoConstraints = false
         palette.layer.cornerRadius = 14
         palette.layer.maskedCorners = [.layerMaxXMinYCorner, .layerMaxXMaxYCorner]
@@ -432,7 +432,7 @@ final class CanvasViewController: UIViewController {
         colorWell.accessibilityLabel = "Colour"
         colorWell.addTarget(self, action: #selector(colorChanged), for: .valueChanged)
         colorWell.translatesAutoresizingMaskIntoConstraints = false
-        let colorPanel = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterial))
+        let colorPanel = BarView()
         colorPanel.translatesAutoresizingMaskIntoConstraints = false
         colorPanel.layer.cornerRadius = 14
         colorPanel.layer.maskedCorners = [.layerMaxXMinYCorner, .layerMaxXMaxYCorner]
@@ -442,7 +442,7 @@ final class CanvasViewController: UIViewController {
 
         // Presets: + saves the current tool and its settings; tap one to use
         // it, hold it to delete it.
-        let presetsPanel = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterial))
+        let presetsPanel = BarView()
         presetsPanel.translatesAutoresizingMaskIntoConstraints = false
         presetsPanel.layer.cornerRadius = 14
         presetsPanel.layer.maskedCorners = [.layerMaxXMinYCorner, .layerMaxXMaxYCorner]
@@ -1603,4 +1603,20 @@ private final class CanvasSettingsViewController: UIViewController {
     private func showSelectedTab() {
         for (i, page) in pages.enumerated() { page.isHidden = i != tabControl.selectedSegmentIndex }
     }
+}
+
+/// The panel's and sidebar's background: a nearly opaque dark grey, with
+/// controls in their dark appearance. Subviews go in `contentView` (itself).
+final class BarView: UIView {
+    static let fill = UIColor(white: 0.15, alpha: 0.94)
+
+    var contentView: UIView { self }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = Self.fill
+        overrideUserInterfaceStyle = .dark
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 }
