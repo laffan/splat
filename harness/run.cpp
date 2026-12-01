@@ -187,6 +187,18 @@ int main(int argc, char** argv)
             }
             writePPM(prefix + "_raw" + std::to_string(snap) + ".ppm", W, H, g);
         }
+        if (snap >= 0 && getenv("SPLAT_STAINF")) {
+            // Stain sum and suspended pigment sum as raw floats (analysis).
+            std::vector<float> f(size_t(e.W) * e.H * 2);
+            for (int y = 0; y < e.H; ++y) for (int x = 0; x < e.W; ++x) {
+                simd_float4 st = e.stain.read(x, y), in = e.ink.read(x, y);
+                f[(size_t(y) * e.W + x) * 2] = st.x + st.y + st.z;
+                f[(size_t(y) * e.W + x) * 2 + 1] = in.x + in.y + in.z;
+            }
+            FILE* fp = fopen((prefix + "_stain" + std::to_string(snap) + ".f32").c_str(), "wb");
+            fwrite(f.data(), sizeof(float), f.size(), fp);
+            fclose(fp);
+        }
         if (snap >= 0 && getenv("SPLAT_CSTATS")) {
             std::vector<float> cs;
             for (int y = 0; y < e.H; ++y) for (int x = 0; x < e.W; ++x) {

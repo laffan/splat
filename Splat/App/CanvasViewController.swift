@@ -174,7 +174,7 @@ final class CanvasViewController: UIViewController {
         // One finger held still: the eyedropper.
         let hold = UILongPressGestureRecognizer(target: self, action: #selector(longPressed(_:)))
         hold.minimumPressDuration = 0.45
-        hold.allowableMovement = 8
+        hold.allowableMovement = 12
         hold.delegate = self
         for g in [pinch, pan, undoTap, hold] as [UIGestureRecognizer] {
             g.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
@@ -1375,15 +1375,19 @@ final class CanvasViewController: UIViewController {
 /// The controls belong to the canvas view controller; this only lays them
 /// out. Add a tab by passing another (title, page).
 extension CanvasViewController: UIGestureRecognizerDelegate {
-    // A resting palm is not a finger held still: skip broad contacts.
+    // A resting palm is not a finger held still: skip only contacts far
+    // broader than a fingertip. (A fingertip pressed and held reports a
+    // radius of 20 to 40 points; the first cut-off, 30, turned most of
+    // them away, so the eyedropper never started.)
     func gestureRecognizer(_ g: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
         guard g is UILongPressGestureRecognizer else { return true }
-        return touch.majorRadius < 30
+        return touch.majorRadius - touch.majorRadiusTolerance < 55
     }
 
     func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
         guard g is UILongPressGestureRecognizer else { return true }
-        return canvasView?.isDrawing != true && renderer?.isMoving != true
+        // Not while the Pencil draws, nor in move mode (a finger drags there).
+        return canvasView?.isDrawing != true && renderer?.isMoving != true && !moveMode
     }
 }
 

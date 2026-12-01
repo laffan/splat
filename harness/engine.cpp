@@ -310,9 +310,17 @@ void Engine::inkFine(const std::vector<int>& tiles, std::vector<uint8_t>& flags)
                 InkFlux fr = inkFaceFlux(me, r, f2(1.0f, 0.0f), S);
                 InkFlux fu = inkFaceFlux(me, up, f2(0.0f, -1.0f), S);
                 InkFlux fd = inkFaceFlux(me, dn, f2(0.0f, 1.0f), S);
-                float moved = std::abs(fl.w) + std::abs(fr.w) + std::abs(fu.w) + std::abs(fd.w);
-                float h = me.h - (fl.w + fr.w + fu.w + fd.w);
-                float3 pig = me.p - (fl.p + fr.p + fu.p + fd.p);
+                // As k_inkFine: the wet front also crosses the diagonals
+                // (SPLAT_DIAGONAL overrides their weight, for tuning).
+                static const float diagonal = getenv("SPLAT_DIAGONAL") ? float(atof(getenv("SPLAT_DIAGONAL"))) : INK_DIAGONAL;
+                InkFlux g0 = inkDiagonalFlux(me, cells[i - side - 1], diagonal, S);
+                InkFlux g1 = inkDiagonalFlux(me, cells[i - side + 1], diagonal, S);
+                InkFlux g2 = inkDiagonalFlux(me, cells[i + side - 1], diagonal, S);
+                InkFlux g3 = inkDiagonalFlux(me, cells[i + side + 1], diagonal, S);
+                float moved = std::abs(fl.w) + std::abs(fr.w) + std::abs(fu.w) + std::abs(fd.w)
+                            + std::abs(g0.w) + std::abs(g1.w) + std::abs(g2.w) + std::abs(g3.w);
+                float h = me.h - (fl.w + fr.w + fu.w + fd.w) - (g0.w + g1.w + g2.w + g3.w);
+                float3 pig = me.p - (fl.p + fr.p + fu.p + fd.p) - (g0.p + g1.p + g2.p + g3.p);
                 float shallow = min(min(l.h, r.h), min(up.h, dn.h));
                 float sizing = coarseAt(cPaper, x, y, CW, CH).z;
                 float4 st = h > 0.0f ? stain.read(x, y) : float4(0.0f);

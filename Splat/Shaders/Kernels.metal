@@ -357,9 +357,15 @@ kernel void k_inkFine(constant SplatUniforms& U                     [[buffer(BUF
         splat::InkFlux fr = splat::inkFaceFlux(me, r, splat::f2(1.0f, 0.0f), U.surface);
         splat::InkFlux fu = splat::inkFaceFlux(me, up, splat::f2(0.0f, -1.0f), U.surface);
         splat::InkFlux fd = splat::inkFaceFlux(me, dn, splat::f2(0.0f, 1.0f), U.surface);
-        float moved = abs(fl.w) + abs(fr.w) + abs(fu.w) + abs(fd.w);
-        float h = me.h - (fl.w + fr.w + fu.w + fd.w);
-        float3 pig = me.p - (fl.p + fr.p + fu.p + fd.p);
+        // The wet front also crosses the diagonals (round edges, not stairs).
+        splat::InkFlux g0 = splat::inkDiagonalFlux(me, cells[i - side - 1], splat::INK_DIAGONAL, U.surface);
+        splat::InkFlux g1 = splat::inkDiagonalFlux(me, cells[i - side + 1], splat::INK_DIAGONAL, U.surface);
+        splat::InkFlux g2 = splat::inkDiagonalFlux(me, cells[i + side - 1], splat::INK_DIAGONAL, U.surface);
+        splat::InkFlux g3 = splat::inkDiagonalFlux(me, cells[i + side + 1], splat::INK_DIAGONAL, U.surface);
+        float moved = abs(fl.w) + abs(fr.w) + abs(fu.w) + abs(fd.w)
+                    + abs(g0.w) + abs(g1.w) + abs(g2.w) + abs(g3.w);
+        float h = me.h - (fl.w + fr.w + fu.w + fd.w) - (g0.w + g1.w + g2.w + g3.w);
+        float3 pig = me.p - (fl.p + fr.p + fu.p + fd.p) - (g0.p + g1.p + g2.p + g3.p);
         float shallow = min(min(l.h, r.h), min(up.h, dn.h));
         float sizing = coarseAt(cpaper, p, U).z;
         // Lodged pigment and its unfixed share (lead.a), read only under water.
