@@ -103,7 +103,10 @@ final class CanvasViewController: UIViewController {
     private var canvasSaving = false
     private static let canvasSaveDelay: TimeInterval = 3
     private var autosaveTimer: Timer?
-    private weak var documentList: DocumentListViewController?
+    /// The grid of drawings the app opens to (over the canvas).
+    private var browser: DocumentBrowserViewController?
+    /// Runs once the drawing being opened is on the canvas (Export from the grid).
+    private var afterOpen: (() -> Void)?
     /// A document is being read from disk.
     private var opening = false
 
@@ -194,12 +197,9 @@ final class CanvasViewController: UIViewController {
         selectTool(.ink)
         if let e = r.setupError { showError(e) }
 
-        // Carry on with the drawing edited last; a first launch starts a new one.
-        if let last = library.entries.first {
-            openDocument(last.id)
-        } else {
-            r.document.name = library.nextName()
-        }
+        // Open to the grid of drawings; the canvas waits underneath.
+        r.document.name = library.nextName()
+        showBrowser(animated: false)
         autosaveTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.autosave() }
         let center = NotificationCenter.default
         for name in [UIApplication.willResignActiveNotification, UIApplication.didEnterBackgroundNotification] {
@@ -263,7 +263,7 @@ final class CanvasViewController: UIViewController {
         progress.alignment = .leading
 
         // Documents: the saved drawings, a new one.
-        docsButton = makeDropdown("Documents")
+        docsButton = makeButton("Drawings", nil)
         docsButton.addTarget(self, action: #selector(documentsTapped), for: .touchUpInside)
         exportButton = makeButton("Export", #selector(exportTapped))
         let leftGroup = UIStackView(arrangedSubviews: [docsButton, exportButton, progress])
@@ -952,7 +952,7 @@ final class CanvasViewController: UIViewController {
         } else {
             scaleControl.selectedSegmentIndex = UISegmentedControl.noSegment
         }
-        documentList?.refresh()
+        browser?.refresh()
     }
 
     private func afterLoad() {
@@ -967,9 +967,12 @@ final class CanvasViewController: UIViewController {
     /// it is the first tenth of the bar and redrawing its strokes the rest.
     private func redrawProgress(_ p: Double?) {
         showBusy(p.map { opening ? 0.1 + 0.9 * $0 : $0 }, opening ? "Opening" : "Redrawing")
+        if let p = p, afterOpen != nil { browser?.setBusy(String(format: "Preparing export %.0f%%", (0.1 + 0.9 * p) * 100)) }
         if p == nil {
+            let wasOpening = opening
             opening = false
             updateCanvasControls()
+            if wasOpening { finishOpen() }
         }
     }
 
@@ -996,31 +999,100 @@ final class CanvasViewController: UIViewController {
     // MARK: - Documents
 
     @objc private func documentsTapped() {
-        guard presentedViewController == nil else { return }
-        // The list shows the drawing as it is now.
+        guard presentedViewController == nil, !opening else { return }
+        showBrowser(animated: true)
+    }
+
+    /// Shows the grid of drawings over the canvas, with the current one as
+    /// it is now.
+    private func showBrowser(animated: Bool) {
         autosave(force: true)
-        let list = DocumentListViewController(library: library) { [weak self] in self?.renderer?.document.id }
-        list.onOpen = { [weak self] id in
-            self?.dismiss(animated: true)
-            self?.openDocument(id)
+        let b: DocumentBrowserViewController
+        if let existing = browser {
+            b = existing
+        } else {
+            b = DocumentBrowserViewController(library: library) { [weak self] in
+                guard let self = self, let r = self.renderer, self.library.contains(r.document.id) else { return nil }
+                return r.document.id
+            }
+            b.onOpen = { [weak self] id in self?.browserOpen(id) }
+            b.onNew = { [weak self] in
+                self?.hideBrowser()
+                self?.newDocument()
+            }
+            b.onRename = { [weak self] id, name in
+                if let doc = self?.renderer?.document, doc.id == id { doc.name = name }
+            }
+            b.onDelete = { [weak self] id in self?.deleteDocument(id) }
+            b.onExport = { [weak self] id, transparent, source in
+                self?.exportDocument(id, transparent: transparent, from: source)
+            }
+            addChild(b)
+            b.view.frame = view.bounds
+            b.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            view.addSubview(b.view)
+            b.didMove(toParent: self)
+            browser = b
         }
-        list.onNew = { [weak self] in
-            self?.dismiss(animated: true)
-            self?.newDocument()
+        view.bringSubviewToFront(b.view)
+        b.refresh()
+        b.view.isHidden = false
+        b.view.alpha = animated ? 0 : 1
+        if animated { UIView.animate(withDuration: 0.2) { b.view.alpha = 1 } }
+    }
+
+    private func hideBrowser() {
+        guard let b = browser, !b.view.isHidden else { return }
+        b.setBusy(nil)
+        UIView.animate(withDuration: 0.2, animations: { b.view.alpha = 0 }) { _ in
+            if b.view.alpha == 0 { b.view.isHidden = true }
         }
-        list.onRename = { [weak self] id, name in
-            if let doc = self?.renderer?.document, doc.id == id { doc.name = name }
+    }
+
+    private func browserOpen(_ id: UUID) {
+        guard let r = renderer, !opening else { return }
+        afterOpen = nil
+        hideBrowser()
+        if id != r.document.id { openDocument(id) }
+    }
+
+    /// Deletes a drawing; the open one gives way to a blank canvas.
+    private func deleteDocument(_ id: UUID) {
+        guard let r = renderer else { return }
+        library.delete(id)
+        savedAt[id] = nil
+        canvasSavedAt[id] = nil
+        canvasSavedWet.remove(id)
+        if id == r.document.id && !opening {
+            _ = r.newDocument(scale: r.document.scale, name: library.nextName())
+            afterLoad()
         }
-        let nav = UINavigationController(rootViewController: list)
-        nav.modalPresentationStyle = .popover
-        nav.preferredContentSize = list.preferredContentSize
-        if let pop = nav.popoverPresentationController {
-            pop.sourceView = docsButton
-            pop.sourceRect = docsButton.bounds
-            pop.permittedArrowDirections = .up
+        browser?.refresh()
+    }
+
+    /// Exports a drawing from the grid: the open one directly, any other
+    /// once it has been opened under the grid.
+    private func exportDocument(_ id: UUID, transparent: Bool, from source: UIView) {
+        guard let r = renderer, !opening else { return }
+        if id == r.document.id && !r.isRedrawing && !r.hasPendingLoad {
+            export(transparent: transparent, from: source)
+            return
         }
-        documentList = list
-        present(nav, animated: true)
+        browser?.setBusy("Preparing export")
+        afterOpen = { [weak self, weak source] in
+            guard let self = self else { return }
+            self.browser?.setBusy(nil)
+            self.export(transparent: transparent, from: source ?? self.view)
+        }
+        openDocument(id)
+    }
+
+    /// A drawing has finished opening.
+    private func finishOpen() {
+        let next = afterOpen
+        afterOpen = nil
+        next?()
+        browser?.refresh()
     }
 
     /// Saves the current drawing, then reads the chosen one and redraws it.
@@ -1036,6 +1108,8 @@ final class CanvasViewController: UIViewController {
             guard let self = self else { return }
             guard let doc = doc else {
                 self.opening = false
+                self.afterOpen = nil
+                self.browser?.setBusy(nil)
                 self.showBusy(nil, "")
                 self.showMessage("Could not open", "The drawing could not be read.")
                 return
@@ -1065,6 +1139,7 @@ final class CanvasViewController: UIViewController {
             if doc.isEmpty {
                 self.opening = false
                 self.showBusy(nil, "")
+                self.finishOpen()
             }
         })
     }
@@ -1093,13 +1168,13 @@ final class CanvasViewController: UIViewController {
         savedAt[doc.id] = doc.modified
         library.save(doc)
         let id = doc.id
-        r.thumbnail(maxSide: 360) { [weak self] bytes, w, h in
+        r.thumbnail(maxSide: 512) { [weak self] bytes, w, h in
             guard let self = self, let bytes = bytes else { return }
             self.library.saveThumbnail(id, bgra: bytes, width: w, height: h) { [weak self] in
-                self?.documentList?.refresh()
+                self?.browser?.refresh()
             }
         }
-        documentList?.refresh()
+        browser?.refresh()
     }
 
     /// Saves the canvas beside the drawing if it changed since it was last
@@ -1370,10 +1445,12 @@ final class CanvasViewController: UIViewController {
     @objc private func exportTapped() {
         let sheet = UIAlertController(title: "Export", message: nil, preferredStyle: .actionSheet)
         sheet.addAction(UIAlertAction(title: "JPEG with paper", style: .default) { [weak self] _ in
-            self?.export(transparent: false)
+            guard let self = self else { return }
+            self.export(transparent: false, from: self.exportButton)
         })
         sheet.addAction(UIAlertAction(title: "PNG, transparent", style: .default) { [weak self] _ in
-            self?.export(transparent: true)
+            guard let self = self else { return }
+            self.export(transparent: true, from: self.exportButton)
         })
         sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
         sheet.popoverPresentationController?.sourceView = exportButton
@@ -1381,7 +1458,7 @@ final class CanvasViewController: UIViewController {
         present(sheet, animated: true)
     }
 
-    private func export(transparent: Bool) {
+    private func export(transparent: Bool, from source: UIView) {
         exportButton.isEnabled = false
         renderer?.export(transparent: transparent) { [weak self] data in
             guard let self = self else { return }
@@ -1400,8 +1477,8 @@ final class CanvasViewController: UIViewController {
                 return
             }
             let share = UIActivityViewController(activityItems: [url], applicationActivities: nil)
-            share.popoverPresentationController?.sourceView = self.exportButton
-            share.popoverPresentationController?.sourceRect = self.exportButton.bounds
+            share.popoverPresentationController?.sourceView = source
+            share.popoverPresentationController?.sourceRect = source.bounds
             self.present(share, animated: true)
         }
     }
