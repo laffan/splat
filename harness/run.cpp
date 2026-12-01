@@ -48,6 +48,14 @@ static void writePPM(const std::string& path, int W, int H, const std::vector<ui
     fclose(f);
 }
 
+// Renderer.redrawDryingFactor (keep the two in step).
+static float redrawDryingFactor(float density, float magnification)
+{
+    const float d = std::max(density, 0.01f);
+    const float m = std::max(magnification, 1.0f);
+    return powf(d, d >= 1.0f ? 0.2f : 0.12f) * powf(std::min(m, 4.0f), 0.6f);
+}
+
 int main(int argc, char** argv)
 {
     if (argc < 4) { fprintf(stderr, "usage: run <in.dabs> <surface> <out-prefix> [scale [density [x y w h]]]\n"); return 1; }
@@ -74,8 +82,12 @@ int main(int argc, char** argv)
     // Tuning: SPLAT_SWIRL overrides the strength of eddies in standing ink.
     if (getenv("SPLAT_SWIRL")) e.U.surface.swirl = float(atof(getenv("SPLAT_SWIRL")));
     if (getenv("SPLAT_FEATHER")) e.U.surface.feather = float(atof(getenv("SPLAT_FEATHER")));
-    // SPLAT_DRY_K scales every drying rate (Renderer's dry-time slider).
-    const float dryK = getenv("SPLAT_DRY_K") ? float(atof(getenv("SPLAT_DRY_K"))) : 1.0f;
+    // SPLAT_DRY_K scales every drying rate (Renderer's dry-time slider);
+    // as Renderer.redrawDryingFactor, drying is sped up on denser canvases
+    // and magnified crops so ink stays wet as long as at 1x (SPLAT_RAW_DRY=1
+    // leaves it out).
+    float dryK = getenv("SPLAT_DRY_K") ? float(atof(getenv("SPLAT_DRY_K"))) : 1.0f;
+    if (!getenv("SPLAT_RAW_DRY")) dryK *= redrawDryingFactor(density, scale / density);
     e.U.surface = SplatSurfaceDrying(e.U.surface, dryK);
     if (cropped) {
         e.U.paperOrigin = simd_float2{cropX, cropY} * density;

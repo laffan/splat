@@ -1242,6 +1242,20 @@ final class Renderer: NSObject, MTKViewDelegate {
         return min(max(k, 0.002), 20)
     }
 
+    /// Drying sped up so ink stays wet about as long at any canvas
+    /// density and in a magnified crop as on a 1x canvas. Without it the
+    /// same strokes stayed wet 10-30% longer at 2x to 3x (Resize) and up
+    /// to about twice as long magnified 2x to 4x (Crop), so strokes that
+    /// met dry ink when they were drawn met wet ink in the redraw. Fitted
+    /// in the harness on two test drawings (a single stroke and a page of
+    /// strokes): redrawn or cropped at 2x and 3x, they now stay wet 18%
+    /// shorter to 28% longer than at 1x. `run.cpp` applies the same factor.
+    static func redrawDryingFactor(density: Float, magnification: Float) -> Float {
+        let d = max(density, 0.01)
+        let m = max(magnification, 1)
+        return powf(d, d >= 1 ? 0.2 : 0.12) * powf(min(m, 4), 0.6)
+    }
+
     // MARK: - Uniforms
 
     private func uniforms(tool t: ToolState? = nil) -> SplatUniforms {
@@ -1258,9 +1272,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         let L = simd_normalize(SIMD3<Float>(-0.45, -0.55, 0.70))
         u.light = SIMD4<Float>(L, 0)
         u.surface = SplatDefaultSurface(Int32(surface.rawValue))
-        if let seconds = dryTime {
-            u.surface = SplatSurfaceDrying(u.surface, Renderer.dryingMultiplier(seconds: seconds, paper: surface.texture))
-        }
+        var k = Renderer.redrawDryingFactor(density: document.density, magnification: document.magnification)
+        if let seconds = dryTime { k *= Renderer.dryingMultiplier(seconds: seconds, paper: surface.texture) }
+        if k != 1 { u.surface = SplatSurfaceDrying(u.surface, k) }
         u.surface.resScale = document.density
         u.paperOrigin = document.paperOrigin * document.density
         u.tool = (t ?? tool).params
