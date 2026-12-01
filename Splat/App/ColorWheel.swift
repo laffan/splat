@@ -170,13 +170,13 @@ final class ColorWheelView: UIControl {
     private var drag: Drag?
 
     // Geometry, from the bounds.
-    private var center: CGPoint { CGPoint(x: bounds.midX, y: bounds.midY) }
+    private var wheelCenter: CGPoint { CGPoint(x: bounds.midX, y: bounds.midY) }
     private var outer: CGFloat { min(bounds.width, bounds.height) / 2 - 2 }
     private var thickness: CGFloat { outer * 0.17 }
     private var inner: CGFloat { outer - thickness }
     private var squareRect: CGRect {
         let side = (inner - 10) * sqrt(2)
-        return CGRect(x: center.x - side / 2, y: center.y - side / 2, width: side, height: side)
+        return CGRect(x: wheelCenter.x - side / 2, y: wheelCenter.y - side / 2, width: side, height: side)
     }
 
     override init(frame: CGRect) {
@@ -220,7 +220,7 @@ final class ColorWheelView: UIControl {
         let a = hue * 2 * .pi
         let mid = (outer + inner) / 2
         hueKnob.bounds = CGRect(x: 0, y: 0, width: thickness + 6, height: thickness + 6)
-        hueKnob.center = CGPoint(x: center.x + cos(a) * mid, y: center.y - sin(a) * mid)
+        hueKnob.center = CGPoint(x: wheelCenter.x + cos(a) * mid, y: wheelCenter.y - sin(a) * mid)
         hueKnob.fill = UIColor(hue: hue, saturation: 1, brightness: 1, alpha: 1)
         let r = squareRect
         squareKnob.bounds = CGRect(x: 0, y: 0, width: 26, height: 26)
@@ -235,7 +235,7 @@ final class ColorWheelView: UIControl {
 
     override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
         let p = touch.location(in: self)
-        let d = hypot(p.x - center.x, p.y - center.y)
+        let d = hypot(p.x - wheelCenter.x, p.y - wheelCenter.y)
         if d >= inner - 12 && d <= outer + 14 {
             drag = .hue
         } else if squareRect.insetBy(dx: -16, dy: -16).contains(p) {
@@ -258,7 +258,7 @@ final class ColorWheelView: UIControl {
     private func move(to p: CGPoint) {
         switch drag {
         case .hue:
-            var a = atan2(center.y - p.y, p.x - center.x) / (2 * .pi)
+            var a = atan2(wheelCenter.y - p.y, p.x - wheelCenter.x) / (2 * .pi)
             if a < 0 { a += 1 }
             hue = a
         case .square:
