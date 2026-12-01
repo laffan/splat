@@ -194,7 +194,14 @@ final class CanvasViewController: UIViewController {
         view.addSubview(loupe)
 
         buildPanel()
-        selectTool(.ink)
+        // The tools as they were last used.
+        if let saved = ToolSettings.load() {
+            for t in saved.tools { setPrefs(from: t) }
+            savedToolSettings = saved
+            selectTool(ToolKind(rawValue: saved.current).flatMap { prefs[$0] == nil ? nil : $0 } ?? .ink)
+        } else {
+            selectTool(.ink)
+        }
         if let e = r.setupError { showError(e) }
 
         // Open to the grid of drawings; the canvas waits underneath.
@@ -592,14 +599,19 @@ final class CanvasViewController: UIViewController {
 
     // MARK: - Presets
 
+    /// A tool's current settings as a preset.
+    private func preset(of kind: ToolKind) -> ToolPreset? {
+        guard let p = prefs[kind] else { return nil }
+        let sponge = kind == .sponge
+        return ToolPreset(tool: kind.rawValue, radius: p.radius, load: p.load, water: p.water,
+                          presence: p.presence, paintDensity: p.paintDensity,
+                          color: ToolPreset.components(of: p.color),
+                          shape: sponge ? p.shape : nil, patternSeed: sponge ? p.keptSeed : nil,
+                          soluble: kind == .pencil ? p.soluble : nil)
+    }
+
     private func savePreset() {
-        guard let p = prefs[currentTool] else { return }
-        let sponge = currentTool == .sponge
-        let preset = ToolPreset(tool: currentTool.rawValue, radius: p.radius, load: p.load, water: p.water,
-                                presence: p.presence, paintDensity: p.paintDensity,
-                                color: ToolPreset.components(of: p.color),
-                                shape: sponge ? p.shape : nil, patternSeed: sponge ? p.keptSeed : nil,
-                                soluble: currentTool == .pencil ? p.soluble : nil)
+        guard let preset = preset(of: currentTool) else { return }
         guard !presets.contains(preset) else { return }
         presets.append(preset)
         ToolPreset.save(presets)
@@ -607,6 +619,11 @@ final class CanvasViewController: UIViewController {
     }
 
     private func applyPreset(_ preset: ToolPreset) {
+        setPrefs(from: preset)
+        selectTool(preset.kind)
+    }
+
+    private func setPrefs(from preset: ToolPreset) {
         let kind = preset.kind
         guard var p = prefs[kind] else { return }
         p.radius = min(max(preset.radius, p.sizeRange.lowerBound), p.sizeRange.upperBound)
@@ -621,7 +638,18 @@ final class CanvasViewController: UIViewController {
         if kind == .pencil { p.soluble = preset.soluble ?? false }
         p.color = preset.uiColor
         prefs[kind] = p
-        selectTool(kind)
+    }
+
+    // Each tool's settings and the selected tool, kept across drawings and
+    // launches; written when they have changed (checked with the autosave).
+    private var savedToolSettings: ToolSettings?
+
+    private func saveToolSettings() {
+        let settings = ToolSettings(current: currentTool.rawValue,
+                                    tools: Self.toolOrder.compactMap { preset(of: $0) })
+        guard settings != savedToolSettings else { return }
+        settings.save()
+        savedToolSettings = settings
     }
 
     /// Each preset is its brush at its real width, against the sidebar's
@@ -1158,6 +1186,7 @@ final class CanvasViewController: UIViewController {
     /// mid-stroke and while a drawing opens or redraws (its canvas is not
     /// the drawing yet). A blank drawing is only written once it has a file.
     private func autosave(force: Bool = false) {
+        saveToolSettings()
         guard let r = renderer, !opening, !r.isRedrawing, !r.hasPendingLoad else { return }
         if !force && canvasView?.isDrawing == true { return }
         let doc = r.document

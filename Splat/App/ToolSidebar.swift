@@ -119,6 +119,26 @@ final class ScrubControl: UIControl {
     }
 }
 
+/// Each tool's settings as last used, and the selected tool: kept across
+/// drawings and launches.
+struct ToolSettings: Codable, Equatable {
+    var current: Int           // ToolKind.rawValue
+    var tools: [ToolPreset]
+
+    static func load() -> ToolSettings? {
+        guard let url = ToolPreset.settingsFile("ToolSettings.json"), let data = try? Data(contentsOf: url) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(ToolSettings.self, from: data)
+    }
+
+    func save() {
+        guard let url = ToolPreset.settingsFile("ToolSettings.json"),
+              let data = try? JSONEncoder().encode(self) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+}
+
 /// A saved tool with all its settings.
 struct ToolPreset: Codable, Equatable {
     var tool: Int              // ToolKind.rawValue
@@ -150,14 +170,32 @@ struct ToolPreset: Codable, Equatable {
 
     private static let key = "toolPresets.v1"
 
+    /// A file in Application Support, written as soon as the presets
+    /// change (user defaults are written lazily and can lose the last
+    /// changes when the app is stopped from Xcode).
+    static func settingsFile(_ name: String) -> URL? {
+        guard let base = try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                                      appropriateFor: nil, create: true) else { return nil }
+        return base.appendingPathComponent(name)
+    }
+
+    /// The saved presets: the file, or user defaults where presets were
+    /// kept before.
     static func load() -> [ToolPreset] {
+        let decoder = JSONDecoder()
+        if let url = settingsFile("Presets.json"), let data = try? Data(contentsOf: url),
+           let list = try? decoder.decode([ToolPreset].self, from: data) {
+            return list
+        }
         guard let data = UserDefaults.standard.data(forKey: key),
-              let list = try? JSONDecoder().decode([ToolPreset].self, from: data) else { return [] }
+              let list = try? decoder.decode([ToolPreset].self, from: data) else { return [] }
         return list
     }
 
     static func save(_ list: [ToolPreset]) {
-        if let data = try? JSONEncoder().encode(list) { UserDefaults.standard.set(data, forKey: key) }
+        guard let data = try? JSONEncoder().encode(list) else { return }
+        if let url = settingsFile("Presets.json") { try? data.write(to: url, options: .atomic) }
+        UserDefaults.standard.set(data, forKey: key)
     }
 
     /// The preset's icon: a short left-to-right stroke in its colour, drawn
