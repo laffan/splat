@@ -16,8 +16,15 @@ final class CanvasView: MTKView {
     private var heldSamples: [StylusSample] = []
     private var strokeStarted = false
 
-    /// True while the Pencil is down on the canvas.
-    var isDrawing: Bool { activeTouch != nil }
+    /// True while the Pencil is down on the canvas (a move-tool touch that
+    /// has not moved yet does not count; see Renderer.isMoving).
+    var isDrawing: Bool { activeTouch != nil && moveStart == nil }
+
+    /// The move tool: the Pencil (or one finger) drags the marks across the
+    /// paper instead of drawing.
+    var moveMode = false
+    /// Where a move-tool drag started (view points), until it ends.
+    private var moveStart: CGPoint?
 
     override init(frame: CGRect, device: MTLDevice?) {
         super.init(frame: frame, device: device)
@@ -39,7 +46,7 @@ final class CanvasView: MTKView {
         #if targetEnvironment(simulator)
         return true
         #else
-        return t.type == .pencil
+        return t.type == .pencil || (moveMode && t.type == .direct)
         #endif
     }
 
@@ -98,6 +105,11 @@ final class CanvasView: MTKView {
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard activeTouch == nil, let t = touches.first(where: { accepts($0) }) else { return }
         activeTouch = t
+        if moveMode {
+            // The preview starts once the touch actually moves.
+            moveStart = t.location(in: self)
+            return
+        }
         strokeStarted = false
         heldSamples.removeAll()
         let all = event?.coalescedTouches(for: t) ?? [t]
@@ -106,6 +118,16 @@ final class CanvasView: MTKView {
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let t = activeTouch, touches.contains(t) else { return }
+        if let start = moveStart {
+            let p = t.location(in: self)
+            let shift = CGPoint(x: p.x - start.x, y: p.y - start.y)
+            if renderer?.isMoving != true {
+                guard hypot(shift.x, shift.y) >= 3 else { return }
+                renderer?.beginMove()
+            }
+            renderer?.updateMove(viewTranslation: shift, scale: contentScaleFactor)
+            return
+        }
         // Apple Pencil reports at 240 Hz; UIKit batches the extra samples
         // into coalesced touches delivered with each 120 Hz event.
         let all = event?.coalescedTouches(for: t) ?? [t]
@@ -114,6 +136,16 @@ final class CanvasView: MTKView {
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let t = activeTouch, touches.contains(t) else { return }
+        if let start = moveStart {
+            let p = t.location(in: self)
+            if renderer?.isMoving == true {
+                renderer?.endMove(viewTranslation: CGPoint(x: p.x - start.x, y: p.y - start.y),
+                                  scale: contentScaleFactor)
+            }
+            moveStart = nil
+            activeTouch = nil
+            return
+        }
         let all = event?.coalescedTouches(for: t) ?? [t]
         for touch in all.dropLast() { feed(touch) }
         let last = sample(t)
@@ -125,6 +157,12 @@ final class CanvasView: MTKView {
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let t = activeTouch, touches.contains(t) else { return }
+        if moveStart != nil {
+            renderer?.cancelMove()
+            moveStart = nil
+            activeTouch = nil
+            return
+        }
         if strokeStarted { renderer?.strokeEnded(nil) }
         heldSamples.removeAll()
         strokeStarted = false

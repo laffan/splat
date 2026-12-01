@@ -911,6 +911,25 @@ kernel void k_dryAll(constant SplatUniforms& U                   [[buffer(BUF_UN
 }
 
 // ---------------------------------------------------------------------------
+// Move: one layer slides by U.rectOrigin canvas pixels. TEX_SHIFT_SRC holds
+// the layer as it was; pixels the move uncovers take U.tool.color, the
+// layer's cleared value (see k_canvasClear). Over a tile list.
+// ---------------------------------------------------------------------------
+kernel void k_shiftLayer(constant SplatUniforms& U                [[buffer(BUF_UNIFORMS)]],
+                         device const uint* tiles                  [[buffer(BUF_TILES)]],
+                         texture2d<float, access::read> src        [[texture(TEX_SHIFT_SRC)]],
+                         texture2d<float, access::write> dst       [[texture(TEX_SHIFT_DST)]],
+                         uint2 tg [[threadgroup_position_in_grid]],
+                         uint2 tid [[thread_position_in_threadgroup]])
+{
+    int2 p = tilePixel(tiles[tg.x], tid);
+    if (!insideCanvas(p, U)) return;
+    int2 q = p - U.rectOrigin;
+    float4 v = insideCanvas(q, U) ? src.read(splat::toU2(q)) : U.tool.color;
+    dst.write(v, splat::toU2(p));
+}
+
+// ---------------------------------------------------------------------------
 // Composite + lighting into the display texture, over a tile list.
 // ---------------------------------------------------------------------------
 static inline float2 heights(float4 pa, float4 sf, float4 ol, float4 wet, constant SplatUniforms& U)
@@ -928,6 +947,7 @@ static inline float2 gatherHeights(int2 q, constant SplatUniforms& U,
                                    texture2d<float, access::read> ink)
 {
     uint2 c = splat::toU2(clampToCanvas(q, U));
+    if (U.flags == SPLAT_COMPOSITE_PAPER) return heights(paper.read(c), float4(0.0f), float4(0.0f), float4(0.0f), U);
     return heights(paper.read(c), surf.read(c), oil.read(c), ink.read(c), U);
 }
 
@@ -951,10 +971,12 @@ kernel void k_composite(constant SplatUniforms& U               [[buffer(BUF_UNI
     int2 p = tilePixel(tile.x, tid);
     uint2 c = splat::toU2(clampToCanvas(p, U));
 
+    // The paper alone (move preview): every layer reads as just cleared.
+    bool paperOnly = U.flags == SPLAT_COMPOSITE_PAPER;
     float4 pa = paper.read(c);
-    float4 sf = surf.read(c);
-    float4 ol = oil.read(c);
-    float4 wet = ink.read(c);
+    float4 sf = paperOnly ? float4(0.0f) : surf.read(c);
+    float4 ol = paperOnly ? float4(0.0f) : oil.read(c);
+    float4 wet = paperOnly ? float4(0.0f) : ink.read(c);
 
     // Read each interior surface/water height once for the four lighting
     // stencils that need it. Only the boundary lanes fetch a halo texel.
@@ -971,20 +993,20 @@ kernel void k_composite(constant SplatUniforms& U               [[buffer(BUF_UNI
 
     bool clear = U.flags == SPLAT_COMPOSITE_CLEAR;
     splat::CompositeIn ci;
-    ci.base = base.read(c);
+    ci.base = paperOnly ? float4(1.0f) : base.read(c);
     ci.paper = clear ? float3(1.0f) : splat::paperAlbedo(U.surfaceKind, pa.z, pa.w);
-    ci.lead = lead.read(c).xyz;
+    ci.lead = paperOnly ? float3(0.0f) : lead.read(c).xyz;
     ci.oilC = ol.xyz;
     ci.oilV = ol.w;
     ci.dryH = sf.z;
     ci.graphite = sf.x;
     ci.burnish = sf.y;
-    float4 inkStain = stain.read(c);
+    float4 inkStain = paperOnly ? float4(0.0f) : stain.read(c);
     ci.stain = inkStain.xyz;
     ci.body = inkStain.w;
     ci.susp = wet.xyz;
     ci.water = wet.w;
-    ci.moist = saturate(coarseAt(field, p, U).z);
+    ci.moist = paperOnly ? 0.0f : saturate(coarseAt(field, p, U).z);
     ci.paperH = clear ? 0.5f : pa.x;
     ci.wc = height[i].y;
     ci.hl = height[i - 1].x;     ci.wl = height[i - 1].y;
@@ -1018,27 +1040,44 @@ vertex DisplayVertexOut v_display(uint vid [[vertex_id]])
     return o;
 }
 
+// Bilinear taps averaged over a screen pixel's footprint (n x n).
+static inline float4 displayTap(texture2d<float, access::sample> image, float2 cp, float2 size,
+                                float footprint, int n)
+{
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    if (n == 1) return image.sample(s, cp / size);
+    float4 acc = float4(0.0f);
+    for (int j = 0; j < n; ++j) {
+        for (int i = 0; i < n; ++i) {
+            float2 o = (splat::f2(float(i), float(j)) + 0.5f) / float(n) - 0.5f;
+            acc += image.sample(s, (cp + o * footprint) / size);
+        }
+    }
+    return acc / float(n * n);
+}
+
 fragment float4 f_display(DisplayVertexOut in                     [[stage_in]],
                           constant SplatDisplayUniforms& D        [[buffer(0)]],
-                          texture2d<float, access::sample> image  [[texture(0)]])
+                          texture2d<float, access::sample> image  [[texture(0)]],
+                          texture2d<float, access::sample> paperOnly [[texture(1)]],
+                          texture2d<float, access::sample> marks  [[texture(2)]])
 {
     float2 cp = (in.position.xy - D.offset) / D.scale;
     if (cp.x < 0.0f || cp.y < 0.0f || cp.x >= D.canvasSize.x || cp.y >= D.canvasSize.y) {
         return splat::f4(0.17f, 0.17f, 0.18f, 1.0f);
     }
-    constexpr sampler s(filter::linear, address::clamp_to_edge);
     // A canvas larger than the view is shown smaller than its pixels:
     // average an n x n grid of bilinear taps over the screen pixel's
     // footprint instead of skipping canvas pixels (which would alias).
     float footprint = 1.0f / max(D.scale, 1e-3f);
     int n = clamp(int(ceil(footprint - 0.01f)), 1, 4);
-    if (n == 1) return image.sample(s, cp / D.canvasSize);
-    float4 acc = float4(0.0f);
-    for (int j = 0; j < n; ++j) {
-        for (int i = 0; i < n; ++i) {
-            float2 o = (splat::f2(float(i), float(j)) + 0.5f) / float(n) - 0.5f;
-            acc += image.sample(s, (cp + o * footprint) / D.canvasSize);
-        }
-    }
-    return acc / float(n * n);
+    if (D.moving < 0.5f) return displayTap(image, cp, D.canvasSize, footprint, n);
+    // Dragging with the move tool: the marks (composited on white, alpha =
+    // paint hiding the paper) slide over the paper, which stays put.
+    // Transparent media multiply; opaque paint covers.
+    float4 under = displayTap(paperOnly, cp, D.canvasSize, footprint, n);
+    float2 q = cp - D.shift;
+    if (q.x < 0.0f || q.y < 0.0f || q.x >= D.canvasSize.x || q.y >= D.canvasSize.y) return under;
+    float4 m = displayTap(marks, q, D.canvasSize, footprint, n);
+    return splat::f4(splat::lerp(under.xyz * m.xyz, m.xyz, saturate(m.w)), 1.0f);
 }

@@ -68,6 +68,8 @@
 #define TEX_BRUSH_LEAD_IN  17  // sponge: rgb = density of the graphite it carries, a = graphite amount
 #define TEX_BRUSH_LEAD_OUT 18
 #define TEX_SOLUBLE     19  // r = share of the pencil laid here that water can dissolve (water-soluble leads)
+#define TEX_SHIFT_SRC   20  // k_shiftLayer: a copy of one layer as it was before the move
+#define TEX_SHIFT_DST   21  // k_shiftLayer: that layer, moved
 
 #define BUF_UNIFORMS    0
 #define BUF_DABS        1
@@ -89,6 +91,7 @@
 // k_composite modes (SplatUniforms.flags)
 #define SPLAT_COMPOSITE_VIEW   0   // on the current paper
 #define SPLAT_COMPOSITE_CLEAR  1   // on flat white, alpha = paint covering the paper (export)
+#define SPLAT_COMPOSITE_PAPER  2   // the current paper alone, as if every layer were empty (move preview)
 
 #define SPLAT_KERNEL_FLAG_FULL 1
 
@@ -183,9 +186,8 @@ typedef struct {
     simd_float2 canvasSize;  // canvas pixels
     simd_float2 offset;      // drawable pixels of the canvas origin
     float scale;             // drawable pixels per canvas pixel
-    float pad0;
-    float pad1;
-    float pad2;
+    float moving;            // 1 while the move tool drags the marks (textures 1 and 2 bound)
+    simd_float2 shift;       // canvas pixels the marks are dragged by (while moving)
 } SplatDisplayUniforms;      // 32 bytes
 
 // ---------------------------------------------------------------------------

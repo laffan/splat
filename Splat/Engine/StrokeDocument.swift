@@ -72,6 +72,9 @@ public enum DocumentEvent {
     /// How long a typical ink stroke stays wet from here on, in seconds
     /// (nil: the paper's natural drying).
     case dryTime(seconds: Float?, time: Double)
+    /// The move tool: everything dries, then the marks slide by `offset`
+    /// reference pixels over the paper (what passes the edge is cut off).
+    case move(offset: SIMD2<Float>, time: Double)
 
     /// Document time at which the event starts.
     public var time: Double {
@@ -80,6 +83,7 @@ public enum DocumentEvent {
         case .dry(let t): return t
         case .surface(_, let t): return t
         case .dryTime(_, let t): return t
+        case .move(_, let t): return t
         }
     }
 }
@@ -197,12 +201,17 @@ public final class StrokeDocument {
         append(.surface(kind: kind, time: time), undoable: false)
     }
 
+    public func recordMove(_ offset: SIMD2<Float>, time: Double) {
+        endStroke()
+        append(.move(offset: offset, time: time), undoable: true)
+    }
+
     public func recordDryTime(_ seconds: Float?, time: Double) {
         endStroke()
         append(.dryTime(seconds: seconds, time: time), undoable: false)
     }
 
-    /// Mirrors the renderer's Undo: removes the latest stroke or Dry that
+    /// Mirrors the renderer's Undo: removes the latest stroke, Dry or move that
     /// is still within the undo levels.
     public func undo() {
         endStroke()
@@ -261,16 +270,37 @@ public final class StrokeDocument {
                                  paperOrigin: paperOrigin + origin,
                                  density: density * Float(longEdge) / fullLong)
         doc.dryTime = dryTime
-        for e in events {
+        // How far later moves carry each event's marks: a stroke moved into
+        // the region counts as near it.
+        var later = [SIMD2<Float>](repeating: SIMD2<Float>(0, 0), count: events.count)
+        var carried = SIMD2<Float>(0, 0)
+        for i in events.indices.reversed() {
+            later[i] = carried
+            if case .move(let offset, _) = events[i] { carried += offset }
+        }
+        for (i, e) in events.enumerated() {
             switch e {
             case .stroke(let stroke):
-                let parts = onlyInside ? StrokeDocument.parts(of: stroke, near: origin, size: cropSize)
-                                       : [stroke]
+                var parts = [stroke]
+                if onlyInside {
+                    let here = StrokeDocument.parts(of: stroke, near: origin, size: cropSize)
+                    var there: [RecordedStroke] = []
+                    if later[i] != SIMD2<Float>(0, 0) {
+                        var moved = stroke
+                        for j in moved.samples.indices { moved.samples[j].position += later[i] }
+                        there = StrokeDocument.parts(of: moved, near: origin, size: cropSize)
+                        for k in there.indices {
+                            for j in there[k].samples.indices { there[k].samples[j].position -= later[i] }
+                        }
+                    }
+                    // Near the region both before and after a move: keep it whole.
+                    parts = there.isEmpty ? here : here.isEmpty ? there : [stroke]
+                }
                 for var part in parts {
                     for i in part.samples.indices { part.samples[i].position -= origin }
                     doc.append(.stroke(part), undoable: false)
                 }
-            case .dry, .surface, .dryTime:
+            case .dry, .surface, .dryTime, .move:
                 doc.append(e, undoable: false)
             }
         }
@@ -335,7 +365,8 @@ public final class StrokeDocument {
 /// undo its last strokes as after a redraw.
 extension StrokeDocument {
     private static let magic: UInt32 = 0x544C_5053   // "SPLT"
-    private static let fileVersion: UInt32 = 1
+    // 2: move events.
+    private static let fileVersion: UInt32 = 2
 
     public enum FileError: Error { case notADocument, newerVersion, damaged }
 
@@ -373,6 +404,8 @@ extension StrokeDocument {
                 w.u8(2); w.i32(Int32(kind)); w.f64(time)
             case .dryTime(let seconds, let time):
                 w.u8(3); w.f32(seconds ?? .nan); w.f64(time)
+            case .move(let offset, let time):
+                w.u8(4); w.f32(offset.x); w.f32(offset.y); w.f64(time)
             }
         }
         return w.data
@@ -431,6 +464,10 @@ extension StrokeDocument {
             case 3:
                 let s = try r.f32()
                 doc.append(.dryTime(seconds: s.isNaN ? nil : s, time: try r.f64()), undoable: false)
+            case 4:
+                let offset = SIMD2<Float>(try r.f32(), try r.f32())
+                guard offset.x.isFinite, offset.y.isFinite else { throw FileError.damaged }
+                doc.append(.move(offset: offset, time: try r.f64()), undoable: false)
             default:
                 throw FileError.damaged
             }

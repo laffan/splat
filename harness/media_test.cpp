@@ -908,6 +908,103 @@ void solubleDrag()
     check(trail[1] > trail[0] * 1.3 + 5, "more brush presence drags more dissolved pencil along the stroke");
 }
 
+// The move tool: a drawing of wet ink over pencil and oil, moved by
+// (30, 12) px. Every dry layer lands exactly where it should, the strip it
+// uncovers is bare paper, and the preview shown while dragging (marks on
+// white over the paper) is close to the result on light and dark paper.
+void moveTool()
+{
+    for (int kind : {SPLAT_SURFACE_WATERCOLOR, SPLAT_SURFACE_GRAPH | SPLAT_SURFACE_DARK_BIT}) {
+        Engine e;
+        e.init(160, 96, kind, 264.0f / 25.4f);
+        e.U.tool.kind = SPLAT_TOOL_PENCIL;
+        e.U.tool.radius = 3;
+        e.U.tool.load = 1;
+        e.U.tool.water = 1;
+        e.U.tool.color = {.6f, .04f, .03f, 1};
+        for (float x = 30; x <= 110; x += 10) {
+            std::vector<SplatDab> line;
+            for (float y = 14; y <= 70; y += 2) {
+                auto d = contact(x, y, .8f);
+                d.dir = {0, 1};
+                d.ds = 2;
+                d.dt = 1.0f / 240;
+                line.push_back(d);
+            }
+            e.pencil(line);
+        }
+        e.U.tool.kind = SPLAT_TOOL_OIL;
+        e.U.tool.radius = 7;
+        e.U.tool.load = 1;
+        e.U.tool.paintDensity = .5f;
+        e.U.tool.color = {.95f, .8f, .1f, 1};
+        std::vector<SplatDab> oil;
+        for (float x = 24; x <= 120; x += 1.5f) {
+            auto d = contact(x, 60, .7f);
+            d.ds = 1.5f;
+            d.dt = 1.0f / 240;
+            d.speed = 360;
+            d.travel = x - 24;
+            oil.push_back(d);
+        }
+        e.oilBrushLoad(oil[0], 1);
+        for (auto& d : oil) e.oilDab(d);
+        e.U.tool.kind = SPLAT_TOOL_INK;
+        e.U.tool.load = .8f;
+        e.U.tool.water = .4f;
+        e.U.tool.radius = 8;
+        e.U.tool.color = {.02f, .05f, .3f, 1};
+        std::vector<SplatDab> across;
+        for (float x = 20; x <= 120; x += 3) {
+            auto d = contact(x, 34, .7f);
+            d.ds = 3;
+            d.dt = 1.0f / 120;
+            d.speed = 360;
+            across.push_back(d);
+        }
+        e.oilBrushLoad(across[0], 0, SPLAT_EXCHANGE_INK);
+        e.beginInkStroke(.1);
+        for (auto& d : across) {
+            e.inkDeposit({d}, .1);
+            e.brushDab(d, SPLAT_EXCHANGE_INK, .1);
+        }
+        for (int i = 0; i < 20; ++i) e.inkSimStep(1.0f / 60);
+
+        const int dx = 30, dy = 12;
+        Engine dried = e;
+        dried.dryAll();
+        std::vector<uint8_t> preview;
+        e.movePreview(dx, dy, preview);
+        e.moveMarks(dx, dy);
+        bool exact = true, bare = true;
+        for (int y = 0; y < e.H; ++y)
+            for (int x = 0; x < e.W; ++x) {
+                int qx = x - dx, qy = y - dy;
+                for (Tex4 Engine::*t : {&Engine::base, &Engine::surf, &Engine::stain, &Engine::lead, &Engine::soluble}) {
+                    float4 v = (e.*t).read(x, y);
+                    float4 want = qx >= 0 && qy >= 0 ? (dried.*t).read(qx, qy)
+                                                     : (t == &Engine::base ? float4(1.0f) : float4(0.0f));
+                    if (v.x != want.x || v.y != want.y || v.z != want.z || v.w != want.w)
+                        (qx >= 0 && qy >= 0 ? exact : bare) = false;
+                }
+            }
+        std::vector<uint8_t> moved;
+        e.composite(moved);
+        double diff = 0, worst = 0;
+        for (size_t i = 0; i < moved.size(); ++i) {
+            double d = std::abs(int(moved[i]) - int(preview[i]));
+            diff += d;
+            worst = std::max(worst, d);
+        }
+        diff /= double(moved.size());
+        std::printf("move tool (%s): preview differs from the moved drawing by %.2f/255 on average (largest %.0f)\n",
+                    kind == SPLAT_SURFACE_WATERCOLOR ? "watercolour" : "dark graph", diff, worst);
+        check(exact, "moving the drawing carries every dry layer by the drag");
+        check(bare, "the strip a move uncovers is bare paper");
+        check(diff < 6, "the move preview looks like the moved drawing");
+    }
+}
+
 int main()
 {
     auto light = pencilLine(.2f), medium = pencilLine(.50f), heavy = pencilLine(1.0f);
@@ -947,6 +1044,7 @@ int main()
     pencilColour();
     solublePencil();
     solubleDrag();
+    moveTool();
     double smooth = hairLines(0, .3f), marked = hairLines(1, .3f), washed = hairLines(1, 1);
     std::printf("hair lines across the stroke: presence 0 %.4f, presence 1 %.4f, presence 1 in a wash %.4f\n",
                 smooth, marked, washed);

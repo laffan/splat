@@ -102,6 +102,23 @@ final class CanvasViewController: UIViewController {
 
     private var currentTool: ToolKind = .ink
     private var currentSurface: SurfaceKind = .flat
+    /// The colour tool used last (the eyedropper sets its colour while the
+    /// sponge, which has none, is selected).
+    private var lastColorTool: ToolKind = .ink
+    /// The move tool: the Pencil drags the marks instead of drawing. The
+    /// brush selected before stays current underneath.
+    private var moveMode = false
+    private var moveButton = UIButton()
+
+    // Eyedropper: hold a finger still on the canvas. The ring shows the
+    // colour under it (top) against the current one (bottom); lifting the
+    // finger takes it.
+    private let loupe = EyedropperLoupe()
+    private var picking = false
+    private var pickInFlight = false
+    private var pendingPick: CGPoint?
+    private var pickedColor: UIColor?
+    private var applyPickWhenDone = false
 
     private var prefs: [ToolKind: ToolPrefs] = [
         // Ink starts at 70% load, 50% water and a 30 px brush.
@@ -154,10 +171,17 @@ final class CanvasViewController: UIViewController {
         undoTap.numberOfTouchesRequired = 2
         undoTap.require(toFail: pinch)
         undoTap.require(toFail: pan)
-        for g in [pinch, pan, undoTap] as [UIGestureRecognizer] {
+        // One finger held still: the eyedropper.
+        let hold = UILongPressGestureRecognizer(target: self, action: #selector(longPressed(_:)))
+        hold.minimumPressDuration = 0.45
+        hold.allowableMovement = 8
+        hold.delegate = self
+        for g in [pinch, pan, undoTap, hold] as [UIGestureRecognizer] {
             g.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
             cv.addGestureRecognizer(g)
         }
+        loupe.isHidden = true
+        view.addSubview(loupe)
 
         buildPanel()
         selectTool(.ink)
@@ -342,6 +366,24 @@ final class CanvasViewController: UIViewController {
             b.heightAnchor.constraint(equalToConstant: 50).isActive = true
             toolColumn.addArrangedSubview(b)
             paletteButtons[kind] = b
+        }
+        // The move tool, below the brushes.
+        do {
+            var config = UIButton.Configuration.plain()
+            config.image = UIImage(systemName: "arrow.up.and.down.and.arrow.left.and.right")
+            config.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 20, weight: .regular)
+            config.cornerStyle = .medium
+            config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 2, bottom: 6, trailing: 2)
+            let b = UIButton(configuration: config)
+            b.accessibilityLabel = "Move"
+            b.accessibilityHint = "Drag to move the drawing on the paper"
+            b.largeContentTitle = "Move"
+            b.showsLargeContentViewer = true
+            b.addAction(UIAction { [weak self] _ in self?.selectMove() }, for: .touchUpInside)
+            b.widthAnchor.constraint(equalToConstant: 56).isActive = true
+            b.heightAnchor.constraint(equalToConstant: 50).isActive = true
+            toolColumn.addArrangedSubview(b)
+            moveButton = b
         }
 
         // The selected tool's settings: hold one and slide up or down.
@@ -673,6 +715,8 @@ final class CanvasViewController: UIViewController {
 
     private func selectTool(_ kind: ToolKind) {
         currentTool = kind
+        if kind != .sponge { lastColorTool = kind }
+        setMoveMode(false)
         updateToolPalette()
         guard let p = prefs[kind] else { return }
         // The settings sit under the selected tool's icon.
@@ -711,6 +755,19 @@ final class CanvasViewController: UIViewController {
         pushTool()
     }
 
+    /// The move tool: the brush stays selected underneath, its settings
+    /// put away until a brush is chosen again.
+    private func selectMove() {
+        setMoveMode(true)
+        toolOptions.removeFromSuperview()
+        updateToolPalette()
+    }
+
+    private func setMoveMode(_ on: Bool) {
+        moveMode = on
+        canvasView?.moveMode = on
+    }
+
     private func pushTool() {
         guard let p = prefs[currentTool] else { return }
         var t = ToolState(kind: currentTool, radius: p.radius, load: p.load, water: p.water,
@@ -746,8 +803,9 @@ final class CanvasViewController: UIViewController {
 
     /// The brush palette fills the current tool's button.
     private func updateToolPalette() {
-        for (kind, b) in paletteButtons {
-            let on = kind == currentTool
+        let buttons: [(ToolKind?, UIButton)] = paletteButtons.map { ($0.key, $0.value) } + [(nil, moveButton)]
+        for (kind, b) in buttons {
+            let on = kind == nil ? moveMode : (!moveMode && kind == currentTool)
             var config = b.configuration
             config?.background.backgroundColor = on ? UIColor.tintColor : UIColor.clear
             config?.baseForegroundColor = on ? UIColor.white : UIColor.label
@@ -1175,6 +1233,86 @@ final class CanvasViewController: UIViewController {
         undoTapped()
     }
     @objc private func dryTapped() { renderer?.dryAll() }
+
+    // MARK: - Eyedropper
+
+    @objc private func longPressed(_ g: UILongPressGestureRecognizer) {
+        guard let cv = canvasView else { return }
+        let p = g.location(in: cv)
+        switch g.state {
+        case .began:
+            // Not while the Pencil draws or drags.
+            guard canvasView?.isDrawing != true, renderer?.isMoving != true else { return }
+            picking = true
+            pickedColor = nil
+            applyPickWhenDone = false
+            let current = prefs[colorTarget]?.color ?? .black
+            loupe.show(new: current, old: current)
+            loupe.center = cv.convert(p, to: view)
+            loupe.isHidden = false
+            view.bringSubviewToFront(loupe)
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            requestPick(at: p)
+        case .changed:
+            guard picking else { return }
+            loupe.center = cv.convert(p, to: view)
+            requestPick(at: p)
+        case .ended:
+            guard picking else { return }
+            applyPickWhenDone = true
+            requestPick(at: p)
+        default:
+            // Cancelled (a second finger, the Pencil): nothing changes.
+            picking = false
+            applyPickWhenDone = false
+            pendingPick = nil
+            loupe.isHidden = true
+        }
+    }
+
+    /// The tool the eyedropper's colour goes to.
+    private var colorTarget: ToolKind { currentTool == .sponge ? lastColorTool : currentTool }
+
+    /// One read at a time; the newest place waits for the one in flight.
+    private func requestPick(at p: CGPoint) {
+        if pickInFlight {
+            pendingPick = p
+            return
+        }
+        guard let cv = canvasView, let r = renderer else {
+            if applyPickWhenDone { finishPick() }
+            return
+        }
+        pickInFlight = true
+        r.pickColor(atViewPoint: p, scale: cv.contentScaleFactor) { [weak self] c in
+            guard let self = self else { return }
+            self.pickInFlight = false
+            guard self.picking else { return }
+            if let c = c {
+                let colour = UIColor(red: CGFloat(c.x), green: CGFloat(c.y), blue: CGFloat(c.z), alpha: 1)
+                self.pickedColor = colour
+                self.loupe.show(new: colour, old: self.prefs[self.colorTarget]?.color ?? .black)
+            }
+            if let next = self.pendingPick {
+                self.pendingPick = nil
+                self.requestPick(at: next)
+            } else if self.applyPickWhenDone {
+                self.finishPick()
+            }
+        }
+    }
+
+    private func finishPick() {
+        picking = false
+        applyPickWhenDone = false
+        loupe.isHidden = true
+        let target = colorTarget
+        guard let c = pickedColor, var p = prefs[target] else { return }
+        p.color = c
+        prefs[target] = p
+        if target == currentTool { colorWell.selectedColor = c }
+        pushTool()
+    }
     @objc private func clearTapped() { renderer?.clear() }
 
     // MARK: - Export
@@ -1236,6 +1374,66 @@ final class CanvasViewController: UIViewController {
 /// kind of setting (background, scale), each with its own page of controls.
 /// The controls belong to the canvas view controller; this only lays them
 /// out. Add a tab by passing another (title, page).
+extension CanvasViewController: UIGestureRecognizerDelegate {
+    // A resting palm is not a finger held still: skip broad contacts.
+    func gestureRecognizer(_ g: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        guard g is UILongPressGestureRecognizer else { return true }
+        return touch.majorRadius < 30
+    }
+
+    func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
+        guard g is UILongPressGestureRecognizer else { return true }
+        return canvasView?.isDrawing != true && renderer?.isMoving != true
+    }
+}
+
+/// The eyedropper's ring around the finger: the colour under it on top,
+/// the current colour below.
+final class EyedropperLoupe: UIView {
+    private let picked = CAShapeLayer()
+    private let current = CAShapeLayer()
+    private let rims = CAShapeLayer()
+
+    init(diameter: CGFloat = 112) {
+        super.init(frame: CGRect(x: 0, y: 0, width: diameter, height: diameter))
+        isUserInteractionEnabled = false
+        let ring: CGFloat = 18
+        let centre = CGPoint(x: diameter / 2, y: diameter / 2)
+        let radius = diameter / 2 - ring / 2 - 2
+        // UIKit angles run clockwise from +x: pi to 2 pi is the top half.
+        for (half, from, to) in [(picked, CGFloat.pi, 2 * CGFloat.pi), (current, CGFloat(0), CGFloat.pi)] {
+            half.path = UIBezierPath(arcCenter: centre, radius: radius, startAngle: from, endAngle: to,
+                                     clockwise: true).cgPath
+            half.fillColor = nil
+            half.lineWidth = ring
+            layer.addSublayer(half)
+        }
+        let edges = UIBezierPath(arcCenter: centre, radius: radius + ring / 2, startAngle: 0,
+                                 endAngle: 2 * .pi, clockwise: true)
+        edges.append(UIBezierPath(arcCenter: centre, radius: radius - ring / 2, startAngle: 0,
+                                  endAngle: 2 * .pi, clockwise: true))
+        rims.path = edges.cgPath
+        rims.fillColor = nil
+        rims.strokeColor = UIColor.white.cgColor
+        rims.lineWidth = 1.5
+        layer.addSublayer(rims)
+        layer.shadowColor = UIColor.black.cgColor
+        layer.shadowOpacity = 0.35
+        layer.shadowRadius = 4
+        layer.shadowOffset = .zero
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    func show(new: UIColor, old: UIColor) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        picked.strokeColor = new.cgColor
+        current.strokeColor = old.cgColor
+        CATransaction.commit()
+    }
+}
+
 private final class CanvasSettingsViewController: UIViewController {
 
     private let tabControl: UISegmentedControl

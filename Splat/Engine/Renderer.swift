@@ -236,6 +236,15 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var spongeCarriesPaint = false
     private var blockGrid: CanvasTiles!
     private var pendingBlocks = TileSet(capacity: 0)
+    /// Undo blocks that may hold marks (never fewer): a move saves and
+    /// shifts only these and where they land.
+    private var contentBlocks = TileSet(capacity: 0)
+    // The move tool's preview while a drag is under way: the paper alone
+    // and the marks on white, composited when the drag starts, and the
+    // drag so far in canvas pixels (nil when not dragging).
+    private var movePaper: MTLTexture?
+    private var moveMarks: MTLTexture?
+    private var moveShift: SIMD2<Float>?
     private var dirty = TileSet(capacity: 0)
     private var dabBins = DabBins(capacity: 0)
 
@@ -282,6 +291,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         case load(StrokeDocument)
         case export(transparent: Bool, completion: (Data?) -> Void)
         case thumbnail(maxSide: Int, completion: (Data?, Int, Int) -> Void)
+        case pick(center: SIMD2<Int>, radius: Int, completion: (SIMD3<Float>?) -> Void)
+        case moveBegin
+        case move(SIMD2<Int>)
+        case moveCancel
     }
     private var edits: [Edit] = [.surface(.flat), .clear]
     private var needsFullComposite = true
@@ -335,7 +348,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         let names = ["k_paperInit", "k_canvasClear", "k_coarsePaper", "k_coarseClear", "k_pencil", "k_inkDeposit",
                      "k_inkFine", "k_inkCopy", "k_inkCoarse", "k_coarseCopy", "k_oilBrushLoad",
-                     "k_oilBrush", "k_oilCanvas", "k_dryAll", "k_composite"]
+                     "k_oilBrush", "k_oilCanvas", "k_dryAll", "k_composite", "k_shiftLayer"]
         for n in names {
             guard let f = lib.makeFunction(name: n) else {
                 throw NSError(domain: "Splat", code: 2,
@@ -428,6 +441,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         fastCompositeLater = TileSet(capacity: n)
         blockGrid = CanvasTiles(width: w, height: h, side: undoBlockSize)
         pendingBlocks = TileSet(capacity: blockGrid.count)
+        contentBlocks = TileSet(capacity: blockGrid.count)
+        movePaper = nil; moveMarks = nil; moveShift = nil
         dirty = TileSet(capacity: n)
         dabBins = DabBins(capacity: n)
         for _ in 0..<Self.frameSlots {
@@ -498,6 +513,73 @@ final class Renderer: NSObject, MTKViewDelegate {
         if strokes.isActive { strokeEnded(nil) }
         document.recordDry(time: documentTime(CACurrentMediaTime()))
         enqueue(.dry)
+    }
+
+    // MARK: - Eyedropper
+
+    /// The colour shown at a view point, as sRGB 0...1, averaged over a
+    /// small disc about a view point across; nil off the canvas. Read from
+    /// the picture as last shown. `completion` runs on the main queue.
+    func pickColor(atViewPoint p: CGPoint, scale: CGFloat, completion: @escaping (SIMD3<Float>?) -> Void) {
+        let c = canvasPoint(fromViewPoint: p, scale: scale)
+        guard canvasWidth > 0, c.x >= 0, c.y >= 0, c.x < Float(canvasWidth), c.y < Float(canvasHeight) else {
+            completion(nil)
+            return
+        }
+        let m = displayMapping()
+        let r = min(max(Int((Float(scale) / max(m.scale, 1e-3)).rounded()), 1), 24)
+        edits.append(.pick(center: SIMD2<Int>(Int(c.x), Int(c.y)), radius: r, completion: completion))
+    }
+
+    // MARK: - Move tool
+
+    /// True while the move tool drags the marks.
+    var isMoving: Bool { moveShift != nil }
+
+    /// A drag with the move tool starts: the marks slide over the paper in
+    /// the view until it ends.
+    func beginMove() {
+        guard replay == nil, canvasWidth > 0, moveShift == nil else { return }
+        if strokes.isActive { strokeEnded(nil) }
+        moveShift = SIMD2<Float>(0, 0)
+        edits.append(.moveBegin)
+    }
+
+    /// The drag so far, in view points.
+    func updateMove(viewTranslation t: CGPoint, scale: CGFloat) {
+        guard moveShift != nil else { return }
+        moveShift = moveDelta(t, scale: scale)
+        needsPresent = true
+    }
+
+    /// The drag ends: everything wet dries (as Dry) and the marks move by
+    /// whole canvas pixels. What goes past the edge is cut off; Undo
+    /// brings it back.
+    func endMove(viewTranslation t: CGPoint, scale: CGFloat) {
+        guard moveShift != nil else { return }
+        let d = moveDelta(t, scale: scale)
+        guard d.x != 0 || d.y != 0 else { cancelMove(); return }
+        moveShift = d
+        document.recordMove(d / document.scale, time: documentTime(CACurrentMediaTime()))
+        enqueue(.move(SIMD2<Int>(Int(d.x), Int(d.y))))
+    }
+
+    func cancelMove() {
+        guard moveShift != nil else { return }
+        edits.append(.moveCancel)
+    }
+
+    private func moveDelta(_ t: CGPoint, scale: CGFloat) -> SIMD2<Float> {
+        let m = displayMapping()
+        return (SIMD2<Float>(Float(t.x), Float(t.y)) * Float(scale) / max(m.scale, 1e-3))
+            .rounded(.toNearestOrAwayFromZero)
+    }
+
+    private func endMovePreview() {
+        moveShift = nil
+        movePaper = nil
+        moveMarks = nil
+        needsPresent = true
     }
 
     func undo() {
@@ -774,6 +856,10 @@ final class Renderer: NSObject, MTKViewDelegate {
             case .dryTime(let seconds, _):
                 enqueue(.dryTime(seconds))
                 r.next += 1
+            case .move(let offset, _):
+                let d = (offset * r.doc.scale).rounded(.toNearestOrAwayFromZero)
+                enqueue(.move(SIMD2<Int>(Int(d.x), Int(d.y))))
+                r.next += 1
             }
         }
     }
@@ -875,6 +961,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 inkTiles.reset()
                 oilTiles.clear()
                 solubleTiles.clear()
+                contentBlocks.clear()
                 needsFullComposite = true
             case .load(let doc):
                 // A new canvas for the document: size, paper, empty layers,
@@ -896,6 +983,8 @@ final class Renderer: NSObject, MTKViewDelegate {
                 inkTiles.reset()
                 oilTiles.clear()
                 solubleTiles.clear()
+                contentBlocks.clear()
+                movePaper = nil; moveMarks = nil; moveShift = nil
                 viewZoom = 1
                 viewCenter = nil
                 needsFullComposite = true
@@ -906,6 +995,23 @@ final class Renderer: NSObject, MTKViewDelegate {
                 compute?.endEncoding()
                 compute = nil
                 encodeThumbnail(cb, maxSide: maxSide, completion: completion)
+            case .pick(let center, let radius, let completion):
+                compute?.endEncoding()
+                compute = nil
+                encodePick(cb, center: center, radius: radius, completion: completion)
+            case .moveBegin:
+                compute?.endEncoding()
+                compute = nil
+                encodeMovePreview(cb)
+                needsPresent = true
+            case .moveCancel:
+                endMovePreview()
+            case .move(let d):
+                metrics?.touchdowns.removeAll()
+                encodeMove(cb, compute: &compute, by: d, now: now)
+                // The moved canvas is composited below, before this refresh
+                // presents, so the preview gives way without a flash.
+                endMovePreview()
             case .dry:
                 // Dry writes only possible wet oil/ink. Snapshot and bake the
                 // same domain; fibre moisture lives on the coarse grid.
@@ -935,6 +1041,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                         blockGrid.forEachTile(r) { pendingBlocks.insert($0) }
                     }
                 }
+                for b in pendingBlocks.indices { contentBlocks.insert(b) }
                 saveBlocks(cb: cb, compute: &compute)
                 encodeSegment(segment, enc: encoder(), now: now)
             }
@@ -997,12 +1104,16 @@ final class Renderer: NSObject, MTKViewDelegate {
                let pipe = displayPipeline,
                let re = cb.makeRenderCommandEncoder(descriptor: rpd) {
                 let m = displayMapping()
+                let preview = moveShift.flatMap { s in movePaper.flatMap { p in moveMarks.map { (s, p, $0) } } }
                 var du = SplatDisplayUniforms(canvasSize: SIMD2<Float>(Float(canvasWidth), Float(canvasHeight)),
                                               offset: m.offset, scale: m.scale,
-                                              pad0: 0, pad1: 0, pad2: 0)
+                                              moving: preview == nil ? 0 : 1,
+                                              shift: preview?.0 ?? SIMD2<Float>(0, 0))
                 re.setRenderPipelineState(pipe)
                 re.setFragmentBytes(&du, length: MemoryLayout<SplatDisplayUniforms>.stride, index: 0)
                 re.setFragmentTexture(display, index: 0)
+                re.setFragmentTexture(preview?.1 ?? display, index: 1)
+                re.setFragmentTexture(preview?.2 ?? display, index: 2)
                 re.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
                 re.endEncoding()
                 metrics?.presenting(drawable)
@@ -1506,10 +1617,12 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         // Exactly the canvas: pixel centres map inside it at this scale.
         var du = SplatDisplayUniforms(canvasSize: SIMD2<Float>(Float(w), Float(h)), offset: SIMD2<Float>(0, 0),
-                                      scale: Float(tw) / Float(w), pad0: 0, pad1: 0, pad2: 0)
+                                      scale: Float(tw) / Float(w), moving: 0, shift: SIMD2<Float>(0, 0))
         re.setRenderPipelineState(pipe)
         re.setFragmentBytes(&du, length: MemoryLayout<SplatDisplayUniforms>.stride, index: 0)
         re.setFragmentTexture(display, index: 0)
+        re.setFragmentTexture(display, index: 1)
+        re.setFragmentTexture(display, index: 2)
         re.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         re.endEncoding()
         let blit = cb.makeBlitCommandEncoder()!
@@ -1521,6 +1634,174 @@ final class Renderer: NSObject, MTKViewDelegate {
             let data = Data(bytes: pixels.contents(), count: rowBytes * th)
             DispatchQueue.main.async { completion(data, tw, th) }
         }
+    }
+
+    // MARK: - Eyedropper
+
+    private func encodePick(_ cb: MTLCommandBuffer, center: SIMD2<Int>, radius r: Int,
+                            completion: @escaping (SIMD3<Float>?) -> Void) {
+        let x0 = max(center.x - r, 0), y0 = max(center.y - r, 0)
+        let x1 = min(center.x + r, canvasWidth - 1), y1 = min(center.y + r, canvasHeight - 1)
+        let w = x1 - x0 + 1, h = y1 - y0 + 1
+        // At most 49 pixels a row (radius 24): 256-byte rows suit every GPU.
+        let rowBytes = 256
+        guard w > 0, h > 0, let image = display,
+              let pixels = device.makeBuffer(length: rowBytes * h, options: .storageModeShared),
+              let blit = cb.makeBlitCommandEncoder() else {
+            DispatchQueue.main.async { completion(nil) }
+            return
+        }
+        blit.copy(from: image, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: x0, y: y0, z: 0),
+                  sourceSize: MTLSize(width: w, height: h, depth: 1), to: pixels, destinationOffset: 0,
+                  destinationBytesPerRow: rowBytes, destinationBytesPerImage: rowBytes * h)
+        blit.endEncoding()
+        cb.addCompletedHandler { _ in
+            // The display texture is sRGB RGBA bytes; average in linear light.
+            func linear(_ v: UInt8) -> Float {
+                let c = Float(v) / 255
+                return c <= 0.04045 ? c / 12.92 : powf((c + 0.055) / 1.055, 2.4)
+            }
+            func encoded(_ v: Float) -> Float {
+                let c = min(max(v, 0), 1)
+                return c <= 0.0031308 ? c * 12.92 : 1.055 * powf(c, 1 / 2.4) - 0.055
+            }
+            let px = pixels.contents().assumingMemoryBound(to: UInt8.self)
+            let reach = (Float(r) + 0.5) * (Float(r) + 0.5)
+            var sum = SIMD3<Float>(0, 0, 0)
+            var n: Float = 0
+            for j in 0..<h {
+                for i in 0..<w {
+                    let dx = Float(x0 + i - center.x), dy = Float(y0 + j - center.y)
+                    guard dx * dx + dy * dy <= reach else { continue }
+                    let o = j * rowBytes + i * 4
+                    sum += SIMD3<Float>(linear(px[o]), linear(px[o + 1]), linear(px[o + 2]))
+                    n += 1
+                }
+            }
+            let colour = n > 0 ? SIMD3<Float>(encoded(sum.x / n), encoded(sum.y / n), encoded(sum.z / n)) : nil
+            DispatchQueue.main.async { completion(colour) }
+        }
+    }
+
+    // MARK: - Move
+
+    /// The move preview: the paper alone and the marks on white (alpha =
+    /// paint hiding the paper), each composited once over the whole canvas.
+    private func encodeMovePreview(_ cb: MTLCommandBuffer) {
+        let w = canvasWidth, h = canvasHeight
+        if exportList == nil { exportList = device.makeBuffer(length: grid.count * 8, options: .storageModeShared) }
+        guard w > 0, let list = exportList, let enc = cb.makeComputeCommandEncoder() else {
+            moveShift = nil
+            return
+        }
+        let paperOnly = makeTexture(.rgba8Unorm, w, h)
+        let marks = makeTexture(.rgba8Unorm, w, h)
+        let entries = list.contents().assumingMemoryBound(to: SIMD2<UInt32>.self)
+        for t in 0..<grid.count { entries[t] = SIMD2(grid.packed(t), 0) }
+        for (target, flags) in [(paperOnly, SPLAT_COMPOSITE_PAPER), (marks, SPLAT_COMPOSITE_CLEAR)] {
+            var u = uniforms()
+            u.tileCount = Int32(grid.count)
+            u.flags = Int32(flags)
+            setUniforms(enc, u)
+            enc.setBuffer(list, offset: 0, index: Int(BUF_TILES))
+            enc.setBuffer(wetFlagBuffers[0], offset: 0, index: Int(BUF_WET_FLAGS))
+            enc.setTexture(paper, index: Int(TEX_PAPER))
+            enc.setTexture(base, index: Int(TEX_BASE))
+            enc.setTexture(surf, index: Int(TEX_SURF))
+            enc.setTexture(oil, index: Int(TEX_OIL))
+            enc.setTexture(ink, index: Int(TEX_INK))
+            enc.setTexture(cField, index: Int(TEX_CFIELD))
+            enc.setTexture(stain, index: Int(TEX_STAIN))
+            enc.setTexture(lead, index: Int(TEX_LEAD))
+            enc.setTexture(target, index: Int(TEX_DISPLAY))
+            dispatchTiles(enc, "k_composite", count: grid.count)
+        }
+        enc.endEncoding()
+        movePaper = paperOnly
+        moveMarks = marks
+    }
+
+    /// Moves the marks by `d` canvas pixels; the paper stays. Wet ink and
+    /// paint dry first (as Dry), so only the dry layers move. One undo level
+    /// holds the blocks that may hold marks and the blocks they land on.
+    private func encodeMove(_ cb: MTLCommandBuffer, compute: inout MTLComputeCommandEncoder?,
+                            by d: SIMD2<Int>, now: Double) {
+        let w = canvasWidth, h = canvasHeight
+        guard w > 0 else { return }
+        let ratio = undoBlockSize / grid.side
+        func block(ofTile t: Int) -> Int {
+            ((t / grid.columns) / ratio) * blockGrid.columns + (t % grid.columns) / ratio
+        }
+        // Ink may have spread a little past the blocks its strokes touched:
+        // take one block more around each.
+        var held = contentBlocks.indices
+        for t in inkTiles.candidates { held.append(block(ofTile: t)) }
+        for t in oilTiles.indices { held.append(block(ofTile: t)) }
+        pendingBlocks.clear()
+        for b in held {
+            let r = blockRegion(b)
+            let x0 = r.origin.x, y0 = r.origin.y
+            let rect = PixelRect(x0: x0, y0: y0, x1: x0 + r.size.width, y1: y0 + r.size.height)
+            blockGrid.forEachTile(rect, margin: undoBlockSize) { pendingBlocks.insert($0) }
+            let moved = PixelRect(x0: max(rect.x0 + d.x, 0), y0: max(rect.y0 + d.y, 0),
+                                  x1: min(rect.x1 + d.x, w), y1: min(rect.y1 + d.y, h))
+            if !moved.isEmpty { blockGrid.forEachTile(moved, margin: undoBlockSize) { pendingBlocks.insert($0) } }
+        }
+        let blocks = pendingBlocks.indices
+        openUndoLevel()
+        saveBlocks(cb: cb, compute: &compute)
+        for b in blocks { contentBlocks.insert(b) }
+
+        // Dry everything first.
+        if compute == nil { compute = cb.makeComputeCommandEncoder()! }
+        for t in inkTiles.candidates { oilTiles.insert(t) }
+        let wetTiles = oilTiles.indices
+        if !wetTiles.isEmpty { encodeDryAll(compute!, tiles: wetTiles) }
+        encodeCoarseClear(compute!)
+        inkTiles.reset()
+        oilTiles.clear()
+        compute?.endEncoding()
+        compute = nil
+        guard !blocks.isEmpty else { needsFullComposite = true; return }
+
+        // The 16 px tiles of those blocks.
+        var tiles: [UInt32] = []
+        for b in blocks {
+            let r = blockRegion(b)
+            let rect = PixelRect(x0: r.origin.x, y0: r.origin.y,
+                                 x1: r.origin.x + r.size.width, y1: r.origin.y + r.size.height)
+            grid.forEachTile(rect) { tiles.append(grid.packed($0)) }
+        }
+        // Each layer is copied aside, then moved back in from the copy.
+        // Uncovered pixels take the layer's cleared value (k_canvasClear).
+        let wide = makeTexture(.rgba16Float, w, h)
+        let narrow = makeTexture(.r16Float, w, h)
+        let layers: [(MTLTexture, MTLTexture, SIMD4<Float>)] = [
+            (base!, wide, SIMD4<Float>(1, 1, 1, 1)), (surf!, wide, .zero), (stain!, wide, .zero),
+            (lead!, wide, .zero), (soluble!, narrow, .zero),
+        ]
+        for (layer, copy, cleared) in layers {
+            let blit = cb.makeBlitCommandEncoder()!
+            blit.copy(from: layer, to: copy)
+            blit.endEncoding()
+            let enc = cb.makeComputeCommandEncoder()!
+            var u = uniforms()
+            u.rectOrigin = SIMD2<Int32>(Int32(d.x), Int32(d.y))
+            u.tool.color = cleared
+            setUniforms(enc, u)
+            upload(tiles, to: enc, index: Int(BUF_TILES))
+            enc.setTexture(copy, index: Int(TEX_SHIFT_SRC))
+            enc.setTexture(layer, index: Int(TEX_SHIFT_DST))
+            dispatchTiles(enc, "k_shiftLayer", count: tiles.count)
+            enc.endEncoding()
+        }
+        // Water-soluble pencil moves with the rest.
+        for t in solubleTiles.indices {
+            let x = (t % grid.columns) * grid.side + d.x, y = (t / grid.columns) * grid.side + d.y
+            let rect = PixelRect(x0: max(x, 0), y0: max(y, 0), x1: min(x + grid.side, w), y1: min(y + grid.side, h))
+            if !rect.isEmpty { grid.forEachTile(rect) { solubleTiles.insert($0) } }
+        }
+        needsFullComposite = true
     }
 
     // MARK: - Undo

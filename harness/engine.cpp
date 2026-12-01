@@ -867,38 +867,43 @@ void Engine::dryAll()
     std::fill(freshUntil.begin(), freshUntil.end(), 0.0);
 }
 
-// k_composite over the whole canvas. clear = SPLAT_COMPOSITE_CLEAR.
-void Engine::compositeRGBA(std::vector<uint8_t>& rgba, bool clear) const
+// k_composite over the whole canvas. clear = SPLAT_COMPOSITE_CLEAR,
+// paperOnly = SPLAT_COMPOSITE_PAPER (every layer read as just cleared).
+void Engine::compositeRGBA(std::vector<uint8_t>& rgba, bool clear, bool paperOnly) const
 {
     rgba.assign(size_t(W) * H * 4, 0);
     const SplatSurfaceParams S = U.surface;
+    const float4 zero(0.0f);
     auto heights = [&](int x, int y, float& h, float& w) {
         x = clamp(x, 0, W - 1); y = clamp(y, 0, H - 1);
-        float4 pa = paper.read(x, y), sf = surf.read(x, y), ol = oil.read(x, y);
+        float4 pa = paper.read(x, y);
+        float4 sf = paperOnly ? zero : surf.read(x, y), ol = paperOnly ? zero : oil.read(x, y);
         if (clear) pa.x = 0.5f;
         h = heightAt(pa, sf, ol, S);
-        w = waterSurfaceAt(pa, sf, ol, ink.read(x, y), S);
+        w = waterSurfaceAt(pa, sf, ol, paperOnly ? zero : ink.read(x, y), S);
     };
     #pragma omp parallel for schedule(dynamic, 8)
     for (int y = 0; y < H; ++y) {
         for (int x = 0; x < W; ++x) {
-            float4 pa = paper.read(x, y), sf = surf.read(x, y), ol = oil.read(x, y), wt = ink.read(x, y);
+            float4 pa = paper.read(x, y);
+            float4 sf = paperOnly ? zero : surf.read(x, y), ol = paperOnly ? zero : oil.read(x, y);
+            float4 wt = paperOnly ? zero : ink.read(x, y);
             if (clear) pa.x = 0.5f;
             CompositeIn ci;
-            ci.base = base.read(x, y);
+            ci.base = paperOnly ? float4(1.0f) : base.read(x, y);
             ci.paper = clear ? float3(1.0f) : paperAlbedo(U.surfaceKind, pa.z, pa.w);
-            ci.lead = lead.read(x, y).xyz;
+            ci.lead = paperOnly ? float3(0.0f) : lead.read(x, y).xyz;
             ci.oilC = ol.xyz;
             ci.oilV = ol.w;
             ci.dryH = sf.z;
             ci.graphite = sf.x;
             ci.burnish = sf.y;
-            float4 inkStain = stain.read(x, y);
+            float4 inkStain = paperOnly ? zero : stain.read(x, y);
             ci.stain = inkStain.xyz;
             ci.body = inkStain.w;
             ci.susp = wt.xyz;
             ci.water = wt.w;
-            ci.moist = moistureAt(x, y);
+            ci.moist = paperOnly ? 0.0f : moistureAt(x, y);
             ci.paperH = pa.x;
             ci.wc = waterSurfaceAt(pa, sf, ol, wt, S);
             heights(x - 1, y, ci.hl, ci.wl);
@@ -917,6 +922,44 @@ void Engine::compositeRGBA(std::vector<uint8_t>& rgba, bool clear) const
             px[3] = uint8_t((clear ? saturate(lit.w) : 1.0f) * 255.0f + 0.5f);
         }
     }
+}
+
+void Engine::moveMarks(int dx, int dy)
+{
+    dryAll();
+    struct Layer { Tex4* t; float4 cleared; };
+    for (Layer l : {Layer{&base, float4(1.0f)}, Layer{&surf, float4(0.0f)}, Layer{&stain, float4(0.0f)},
+                    Layer{&lead, float4(0.0f)}, Layer{&soluble, float4(0.0f)}}) {
+        Tex4 copy = *l.t;
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x) {
+                int qx = x - dx, qy = y - dy;
+                bool inside = qx >= 0 && qy >= 0 && qx < W && qy < H;
+                l.t->write(inside ? copy.read(qx, qy) : l.cleared, x, y);
+            }
+    }
+}
+
+void Engine::movePreview(int dx, int dy, std::vector<uint8_t>& rgb) const
+{
+    std::vector<uint8_t> under, marks;
+    compositeRGBA(under, false, true);
+    compositeRGBA(marks, true);
+    rgb.assign(size_t(W) * H * 3, 0);
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x) {
+            const uint8_t* u = &under[(size_t(y) * W + x) * 4];
+            uint8_t* o = &rgb[(size_t(y) * W + x) * 3];
+            int qx = x - dx, qy = y - dy;
+            if (qx < 0 || qy < 0 || qx >= W || qy >= H) { for (int c = 0; c < 3; ++c) o[c] = u[c]; continue; }
+            const uint8_t* m = &marks[(size_t(qy) * W + qx) * 4];
+            float a = m[3] / 255.0f;
+            for (int c = 0; c < 3; ++c) {
+                float uu = u[c] / 255.0f, mm = m[c] / 255.0f;
+                float v = uu * mm + (mm - uu * mm) * a;
+                o[c] = uint8_t(std::min(std::max(v, 0.0f), 1.0f) * 255.0f + 0.5f);
+            }
+        }
 }
 
 void Engine::composite(std::vector<uint8_t>& rgb) const

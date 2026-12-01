@@ -74,7 +74,13 @@ struct Engine {
     void composite(std::vector<uint8_t>& rgb) const;
     // Transparent export: composite on flat white, then white-to-alpha.
     void compositeClear(std::vector<uint8_t>& rgba) const;
-    void compositeRGBA(std::vector<uint8_t>& rgba, bool clear) const;
+    void compositeRGBA(std::vector<uint8_t>& rgba, bool clear, bool paperOnly = false) const;
+    // The move tool (Renderer.encodeMove): Dry, then base, surf, stain,
+    // lead and soluble slide by (dx, dy); uncovered pixels are cleared.
+    void moveMarks(int dx, int dy);
+    // The move preview (f_display while dragging), as sRGB RGB bytes: the
+    // marks composited on white slide by (dx, dy) over the paper alone.
+    void movePreview(int dx, int dy, std::vector<uint8_t>& rgb) const;
 
     // Ink passes over explicit tiles (tileDt must be set for them).
     void inkFine(const std::vector<int>& tiles, std::vector<uint8_t>& flags);
