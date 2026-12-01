@@ -107,6 +107,11 @@ public final class StrokeDocument {
         for e in events.reversed() { if case .dryTime(let s, _) = e { return s } }
         return dryTime
     }
+    /// Paper after the last change.
+    public var currentSurface: Int {
+        for e in events.reversed() { if case .surface(let k, _) = e { return k } }
+        return surface
+    }
     /// Canvas pixels per reference pixel when rendered: stroke geometry.
     public private(set) var scale: Float
     /// Canvas pixels per reference pixel of paper: paper grain and the
@@ -242,6 +247,13 @@ public final class StrokeDocument {
             undoable.insert(ids[i], at: 0)
             if undoable.count == StrokeDocument.undoLevels { break }
         }
+    }
+
+    /// Opened from a saved canvas: the renderer has no undo levels yet, so
+    /// nothing from before is undoable here either.
+    public func clearUndo() {
+        endStroke()
+        undoable.removeAll()
     }
 
     // MARK: New resolutions and regions

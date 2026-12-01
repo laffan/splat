@@ -20,6 +20,7 @@
 		8E895CC59FACF7453A167102 /* FrameMetrics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 74144431040E3321DCCF5CCF /* FrameMetrics.swift */; };
 		B6E43FAA3ED6AC93D2E7D04B /* Renderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 24B9228D2791A03BBB08A3BA /* Renderer.swift */; };
 		A7E195D21058EE6BD8FA46DA /* Kernels.metal in Sources */ = {isa = PBXBuildFile; fileRef = 7835597F8ACC46E1082F43E0 /* Kernels.metal */; };
+		C1A0B2C3D4E5F60718293A41 /* CanvasSnapshot.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1A0B2C3D4E5F60718293A42 /* CanvasSnapshot.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -41,6 +42,7 @@
 		71144275721C3BC307DC6C10 /* SplatCore.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "SplatCore.h"; sourceTree = "<group>"; };
 		7835597F8ACC46E1082F43E0 /* Kernels.metal */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.metal; path = "Kernels.metal"; sourceTree = "<group>"; };
 		BF3E85D27AB3F5D183A2A628 /* Splat.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Splat.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		C1A0B2C3D4E5F60718293A42 /* CanvasSnapshot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "CanvasSnapshot.swift"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -102,6 +104,7 @@
 				2F1B8D6EAC404F3B9D7E1A22 /* ImageExport.swift */,
 				74144431040E3321DCCF5CCF /* FrameMetrics.swift */,
 				24B9228D2791A03BBB08A3BA /* Renderer.swift */,
+				C1A0B2C3D4E5F60718293A42 /* CanvasSnapshot.swift */,
 				F902DAB156B6ABF2E1450A78 /* Splat-Bridging-Header.h */,
 			);
 			path = Engine;
@@ -198,6 +201,7 @@
 				1E0A7C5D9B3F4E2A8C6D0F11 /* ImageExport.swift in Sources */,
 				8E895CC59FACF7453A167102 /* FrameMetrics.swift in Sources */,
 				B6E43FAA3ED6AC93D2E7D04B /* Renderer.swift in Sources */,
+				C1A0B2C3D4E5F60718293A41 /* CanvasSnapshot.swift in Sources */,
 				A7E195D21058EE6BD8FA46DA /* Kernels.metal in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

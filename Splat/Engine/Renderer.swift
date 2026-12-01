@@ -161,7 +161,18 @@ final class Renderer: NSObject, MTKViewDelegate {
     var isRedrawing: Bool { replay != nil }
     /// A document has been handed to `load` and its canvas not made yet:
     /// `document` and the canvas still show the one before.
-    var hasPendingLoad: Bool { edits.contains { if case .load = $0 { return true } else { return false } } }
+    var hasPendingLoad: Bool {
+        edits.contains {
+            switch $0 {
+            case .load, .restore: return true
+            default: return false
+            }
+        }
+    }
+    /// No stroke, redraw or command under way (ink may still be drying).
+    var isQuiet: Bool { replay == nil && edits.isEmpty && !strokes.isActive && !strokes.hasPendingDabs }
+    /// Ink or damp paper is still being simulated.
+    var isWet: Bool { inkTiles?.isActive ?? false }
     /// Redraw progress 0...1, then nil when it has finished (main thread).
     var onRedrawProgress: ((Double?) -> Void)?
     // View transform: zoom relative to fit; centre in canvas pixels.
@@ -289,6 +300,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         case dry
         case undo
         case load(StrokeDocument)
+        case snapshot(completion: (UUID, CanvasSnapshot?) -> Void)
+        case restore(StrokeDocument, CanvasSnapshot)
         case export(transparent: Bool, completion: (Data?) -> Void)
         case thumbnail(maxSide: Int, completion: (Data?, Int, Int) -> Void)
         case pick(center: SIMD2<Int>, radius: Int, completion: (SIMD3<Float>?) -> Void)
@@ -597,6 +610,36 @@ final class Renderer: NSObject, MTKViewDelegate {
         if replay == nil { document.elapsed = documentTime(CACurrentMediaTime()) }
         replay = nil
         enqueue(.load(doc))
+    }
+
+    /// Shows `doc` from a canvas saved with it, with no redraw, when the
+    /// snapshot is of this version of its strokes at this size; otherwise
+    /// as `load`. Undo starts empty.
+    func open(_ doc: StrokeDocument, snapshot: CanvasSnapshot?) {
+        guard let snap = snapshot, canRestore(snap, for: doc) else { load(doc); return }
+        if strokes.isActive { strokeEnded(nil) }
+        if replay == nil { document.elapsed = documentTime(CACurrentMediaTime()) }
+        replay = nil
+        enqueue(.restore(doc, snap))
+    }
+
+    private static let undoLayerBytes = 8 * 6 + 2
+    private static let maxSnapshotBytes = 768 << 20
+
+    private func canRestore(_ snap: CanvasSnapshot, for doc: StrokeDocument) -> Bool {
+        let size = doc.canvasSize
+        let cs = Int(SPLAT_INK_COARSE)
+        return snap.matches(doc) && snap.blockSize == undoBlockSize && snap.layerBytes == Self.undoLayerBytes &&
+            snap.coarseW == (size.width + cs - 1) / cs && snap.coarseH == (size.height + cs - 1) / cs &&
+            snap.payload.count <= device.maxBufferLength
+    }
+
+    /// The canvas as it stands, to save beside its document so it opens
+    /// without a redraw. Nil while a stroke, redraw or move is under way,
+    /// or for a canvas too large to hold in memory twice. `completion`
+    /// runs on the main queue with the document's id.
+    func snapshot(completion: @escaping (UUID, CanvasSnapshot?) -> Void) {
+        edits.append(.snapshot(completion: completion))
     }
 
     /// A new, empty document of the screen's size at `scale` canvas pixels
@@ -989,6 +1032,46 @@ final class Renderer: NSObject, MTKViewDelegate {
                 viewCenter = nil
                 needsFullComposite = true
                 startReplay(doc)
+            case .restore(let doc, let snap):
+                // As .load, then the saved canvas instead of a redraw.
+                metrics?.touchdowns.removeAll()
+                compute?.endEncoding()
+                compute = nil
+                document = doc
+                surface = SurfaceKind(rawValue: snap.surface) ?? .flat
+                dryTime = doc.currentDryTime
+                let size = doc.canvasSize
+                if size.width != canvasWidth || size.height != canvasHeight {
+                    allocateCanvas(width: size.width, height: size.height)
+                }
+                undoStack.forEach(recycle)
+                undoStack.removeAll()
+                encodePaper(encoder())
+                encodeClear(encoder())
+                compute?.endEncoding()
+                compute = nil
+                inkTiles.reset()
+                oilTiles.clear()
+                solubleTiles.clear()
+                contentBlocks.clear()
+                movePaper = nil; moveMarks = nil; moveShift = nil
+                viewZoom = 1
+                viewCenter = nil
+                needsFullComposite = true
+                needsPresent = true
+                if encodeRestore(cb, snap, now: now) {
+                    doc.clearUndo()
+                    documentEpoch = CACurrentMediaTime() - max(doc.elapsed, doc.duration) - 1
+                    onRedrawProgress?(nil)
+                } else {
+                    // Could not be copied in: redraw the strokes instead.
+                    startReplay(doc)
+                    if replay == nil { onRedrawProgress?(nil) }
+                }
+            case .snapshot(let completion):
+                compute?.endEncoding()
+                compute = nil
+                encodeSnapshot(cb, completion: completion)
             case .export(let transparent, let completion):
                 encodeExport(cb, compute: &compute, transparent: transparent, completion: completion)
             case .thumbnail(let maxSide, let completion):
@@ -1052,6 +1135,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         if !plan.isEmpty {
             markBlocks(for: plan.fine)
             saveBlocks(cb: cb, compute: &compute)
+            // Spreading ink can reach blocks no stroke touched.
+            for b in pendingBlocks.indices { contentBlocks.insert(b) }
             encodeInk(encoder(), plan: plan, slot: fi, now: now)
         }
         lastSimulatedTiles = plan.fine.count
@@ -1858,10 +1943,11 @@ final class Renderer: NSObject, MTKViewDelegate {
                         height: min(undoBlockSize, canvasHeight - y), depth: 1))
     }
 
-    private func transferBlock(_ block: Int, buffer: MTLBuffer, layers: [(texture: MTLTexture, bytes: Int)],
+    private func transferBlock(_ block: Int, buffer: MTLBuffer, offset start: Int = 0,
+                               layers: [(texture: MTLTexture, bytes: Int)],
                                blit: MTLBlitCommandEncoder, restore: Bool) {
         let region = blockRegion(block)
-        var offset = 0
+        var offset = start
         for layer in layers {
             let stride = undoBlockSize * layer.bytes
             let bytes = stride * region.size.height
@@ -1895,5 +1981,95 @@ final class Renderer: NSObject, MTKViewDelegate {
         blit.endEncoding()
         // The restore copies are encoded before these buffers can be reused.
         recycle(level)
+    }
+
+    // MARK: - Saved canvas
+
+    private func encodeSnapshot(_ cb: MTLCommandBuffer, completion: @escaping (UUID, CanvasSnapshot?) -> Void) {
+        let doc = document
+        let id = doc.id
+        func fail() { DispatchQueue.main.async { completion(id, nil) } }
+        guard canvasWidth > 0, replay == nil, !strokes.isActive, !strokes.hasPendingDabs, moveShift == nil else {
+            fail(); return
+        }
+        // The blocks that may hold marks, wet paint or pencil.
+        let ratio = undoBlockSize / grid.side
+        func block(ofTile t: Int) -> Int {
+            ((t / grid.columns) / ratio) * blockGrid.columns + (t % grid.columns) / ratio
+        }
+        var held = Set(contentBlocks.indices)
+        for t in inkTiles.candidates { held.insert(block(ofTile: t)) }
+        for t in oilTiles.indices { held.insert(block(ofTile: t)) }
+        for t in solubleTiles.indices { held.insert(block(ofTile: t)) }
+        let blocks = held.sorted()
+        let layers = undoLayers
+        let layerBytes = layers.reduce(0) { $0 + $1.bytes }
+        let blockBytes = layerBytes * undoBlockSize * undoBlockSize
+        let coarseRow = CanvasSnapshot.coarseRowBytes(coarseW)
+        let coarseBytes = coarseRow * coarseH
+        let total = blocks.count * blockBytes + 2 * coarseBytes
+        guard layerBytes == Self.undoLayerBytes, total <= min(Self.maxSnapshotBytes, device.maxBufferLength),
+              let buffer = device.makeBuffer(length: total, options: .storageModeShared),
+              let blit = cb.makeBlitCommandEncoder() else { fail(); return }
+        for (i, b) in blocks.enumerated() {
+            transferBlock(b, buffer: buffer, offset: i * blockBytes, layers: layers, blit: blit, restore: false)
+        }
+        let coarseStart = blocks.count * blockBytes
+        for (j, tex) in [cWater!, cField!].enumerated() {
+            blit.copy(from: tex, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                      sourceSize: MTLSize(width: coarseW, height: coarseH, depth: 1), to: buffer,
+                      destinationOffset: coarseStart + j * coarseBytes, destinationBytesPerRow: coarseRow,
+                      destinationBytesPerImage: coarseBytes)
+        }
+        blit.endEncoding()
+        var snap = CanvasSnapshot(modified: doc.modified.timeIntervalSince1970, eventCount: doc.events.count,
+                                  width: canvasWidth, height: canvasHeight, blockSize: undoBlockSize,
+                                  layerBytes: layerBytes, coarseW: coarseW, coarseH: coarseH,
+                                  surface: surface.rawValue, wet: inkTiles.isActive,
+                                  blocks: blocks.map { UInt32($0) },
+                                  solubleTiles: solubleTiles.indices.map { UInt32($0) },
+                                  oilTiles: oilTiles.indices.map { UInt32($0) }, payload: Data())
+        cb.addCompletedHandler { _ in
+            // The payload reads the shared buffer in place; it keeps the buffer alive.
+            snap.payload = Data(bytesNoCopy: buffer.contents(), count: total, deallocator: .custom { _, _ in
+                _ = buffer
+            })
+            DispatchQueue.main.async { completion(id, snap) }
+        }
+    }
+
+    /// Copies a saved canvas into the cleared layers (see `open`); false if
+    /// it could not be (nothing was copied).
+    private func encodeRestore(_ cb: MTLCommandBuffer, _ snap: CanvasSnapshot, now: Double) -> Bool {
+        let layers = undoLayers
+        let blockBytes = snap.blockBytes
+        guard snap.payload.count == snap.expectedPayload, snap.payload.count > 0,
+              let buffer = snap.payload.withUnsafeBytes({ raw in
+                  device.makeBuffer(bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared)
+              }),
+              let blit = cb.makeBlitCommandEncoder() else { return false }
+        for (i, b) in snap.blocks.enumerated() where Int(b) < blockGrid.count {
+            let block = Int(b)
+            transferBlock(block, buffer: buffer, offset: i * blockBytes, layers: layers, blit: blit, restore: true)
+            contentBlocks.insert(block)
+            if snap.wet {
+                // Wet ink resumes drying where it was left.
+                let region = blockRegion(block)
+                let rect = PixelRect(x0: region.origin.x, y0: region.origin.y,
+                                     x1: region.origin.x + region.size.width, y1: region.origin.y + region.size.height)
+                grid.forEachTile(rect) { inkTiles.markFresh($0, now: now) }
+            }
+        }
+        let coarseStart = snap.blocks.count * blockBytes
+        let coarseRow = CanvasSnapshot.coarseRowBytes(coarseW)
+        for (j, tex) in [cWater!, cField!].enumerated() {
+            blit.copy(from: buffer, sourceOffset: coarseStart + j * snap.coarseBytes, sourceBytesPerRow: coarseRow,
+                      sourceBytesPerImage: snap.coarseBytes, sourceSize: MTLSize(width: coarseW, height: coarseH, depth: 1),
+                      to: tex, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+        }
+        blit.endEncoding()
+        for t in snap.solubleTiles where Int(t) < grid.count { solubleTiles.insert(Int(t)) }
+        for t in snap.oilTiles where Int(t) < grid.count { oilTiles.insert(Int(t)) }
+        return true
     }
 }

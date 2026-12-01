@@ -6,7 +6,11 @@
 //   <id>.json   name, canvas size and last edit, so the list opens
 //               without reading the strokes
 //   <id>.jpg    a thumbnail of the canvas
-// Writes go through one background queue, in order, atomically.
+//   <id>.canvas the canvas as it was left (CanvasSnapshot, LZFSE), so the
+//               drawing opens without being redrawn
+// Writes go through one background queue, in order, atomically; saved
+// canvases through a second one, so compressing them never holds up the
+// strokes.
 
 import UIKit
 
@@ -22,6 +26,7 @@ final class DocumentLibrary {
 
     private let folder: URL
     private let queue = DispatchQueue(label: "splat.documents", qos: .utility)
+    private let canvasQueue = DispatchQueue(label: "splat.documents.canvas", qos: .utility)
     private(set) var entries: [Entry] = []
 
     init() {
@@ -98,14 +103,39 @@ final class DocumentLibrary {
                        intent: .defaultIntent)
     }
 
-    /// Reads a drawing's strokes in the background. `progress` gets the
-    /// share read (0...1) on the main queue; `completion` the document, or
-    /// nil if it could not be read.
+    /// Saves the canvas as it stands (Renderer.snapshot) beside its strokes.
+    func saveCanvas(_ id: UUID, _ snapshot: CanvasSnapshot) {
+        let target = url(id, "canvas")
+        canvasQueue.async {
+            let raw = snapshot.encoded() as NSData
+            guard let packed = try? raw.compressed(using: .lzfse) else { return }
+            try? (packed as Data).write(to: target, options: .atomic)
+        }
+    }
+
+    /// Runs `done` on the main queue once the canvases queued so far are written.
+    func afterCanvasWrites(_ done: @escaping () -> Void) {
+        canvasQueue.async { DispatchQueue.main.async(execute: done) }
+    }
+
+    /// The saved canvas, if there is one and it can be read (background).
+    private func readCanvas(_ id: UUID) -> CanvasSnapshot? {
+        guard let packed = try? Data(contentsOf: url(id, "canvas"), options: .mappedIfSafe),
+              let raw = try? (packed as NSData).decompressed(using: .lzfse) else { return nil }
+        return CanvasSnapshot.decode(raw as Data)
+    }
+
+    /// Reads a drawing's strokes, and its saved canvas, in the background.
+    /// `progress` gets the share read (0...1) on the main queue;
+    /// `completion` the document, or nil if it could not be read, and the
+    /// canvas if one was saved (Renderer.open checks it is of these strokes).
     func open(_ id: UUID, progress: @escaping (Double) -> Void,
-              completion: @escaping (StrokeDocument?) -> Void) {
+              completion: @escaping (StrokeDocument?, CanvasSnapshot?) -> Void) {
         let source = url(id, "splat")
         let name = entries.first { $0.id == id }?.name
         queue.async {
+            // A canvas being written for this drawing lands first.
+            self.canvasQueue.sync {}
             var data = Data()
             if let handle = try? FileHandle(forReadingFrom: source) {
                 let attrs = try? FileManager.default.attributesOfItem(atPath: source.path)
@@ -120,7 +150,8 @@ final class DocumentLibrary {
             }
             let doc = try? StrokeDocument.decode(data)
             if let doc = doc, let name = name { doc.name = name }
-            DispatchQueue.main.async { completion(doc) }
+            let canvas = doc == nil ? nil : self.readCanvas(id)
+            DispatchQueue.main.async { completion(doc, canvas) }
         }
     }
 
@@ -137,7 +168,9 @@ final class DocumentLibrary {
     func delete(_ id: UUID) {
         entries.removeAll { $0.id == id }
         let urls = ["splat", "json", "jpg"].map { url(id, $0) }
+        let canvas = url(id, "canvas")
         queue.async { for u in urls { try? FileManager.default.removeItem(at: u) } }
+        canvasQueue.async { try? FileManager.default.removeItem(at: canvas) }
     }
 
     /// "Document N", one more than the highest N in use.
@@ -150,7 +183,10 @@ final class DocumentLibrary {
     }
 
     /// Waits for every queued write (when the app is about to be suspended).
-    func flush() { queue.sync {} }
+    func flush() {
+        queue.sync {}
+        canvasQueue.sync {}
+    }
 }
 
 /// The Documents list, shown as a popover: a row per drawing with its
