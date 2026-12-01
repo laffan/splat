@@ -133,8 +133,9 @@ int main(int argc, char** argv)
             e.pencil(dabs);
         } else if (tool == SPLAT_TOOL_INK) {
             // As Renderer: the brush lays its own ink, and once it reaches
-            // ink or paint that was there when the stroke began, its tip
-            // mixes with wet ink and drags paint for the rest of the stroke.
+            // ink or paint that was there when the stroke began, or
+            // water-soluble pencil, its tip mixes with wet ink and drags
+            // paint for the rest of the stroke.
             if ((flags & 1) && !dabs.empty()) {
                 e.oilBrushLoad(dabs[0], load, SPLAT_EXCHANGE_INK);
                 inkMixes = false;
@@ -146,7 +147,8 @@ int main(int argc, char** argv)
                 Rect r = e.dabRect({d}, radius * scale * 1.42f + 3.0f);
                 for (int y = r.y0; y < r.y1 && !inkMixes; y += 2)
                     for (int x = r.x0; x < r.x1 && !inkMixes; x += 2)
-                        inkMixes = e.oil.read(x, y).w > 0.0f || strokeOrigin[size_t(e.tileOf(x, y))];
+                        inkMixes = e.oil.read(x, y).w > 0.0f || strokeOrigin[size_t(e.tileOf(x, y))]
+                                   || (e.soluble.read(x, y).x > 0.0f && e.surf.read(x, y).x > 0.0f);
                 if (inkMixes) e.brushDab(d, SPLAT_EXCHANGE_INK, time);
             }
         } else if (tool == SPLAT_TOOL_SPONGE) {

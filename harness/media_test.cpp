@@ -852,6 +852,62 @@ void solublePencil()
     check(washed[1] > washed[0] + 20, "a soluble pencil's colour dries in the water as a wash");
 }
 
+// A water brush through soluble hatching carries the dissolved colour along
+// its stroke, more the more brush presence it has: past the last line the
+// dried wash is stronger at presence 1 than at presence 0.
+void solubleDrag()
+{
+    double trail[2];
+    for (int hi = 0; hi < 2; ++hi) {
+        Engine e;
+        e.init(140, 64, SPLAT_SURFACE_WATERCOLOR, 264.0f / 25.4f);
+        e.U.tool.kind = SPLAT_TOOL_PENCIL;
+        e.U.tool.radius = 3;
+        e.U.tool.load = 1;
+        e.U.tool.water = 1;
+        e.U.tool.color = {.6f, .04f, .03f, 1};
+        for (float x = 14; x <= 86; x += 8) {
+            std::vector<SplatDab> line;
+            for (float y = 8; y <= 56; y += 2) {
+                auto d = contact(x, y, .8f);
+                d.dir = {0, 1};
+                d.ds = 2;
+                d.dt = 1.0f / 240;
+                line.push_back(d);
+            }
+            e.pencil(line);
+        }
+        e.U.tool.kind = SPLAT_TOOL_INK;
+        e.U.tool.load = 0;
+        e.U.tool.water = 1;
+        e.U.tool.presence = float(hi);
+        e.U.tool.radius = 10;
+        e.U.tool.color = {.005f, .005f, .006f, 1};
+        std::vector<SplatDab> across;
+        for (float x = 4; x <= 132; x += 3) {
+            auto d = contact(x, 32, .75f);
+            d.ds = 3;
+            d.dt = 1.0f / 120;
+            d.speed = 360;
+            across.push_back(d);
+        }
+        e.oilBrushLoad(across[0], 0, SPLAT_EXCHANGE_INK);
+        e.beginInkStroke(.1);
+        for (auto& d : across) {
+            e.inkDeposit({d}, .1);
+            e.brushDab(d, SPLAT_EXCHANGE_INK, .1);
+        }
+        for (int i = 0; i < 1800 && e.inkActive(); ++i) e.inkSimStep(1.0f / 60);
+        double past = 0;
+        for (int y = 24; y < 40; ++y)
+            for (int x = 94; x < 130; ++x) past += e.stain.read(x, y).y;
+        trail[hi] = past;
+    }
+    std::printf("water brush through soluble hatching: dried wash past the lines %.1f at presence 0, %.1f at 1\n",
+                trail[0], trail[1]);
+    check(trail[1] > trail[0] * 1.3 + 5, "more brush presence drags more dissolved pencil along the stroke");
+}
+
 int main()
 {
     auto light = pencilLine(.2f), medium = pencilLine(.50f), heavy = pencilLine(1.0f);
@@ -890,6 +946,7 @@ int main()
     transparentExport();
     pencilColour();
     solublePencil();
+    solubleDrag();
     double smooth = hairLines(0, .3f), marked = hairLines(1, .3f), washed = hairLines(1, 1);
     std::printf("hair lines across the stroke: presence 0 %.4f, presence 1 %.4f, presence 1 in a wash %.4f\n",
                 smooth, marked, washed);

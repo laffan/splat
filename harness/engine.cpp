@@ -704,7 +704,17 @@ void Engine::brushDab(const SplatDab& dab, int mode, double now)
                             carried = f4(carried.xyz * (1.0f - share), carried.w);
                         }
                     } else {
-                        carried = inkBrushWork(k, body, ink.read(p.x, p.y), carried, U.tool).brush;
+                        // As k_oilBrush: soluble pencil dissolves into the film the brush works.
+                        float4 here = ink.read(p.x, p.y);
+                        float work = 1.0f;
+                        if (sf.x > 0.0f) {
+                            float share = soluble.read(p.x, p.y).x;
+                            SolubleOut so = pencilBrushDissolve(max(k, body), sf.x, share,
+                                                                lead.read(p.x, p.y).xyz, U.tool, paintCoverAt(sf, ol));
+                            here = f4(here.xyz + so.pigment, here.w);
+                            work = solubleBrushWork(share, U.tool);
+                        }
+                        carried = inkBrushWork(k * work, body * work, here, carried, U.tool).brush;
                     }
                 }
             }
@@ -767,6 +777,19 @@ void Engine::brushDab(const SplatDab& dab, int mode, double now)
                     continue;
                 }
             } else if (!oilMode) {
+                // As k_oilCanvas: soluble pencil under the brush dissolves at once.
+                float work = 1.0f;
+                if (sf.x > 0.0f) {
+                    float old = soluble.read(xx, y).x;
+                    work = solubleBrushWork(old, U.tool);
+                    SolubleOut so = pencilBrushDissolve(max(k, body), sf.x, old, ld.xyz, U.tool, paintCoverAt(sf, ol));
+                    if (so.g != sf.x) {
+                        wet = f4(wet.xyz + so.pigment, wet.w);
+                        sf.x = so.g;
+                        surf.write(toHalf(sf), xx, y);
+                        soluble.write(toHalf(float4(so.share)), xx, y);
+                    }
+                }
                 float share = inkLiftShare(k, moistureAt(xx, y), wet.w, U.tool);
                 float3 lifted = max(st.xyz, float3(0.0f)) * share;
                 bool lift = share > 0.0f && lifted.x + lifted.y + lifted.z + st.w > 0.0f;
@@ -774,7 +797,7 @@ void Engine::brushDab(const SplatDab& dab, int mode, double now)
                     st = f4(st.xyz - lifted, st.w * (1.0f - share));
                     wet = f4(wet.xyz + lifted, wet.w);
                 }
-                wet = inkBrushWork(k, body, wet, sampleBrushInk(brushInkA, uv), U.tool).canvas;
+                wet = inkBrushWork(k * work, body * work, wet, sampleBrushInk(brushInkA, uv), U.tool).canvas;
                 if ((ol.w <= 0.0f && brush.v <= 0.0f) || k <= 0.002f) {
                     if (lift) stain.write(store16(st, xx, y, 7), xx, y);
                     ink.write(store16(wet, xx, y, 0), xx, y);

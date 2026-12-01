@@ -229,6 +229,9 @@ final class Renderer: NSObject, MTKViewDelegate {
     // or paint that was already on the canvas when it started.
     private var inkStrokeMixes = false
     private var inkStrokeOrigin = TileSet(capacity: 0)
+    /// Tiles a water-soluble pencil has drawn on: an ink brush that
+    /// reaches them works the pencil it dissolves (the brush exchange).
+    private var solubleTiles = TileSet(capacity: 0)
     // The sponge has reached paint this stroke, so it may lay some down.
     private var spongeCarriesPaint = false
     private var blockGrid: CanvasTiles!
@@ -420,6 +423,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         inkTiles = InkScheduler(grid: grid, slots: Self.frameSlots)
         oilTiles = TileSet(capacity: n)
         inkStrokeOrigin = TileSet(capacity: n)
+        solubleTiles = TileSet(capacity: n)
         composed = TileSet(capacity: n)
         fastCompositeLater = TileSet(capacity: n)
         blockGrid = CanvasTiles(width: w, height: h, side: undoBlockSize)
@@ -870,6 +874,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 encodeClear(encoder())
                 inkTiles.reset()
                 oilTiles.clear()
+                solubleTiles.clear()
                 needsFullComposite = true
             case .load(let doc):
                 // A new canvas for the document: size, paper, empty layers,
@@ -890,6 +895,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 encodeClear(encoder())
                 inkTiles.reset()
                 oilTiles.clear()
+                solubleTiles.clear()
                 viewZoom = 1
                 viewCenter = nil
                 needsFullComposite = true
@@ -1186,17 +1192,24 @@ final class Renderer: NSObject, MTKViewDelegate {
         switch t.kind {
         case .pencil:
             encodeDabTiles(seg, enc: enc, now: now)
+            if t.soluble {
+                for d in seg.dabs {
+                    grid.forEachTile(grid.contact(d, kind: .pencil, radius: t.canvasRadius)) { solubleTiles.insert($0) }
+                }
+            }
 
         case .ink:
             // The brush lays its own ink (the decal). Once it reaches ink or
-            // paint that was there before the stroke, its tip also mixes
+            // paint that was there before the stroke, or soluble pencil, its tip also mixes
             // with wet ink (a clean wet brush blends) and drags wet paint,
             // for the rest of the stroke.
             encodeDabTiles(seg, enc: enc, now: now)
             let mixing = seg.dabs.filter { d in
                 if !inkStrokeMixes {
                     grid.forEachTile(grid.contact(d, kind: .oil, radius: t.canvasRadius)) {
-                        if inkStrokeOrigin.contains($0) || oilTiles.contains($0) { inkStrokeMixes = true }
+                        if inkStrokeOrigin.contains($0) || oilTiles.contains($0) || solubleTiles.contains($0) {
+                            inkStrokeMixes = true
+                        }
                     }
                 }
                 return inkStrokeMixes
@@ -1237,6 +1250,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         enc.setTexture(stain, index: Int(TEX_STAIN))
         enc.setTexture(lead, index: Int(TEX_LEAD))
         enc.setTexture(cField, index: Int(TEX_CFIELD))
+        enc.setTexture(soluble, index: Int(TEX_SOLUBLE))
         for d in dabs {
             var u = uniforms(tool: t)
             u.flags = mode

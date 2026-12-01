@@ -1526,6 +1526,42 @@ SPL_INLINE SolubleOut pencilDissolve(float g, float share, float3 lead, float h,
     return o;
 }
 
+// Under a wet ink brush a soluble lead dissolves at once where the nib and
+// the belly touch (k), into the film the brush is working, so the brush's
+// sweep (inkBrushWork) carries its colour along the stroke. The more the
+// hairs work the paper (brush presence) the more is taken up per dab:
+// SOLUBLE_BRUSH * (SOLUBLE_BRUSH_BASE + presence) of the soluble lead at
+// full contact. What is left dissolves in place (pencilDissolve).
+SPL_CONSTANT float SOLUBLE_BRUSH      = 0.12f;
+SPL_CONSTANT float SOLUBLE_BRUSH_BASE = 0.0f;
+// Over the marks, the brush works the wet film (inkBrushWork) this much,
+// from SOLUBLE_WORK_LO with no presence to all of it at full presence: a
+// smooth brush with no presence only slightly drags what has dissolved.
+SPL_CONSTANT float SOLUBLE_WORK_LO    = 0.25f;
+
+SPL_INLINE float solubleBrushWork(float share, SplatToolParams T)
+{
+    return share > 0.0f ? SOLUBLE_WORK_LO + (1.0f - SOLUBLE_WORK_LO) * saturate(T.presence) : 1.0f;
+}
+
+SPL_INLINE SolubleOut pencilBrushDissolve(float k, float g, float share, float3 lead, SplatToolParams T,
+                                          float paintCover)
+{
+    SolubleOut o;
+    o.g = g;
+    o.share = share;
+    o.pigment = float3(0.0f);
+    float soluble = max(g, 0.0f) * saturate(share);
+    if (soluble <= 0.0f || k <= 0.0f) return o;
+    float f = saturate(k) * inkLiquid(T) * SOLUBLE_BRUSH * (SOLUBLE_BRUSH_BASE + saturate(T.presence));
+    float a = soluble * saturate(f * (1.0f - paintCover));
+    if (a <= 0.0f) return o;
+    o.g = max(g - a, 0.0f);
+    o.share = o.g > 1e-5f ? saturate((soluble - a) / o.g) : 0.0f;
+    o.pigment = min(max(lead, float3(0.0f)), float3(4.0f)) * (a * SOLUBLE_DEEPEN);
+    return o;
+}
+
 // ---------------------------------------------------------------------------
 // Oil / heavy-body acrylic
 // ---------------------------------------------------------------------------

@@ -640,6 +640,7 @@ kernel void k_oilBrush(constant SplatUniforms& U                     [[buffer(BU
                        texture2d<float, access::read> lead            [[texture(TEX_LEAD)]],
                        texture2d<float, access::read> brushLeadIn     [[texture(TEX_BRUSH_LEAD_IN)]],
                        texture2d<float, access::write> brushLeadOut   [[texture(TEX_BRUSH_LEAD_OUT)]],
+                       texture2d<float, access::read> soluble         [[texture(TEX_SOLUBLE)]],
                        uint2 gid [[thread_position_in_grid]])
 {
     if (gid.x >= uint(SPLAT_BRUSH_RES) || gid.y >= uint(SPLAT_BRUSH_RES)) return;
@@ -710,7 +711,19 @@ kernel void k_oilBrush(constant SplatUniforms& U                     [[buffer(BU
                     carried = splat::f4(carried.xyz * (1.0f - share), carried.w);
                 }
             } else {
-                carried = splat::inkBrushWork(k, body, ink.read(c), carried, U.tool).brush;
+                // A soluble lead under the brush dissolves into the film
+                // it works (as k_oilCanvas does), so the sweep carries it.
+                float4 here = ink.read(c);
+                float work = 1.0f;
+                if (sf.x > 0.0f) {
+                    float share = soluble.read(c).x;
+                    splat::SolubleOut so = splat::pencilBrushDissolve(max(k, body), sf.x, share,
+                                                                      lead.read(c).xyz, U.tool,
+                                                                      splat::paintCoverAt(sf, ol));
+                    here = splat::f4(here.xyz + so.pigment, here.w);
+                    work = splat::solubleBrushWork(share, U.tool);
+                }
+                carried = splat::inkBrushWork(k * work, body * work, here, carried, U.tool).brush;
             }
         }
     }
@@ -744,6 +757,7 @@ kernel void k_oilCanvas(constant SplatUniforms& U                     [[buffer(B
                         texture2d<float, access::read_write> lead      [[texture(TEX_LEAD)]],
                         texture2d<float, access::sample> field         [[texture(TEX_CFIELD)]],
                         texture2d<float, access::read> brushLeadIn     [[texture(TEX_BRUSH_LEAD_IN)]],
+                        texture2d<float, access::read_write> soluble   [[texture(TEX_SOLUBLE)]],
                         uint2 gid [[thread_position_in_grid]])
 {
     if (int(gid.x) >= U.rectSize.x || int(gid.y) >= U.rectSize.y) return;
@@ -798,6 +812,21 @@ kernel void k_oilCanvas(constant SplatUniforms& U                     [[buffer(B
             return;
         }
     } else if (!oilMode) {
+        // A soluble lead under the brush dissolves at once into the film,
+        // which the brush then works (as k_oilBrush sees it).
+        float work = 1.0f;
+        if (sf.x > 0.0f) {
+            float old = soluble.read(c).x;
+            work = splat::solubleBrushWork(old, U.tool);
+            splat::SolubleOut so = splat::pencilBrushDissolve(max(k, body), sf.x, old, ld.xyz, U.tool,
+                                                              splat::paintCoverAt(sf, ol));
+            if (so.g != sf.x) {
+                wet = splat::f4(wet.xyz + so.pigment, wet.w);
+                sf.x = so.g;
+                surf.write(sf, c);
+                soluble.write(float4(so.share), c);
+            }
+        }
         float share = splat::inkLiftShare(k, coarseAt(field, p, U).z, wet.w, U.tool);
         float3 lifted = max(st.xyz, float3(0.0f)) * share;
         bool lift = share > 0.0f && lifted.x + lifted.y + lifted.z + st.w > 0.0f;
@@ -805,7 +834,7 @@ kernel void k_oilCanvas(constant SplatUniforms& U                     [[buffer(B
             st = splat::f4(st.xyz - lifted, st.w * (1.0f - share));
             wet = splat::f4(wet.xyz + lifted, wet.w);
         }
-        wet = splat::inkBrushWork(k, body, wet, sampleBrushInk(brushInkIn, uv), U.tool).canvas;
+        wet = splat::inkBrushWork(k * work, body * work, wet, sampleBrushInk(brushInkIn, uv), U.tool).canvas;
         if ((ol.w <= 0.0f && brush.v <= 0.0f) || k <= 0.002f) {
             if (lift) stain.write(splat::halfDither(st, seed + 7U), c);
             ink.write(splat::halfDither(wet, seed), c);
