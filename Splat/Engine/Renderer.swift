@@ -71,7 +71,7 @@ struct ToolState {
 
     var brushConfig: BrushConfig {
         BrushConfig(kind: kind, radius: canvasRadius, load: strokeLoad, seed: seed, resume: resume,
-                    neverDry: kind == .ink && load >= StrokeEngine.fullInkLoad)
+                    neverDry: kind == .ink && StrokeEngine.inkNeverDries(load: load))
     }
 
     var recorded: RecordedTool {

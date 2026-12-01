@@ -361,7 +361,7 @@ public final class StrokeDocument {
         let config = BrushConfig(kind: stroke.tool.kind, radius: stroke.tool.radius,
                                  load: stroke.tool.kind == .ink ? max(stroke.tool.load, stroke.tool.water) : stroke.tool.load,
                                  seed: stroke.tool.seed, resume: stroke.resume,
-                                 neverDry: stroke.tool.kind == .ink && stroke.tool.load >= StrokeEngine.fullInkLoad)
+                                 neverDry: stroke.tool.kind == .ink && StrokeEngine.inkNeverDries(load: stroke.tool.load))
         var state: [StrokeResume] = []
         engine.begin(samples[0], config: config)
         state.append(StrokeResume(reservoir: engine.currentReservoir, travel: engine.currentTravel))

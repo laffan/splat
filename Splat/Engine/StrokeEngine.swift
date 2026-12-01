@@ -66,9 +66,9 @@ public struct BrushConfig {
     /// Continue a stroke part-way: brush load left and distance travelled
     /// so far (a redraw that skips the part of a stroke outside a crop).
     public var resume: StrokeResume?
-    /// Ink: the brush never runs dry (stock ink load at 100%). Defaults to
-    /// `load` at 100%; the app passes the stock ink load's own setting, as
-    /// `load` is then the larger of ink and water.
+    /// Ink: the brush never runs dry (stock ink load over 50%). Defaults to
+    /// that test on `load`; the app passes the stock ink load's own setting,
+    /// as `load` is then the larger of ink and water.
     public var neverDry: Bool
 
     public init(kind: ToolKind, radius: Float, load: Float, seed: Float? = nil, resume: StrokeResume? = nil,
@@ -78,7 +78,7 @@ public struct BrushConfig {
         self.load = load
         self.seed = seed ?? StrokeEngine.seed(for: kind)
         self.resume = resume
-        self.neverDry = kind == .ink && (neverDry ?? (load >= StrokeEngine.fullInkLoad))
+        self.neverDry = kind == .ink && (neverDry ?? StrokeEngine.inkNeverDries(load: load))
     }
 }
 
@@ -111,8 +111,12 @@ public final class StrokeEngine {
     private var lastDabTime: Double = 0
     private var lastDabPos = SIMD2<Float>(0, 0)
     private var carry: Float = 0            // arc length since the last dab
-    /// Ink load at or above this never drains (the slider's 100%).
-    public static let fullInkLoad: Float = 0.995
+    /// Ink load above half (the slider's 51% and up) never drains: the
+    /// brush puts out a steady amount of ink, set by the load, like a flow
+    /// setting. Up to 50% it holds a finite charge and runs dry.
+    public static let steadyInkLoad: Float = 0.505
+
+    public static func inkNeverDries(load: Float) -> Bool { load >= steadyInkLoad }
     private var reservoir: Float = 1
     private var smoothPressure: Float = 0
     private var restingPressure: Float = 0
@@ -486,7 +490,7 @@ public final class StrokeEngine {
         let pf = 0.3 + 0.7 * pressure
         switch config.kind {
         case .ink:
-            // A full load (100%) is a brush that never runs dry.
+            // Over half load, a brush that never runs dry (a steady flow).
             if !config.neverDry {
                 let use = (0.20 * dt + 0.018 * ds / R) * pf / max(config.load, 0.05)
                 reservoir = max(0, reservoir - use)
