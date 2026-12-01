@@ -63,7 +63,7 @@ void Engine::init(int width, int height, int surfaceKind, float pxPerMM, float r
     float3 L = normalize(f3(-0.45f, -0.55f, 0.70f));
     U.light = f4(L, 0.0f);
     U.tool.paintDensity = 0.5f;
-    for (Tex4* t : {&paper, &base, &surf, &oil, &ink, &inkNext, &stain, &lead}) t->init(W, H);
+    for (Tex4* t : {&paper, &base, &surf, &oil, &ink, &inkNext, &stain, &lead, &soluble}) t->init(W, H);
     for (Tex4* t : {&cWater, &cPaper, &cField, &cFieldNext}) t->init(CW, CH);
     for (Tex4* t : {&brushA, &brushB, &brushInkA, &brushInkB, &brushLeadA, &brushLeadB}) t->init(SPLAT_BRUSH_RES, SPLAT_BRUSH_RES);
     int n = TX * TY;
@@ -80,7 +80,7 @@ void Engine::init(int width, int height, int surfaceKind, float pxPerMM, float r
 void Engine::canvasClear()
 {
     float4 z = float4(0.0f);
-    for (Tex4* t : {&surf, &oil, &ink, &inkNext, &stain, &lead}) std::fill(t->d.begin(), t->d.end(), z);
+    for (Tex4* t : {&surf, &oil, &ink, &inkNext, &stain, &lead, &soluble}) std::fill(t->d.begin(), t->d.end(), z);
     std::fill(base.d.begin(), base.d.end(), float4(1.0f));
     for (Tex4* t : {&cWater, &cField, &cFieldNext}) std::fill(t->d.begin(), t->d.end(), z);
     std::fill(tileState.begin(), tileState.end(), 0);
@@ -167,8 +167,12 @@ void Engine::pencil(const std::vector<SplatDab>& dabs)
             float2 gb = pencilAccumulate(sf.x, sf.y, kSum, bSum);
             surf.write(toHalf(f4(gb.x, gb.y, sf.z, sf.w)), xx, y);
             float added = gb.x - max(sf.x, 0.0f);
-            if (added > 0.0f)
+            if (added > 0.0f) {
                 lead.write(toHalf(f4(leadMix(lead.read(xx, y).xyz, sf.x, leadDensity(U.tool.color.xyz), added), 0.0f)), xx, y);
+                float old = soluble.read(xx, y).x;
+                float mixed = solubleMix(old, sf.x, added, U.tool.water > 0.5f ? 1.0f : 0.0f);
+                if (mixed != old) soluble.write(toHalf(float4(mixed)), xx, y);
+            }
         }
     }
 }
@@ -315,6 +319,20 @@ void Engine::inkFine(const std::vector<int>& tiles, std::vector<uint8_t>& flags)
                 float4 ld = h > 0.0f ? lead.read(x, y) : float4(0.0f);
                 InkLocalOut o = inkLocal(h, pig, st.xyz, ld.w, shallow, me.grain, me.pore, me.m, sizing, S, me.dt);
                 float4 ol = oil.read(x, y);
+                float4 sf = surf.read(x, y);
+                if (o.h > INK_HWET && sf.x > 0.0f) {
+                    float share = soluble.read(x, y).x;
+                    if (share > 0.0f) {
+                        float3 colour = h > 0.0f ? ld.xyz : lead.read(x, y).xyz;
+                        SolubleOut so = pencilDissolve(sf.x, share, colour, o.h, paintCoverAt(sf, ol), me.dt);
+                        if (so.g != sf.x) {
+                            o.p += so.pigment;
+                            sf.x = so.g;
+                            surf.write(toHalf(sf), x, y);
+                            soluble.write(toHalf(float4(so.share)), x, y);
+                        }
+                    }
+                }
                 if (ol.w > 0.0f && o.h > 0.0f) {
                     InkIntoPaint ip = inkIntoPaint(ol.xyz, ol.w, o.p, me.dt);
                     o.p = ip.p;
@@ -332,7 +350,6 @@ void Engine::inkFine(const std::vector<int>& tiles, std::vector<uint8_t>& flags)
                 bool stirred = inkStirred(me, l, r, up, dn, S) || inkUnlevel(me, l, r, up, dn);
                 if (carried || advanced || stirred) bits |= SPLAT_TILE_FLOWING;
                 if (me.h > 0.0f || moved > 0.0f) bits |= SPLAT_TILE_CHANGED;
-                float4 sf = surf.read(x, y);
                 reduced[i] = f4(o.h, o.h > 0.0f ? 1.0f : 0.0f, o.absorbed, ol.w + sf.z);
             }
         }
@@ -687,7 +704,17 @@ void Engine::brushDab(const SplatDab& dab, int mode, double now)
                             carried = f4(carried.xyz * (1.0f - share), carried.w);
                         }
                     } else {
-                        carried = inkBrushWork(k, body, ink.read(p.x, p.y), carried, U.tool).brush;
+                        // As k_oilBrush: soluble pencil dissolves into the film the brush works.
+                        float4 here = ink.read(p.x, p.y);
+                        float work = 1.0f;
+                        if (sf.x > 0.0f) {
+                            float share = soluble.read(p.x, p.y).x;
+                            SolubleOut so = pencilBrushDissolve(max(k, body), sf.x, share,
+                                                                lead.read(p.x, p.y).xyz, U.tool, paintCoverAt(sf, ol));
+                            here = f4(here.xyz + so.pigment, here.w);
+                            work = solubleBrushWork(share, U.tool);
+                        }
+                        carried = inkBrushWork(k * work, body * work, here, carried, U.tool).brush;
                     }
                 }
             }
@@ -750,6 +777,19 @@ void Engine::brushDab(const SplatDab& dab, int mode, double now)
                     continue;
                 }
             } else if (!oilMode) {
+                // As k_oilCanvas: soluble pencil under the brush dissolves at once.
+                float work = 1.0f;
+                if (sf.x > 0.0f) {
+                    float old = soluble.read(xx, y).x;
+                    work = solubleBrushWork(old, U.tool);
+                    SolubleOut so = pencilBrushDissolve(max(k, body), sf.x, old, ld.xyz, U.tool, paintCoverAt(sf, ol));
+                    if (so.g != sf.x) {
+                        wet = f4(wet.xyz + so.pigment, wet.w);
+                        sf.x = so.g;
+                        surf.write(toHalf(sf), xx, y);
+                        soluble.write(toHalf(float4(so.share)), xx, y);
+                    }
+                }
                 float share = inkLiftShare(k, moistureAt(xx, y), wet.w, U.tool);
                 float3 lifted = max(st.xyz, float3(0.0f)) * share;
                 bool lift = share > 0.0f && lifted.x + lifted.y + lifted.z + st.w > 0.0f;
@@ -757,7 +797,7 @@ void Engine::brushDab(const SplatDab& dab, int mode, double now)
                     st = f4(st.xyz - lifted, st.w * (1.0f - share));
                     wet = f4(wet.xyz + lifted, wet.w);
                 }
-                wet = inkBrushWork(k, body, wet, sampleBrushInk(brushInkA, uv), U.tool).canvas;
+                wet = inkBrushWork(k * work, body * work, wet, sampleBrushInk(brushInkA, uv), U.tool).canvas;
                 if ((ol.w <= 0.0f && brush.v <= 0.0f) || k <= 0.002f) {
                     if (lift) stain.write(store16(st, xx, y, 7), xx, y);
                     ink.write(store16(wet, xx, y, 0), xx, y);

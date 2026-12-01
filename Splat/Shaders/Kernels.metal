@@ -81,10 +81,12 @@ kernel void k_canvasClear(constant SplatUniforms& U          [[buffer(BUF_UNIFOR
                           texture2d<float, access::write> inkB   [[texture(TEX_INK_NEXT)]],
                           texture2d<float, access::write> stain  [[texture(TEX_STAIN)]],
                           texture2d<float, access::write> lead   [[texture(TEX_LEAD)]],
+                          texture2d<float, access::write> soluble [[texture(TEX_SOLUBLE)]],
                           uint2 gid [[thread_position_in_grid]])
 {
     if (!insideCanvas(splat::toI2(gid), U)) return;
     float4 zero = float4(0.0f);
+    soluble.write(zero, gid);
     base.write(float4(1.0f), gid);
     surf.write(zero, gid);
     oil.write(zero, gid);
@@ -144,6 +146,7 @@ kernel void k_pencil(constant SplatUniforms& U               [[buffer(BUF_UNIFOR
                      texture2d<float, access::read> oil       [[texture(TEX_OIL)]],
                      texture2d<float, access::read_write> surf [[texture(TEX_SURF)]],
                      texture2d<float, access::read_write> lead [[texture(TEX_LEAD)]],
+                     texture2d<float, access::read_write> soluble [[texture(TEX_SOLUBLE)]],
                      uint2 tg [[threadgroup_position_in_grid]],
                      uint2 tid [[thread_position_in_threadgroup]])
 {
@@ -173,6 +176,11 @@ kernel void k_pencil(constant SplatUniforms& U               [[buffer(BUF_UNIFOR
     if (added > 0.0f) {
         float3 d = splat::leadMix(lead.read(c).xyz, sf.x, splat::leadDensity(U.tool.color.xyz), added);
         lead.write(splat::f4(d, 0.0f), c);
+        // Water-soluble leads (tool.water = 1) mark their share as soluble;
+        // ordinary ones dilute what is there.
+        float old = soluble.read(c).x;
+        float mixed = splat::solubleMix(old, sf.x, added, U.tool.water > 0.5f ? 1.0f : 0.0f);
+        if (mixed != old) soluble.write(float4(mixed), c);
     }
 }
 
@@ -284,7 +292,7 @@ kernel void k_inkFine(constant SplatUniforms& U                     [[buffer(BUF
                       device uchar* flags                            [[buffer(BUF_WET_FLAGS)]],
                       device const float* tileDt                     [[buffer(BUF_TILE_DT)]],
                       texture2d<float, access::read> paper           [[texture(TEX_PAPER)]],
-                      texture2d<float, access::read> surf            [[texture(TEX_SURF)]],
+                      texture2d<float, access::read_write> surf      [[texture(TEX_SURF)]],
                       texture2d<float, access::read_write> oil       [[texture(TEX_OIL)]],
                       texture2d<float, access::read> ink             [[texture(TEX_INK)]],
                       texture2d<float, access::write> inkNext        [[texture(TEX_INK_NEXT)]],
@@ -293,6 +301,7 @@ kernel void k_inkFine(constant SplatUniforms& U                     [[buffer(BUF
                       texture2d<float, access::read_write> stain     [[texture(TEX_STAIN)]],
                       texture2d<float, access::sample> cpaper        [[texture(TEX_CPAPER)]],
                       texture2d<float, access::read_write> lead      [[texture(TEX_LEAD)]],
+                      texture2d<float, access::read_write> soluble   [[texture(TEX_SOLUBLE)]],
                       uint2 tg  [[threadgroup_position_in_grid]],
                       uint2 tid [[thread_position_in_threadgroup]])
 {
@@ -360,6 +369,22 @@ kernel void k_inkFine(constant SplatUniforms& U                     [[buffer(BUF
                                                U.surface, me.dt);
 
         float4 ol = oil.read(c);
+        float4 sf = surf.read(c);
+        // Water over a water-soluble lead's marks takes their colour up.
+        if (o.h > splat::INK_HWET && sf.x > 0.0f) {
+            float share = soluble.read(c).x;
+            if (share > 0.0f) {
+                float3 colour = h > 0.0f ? ld.xyz : lead.read(c).xyz;
+                splat::SolubleOut so = splat::pencilDissolve(sf.x, share, colour, o.h,
+                                                             splat::paintCoverAt(sf, ol), me.dt);
+                if (so.g != sf.x) {
+                    o.p += so.pigment;
+                    sf.x = so.g;
+                    surf.write(sf, c);
+                    soluble.write(float4(so.share), c);
+                }
+            }
+        }
         if (ol.w > 0.0f && o.h > 0.0f) {
             splat::InkIntoPaint ip = splat::inkIntoPaint(ol.xyz, ol.w, o.p, me.dt);
             o.p = ip.p;
@@ -384,7 +409,6 @@ kernel void k_inkFine(constant SplatUniforms& U                     [[buffer(BUF
         // A cell that just dried still needs its final stain composited.
         if (me.h > 0.0f || moved > 0.0f) bits |= uint(SPLAT_TILE_CHANGED);
         if (bits != 0u) atomic_fetch_or_explicit(&tileFlags, bits, memory_order_relaxed);
-        float4 sf = surf.read(c);
         reduced = splat::f4(o.h, o.h > 0.0f ? 1.0f : 0.0f, o.absorbed, ol.w + sf.z);
     }
 
@@ -616,6 +640,7 @@ kernel void k_oilBrush(constant SplatUniforms& U                     [[buffer(BU
                        texture2d<float, access::read> lead            [[texture(TEX_LEAD)]],
                        texture2d<float, access::read> brushLeadIn     [[texture(TEX_BRUSH_LEAD_IN)]],
                        texture2d<float, access::write> brushLeadOut   [[texture(TEX_BRUSH_LEAD_OUT)]],
+                       texture2d<float, access::read> soluble         [[texture(TEX_SOLUBLE)]],
                        uint2 gid [[thread_position_in_grid]])
 {
     if (gid.x >= uint(SPLAT_BRUSH_RES) || gid.y >= uint(SPLAT_BRUSH_RES)) return;
@@ -686,7 +711,19 @@ kernel void k_oilBrush(constant SplatUniforms& U                     [[buffer(BU
                     carried = splat::f4(carried.xyz * (1.0f - share), carried.w);
                 }
             } else {
-                carried = splat::inkBrushWork(k, body, ink.read(c), carried, U.tool).brush;
+                // A soluble lead under the brush dissolves into the film
+                // it works (as k_oilCanvas does), so the sweep carries it.
+                float4 here = ink.read(c);
+                float work = 1.0f;
+                if (sf.x > 0.0f) {
+                    float share = soluble.read(c).x;
+                    splat::SolubleOut so = splat::pencilBrushDissolve(max(k, body), sf.x, share,
+                                                                      lead.read(c).xyz, U.tool,
+                                                                      splat::paintCoverAt(sf, ol));
+                    here = splat::f4(here.xyz + so.pigment, here.w);
+                    work = splat::solubleBrushWork(share, U.tool);
+                }
+                carried = splat::inkBrushWork(k * work, body * work, here, carried, U.tool).brush;
             }
         }
     }
@@ -720,6 +757,7 @@ kernel void k_oilCanvas(constant SplatUniforms& U                     [[buffer(B
                         texture2d<float, access::read_write> lead      [[texture(TEX_LEAD)]],
                         texture2d<float, access::sample> field         [[texture(TEX_CFIELD)]],
                         texture2d<float, access::read> brushLeadIn     [[texture(TEX_BRUSH_LEAD_IN)]],
+                        texture2d<float, access::read_write> soluble   [[texture(TEX_SOLUBLE)]],
                         uint2 gid [[thread_position_in_grid]])
 {
     if (int(gid.x) >= U.rectSize.x || int(gid.y) >= U.rectSize.y) return;
@@ -774,6 +812,21 @@ kernel void k_oilCanvas(constant SplatUniforms& U                     [[buffer(B
             return;
         }
     } else if (!oilMode) {
+        // A soluble lead under the brush dissolves at once into the film,
+        // which the brush then works (as k_oilBrush sees it).
+        float work = 1.0f;
+        if (sf.x > 0.0f) {
+            float old = soluble.read(c).x;
+            work = splat::solubleBrushWork(old, U.tool);
+            splat::SolubleOut so = splat::pencilBrushDissolve(max(k, body), sf.x, old, ld.xyz, U.tool,
+                                                              splat::paintCoverAt(sf, ol));
+            if (so.g != sf.x) {
+                wet = splat::f4(wet.xyz + so.pigment, wet.w);
+                sf.x = so.g;
+                surf.write(sf, c);
+                soluble.write(float4(so.share), c);
+            }
+        }
         float share = splat::inkLiftShare(k, coarseAt(field, p, U).z, wet.w, U.tool);
         float3 lifted = max(st.xyz, float3(0.0f)) * share;
         bool lift = share > 0.0f && lifted.x + lifted.y + lifted.z + st.w > 0.0f;
@@ -781,7 +834,7 @@ kernel void k_oilCanvas(constant SplatUniforms& U                     [[buffer(B
             st = splat::f4(st.xyz - lifted, st.w * (1.0f - share));
             wet = splat::f4(wet.xyz + lifted, wet.w);
         }
-        wet = splat::inkBrushWork(k, body, wet, sampleBrushInk(brushInkIn, uv), U.tool).canvas;
+        wet = splat::inkBrushWork(k * work, body * work, wet, sampleBrushInk(brushInkIn, uv), U.tool).canvas;
         if ((ol.w <= 0.0f && brush.v <= 0.0f) || k <= 0.002f) {
             if (lift) stain.write(splat::halfDither(st, seed + 7U), c);
             ink.write(splat::halfDither(wet, seed), c);

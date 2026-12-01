@@ -89,12 +89,16 @@ final class ScrubControl: UIControl {
         return true
     }
 
+    // .editingDidEnd marks the end of a slide, for settings that act once
+    // the finger lifts.
     override func endTracking(_ touch: UITouch?, with event: UIEvent?) {
         backgroundColor = .clear
+        sendActions(for: .editingDidEnd)
     }
 
     override func cancelTracking(with event: UIEvent?) {
         backgroundColor = .clear
+        sendActions(for: .editingDidEnd)
     }
 
     // A little slack around the box, so a touch on its edge still counts.
@@ -105,11 +109,13 @@ final class ScrubControl: UIControl {
     override func accessibilityIncrement() {
         value += 0.05
         sendActions(for: .valueChanged)
+        sendActions(for: .editingDidEnd)
     }
 
     override func accessibilityDecrement() {
         value -= 0.05
         sendActions(for: .valueChanged)
+        sendActions(for: .editingDidEnd)
     }
 }
 
@@ -126,6 +132,8 @@ struct ToolPreset: Codable, Equatable {
     var shape: Float?
     /// Sponge: the kept pattern (a stroke seed), or nil for a new one each press.
     var patternSeed: Float?
+    /// Pencil: a water-soluble lead; absent in older presets.
+    var soluble: Bool?
 
     var kind: ToolKind { ToolKind(rawValue: tool) ?? .ink }
 
@@ -190,6 +198,11 @@ struct ToolPreset: Codable, Equatable {
             g.setStrokeColor(stroke.cgColor)
             path.lineWidth = width
             path.stroke()
+            if kind == .pencil, soluble == true, let drop = UIImage(systemName: "drop.fill")?
+                .withTintColor(.systemBlue, renderingMode: .alwaysOriginal) {
+                let side = min(10, size.height * 0.45)
+                drop.draw(in: CGRect(x: size.width - side - 1, y: 1, width: side * 0.75, height: side))
+            }
             if kind == .sponge {
                 punchSpongeHoles(in: g, size: size, displayScale: displayScale)
                 if outline == 2 { tearEdges(in: g, size: size, band: width, inset: inset) }
@@ -270,5 +283,79 @@ struct ToolPreset: Codable, Equatable {
             g.fillEllipse(in: CGRect(x: p.x - r, y: p.y - r, width: 2 * r, height: 2 * r))
         }
         g.setBlendMode(.normal)
+    }
+}
+
+/// Sidebar icons drawn here rather than taken from SF Symbols.
+enum SidebarIcons {
+    /// A kitchen sponge seen from the side and a little above: a block of
+    /// sponge with round pores, a scouring pad on top. A template image,
+    /// so it takes the button's colour.
+    static func sponge(pointSize: CGFloat = 26) -> UIImage {
+        let w = pointSize * 1.25, h = pointSize
+        let format = UIGraphicsImageRendererFormat.preferred()
+        format.opaque = false
+        let image = UIGraphicsImageRenderer(size: CGSize(width: w, height: h), format: format).image { ctx in
+            let g = ctx.cgContext
+            UIColor.black.setFill()
+            // Sponge block: the front face and the top face in perspective.
+            let front = CGRect(x: w * 0.04, y: h * 0.40, width: w * 0.80, height: h * 0.50)
+            let depth = CGPoint(x: w * 0.12, y: -h * 0.16)
+            let top = UIBezierPath()
+            top.move(to: CGPoint(x: front.minX, y: front.minY))
+            top.addLine(to: CGPoint(x: front.minX + depth.x, y: front.minY + depth.y))
+            top.addLine(to: CGPoint(x: front.maxX + depth.x, y: front.minY + depth.y))
+            top.addLine(to: CGPoint(x: front.maxX, y: front.minY))
+            top.close()
+            let side = UIBezierPath()
+            side.move(to: CGPoint(x: front.maxX, y: front.minY))
+            side.addLine(to: CGPoint(x: front.maxX + depth.x, y: front.minY + depth.y))
+            side.addLine(to: CGPoint(x: front.maxX + depth.x, y: front.maxY + depth.y))
+            side.addLine(to: CGPoint(x: front.maxX, y: front.maxY))
+            side.close()
+            UIBezierPath(roundedRect: front, cornerRadius: h * 0.07).fill()
+            top.fill()
+            side.fill()
+            // The scouring pad: a band across the top of the block, set off
+            // from the sponge by a gap.
+            let gapY = front.minY + front.height * 0.30
+            g.setBlendMode(.clear)
+            g.setLineWidth(max(h * 0.05, 1))
+            g.move(to: CGPoint(x: front.minX - 1, y: gapY))
+            g.addLine(to: CGPoint(x: front.maxX, y: gapY))
+            g.addLine(to: CGPoint(x: front.maxX + depth.x + 1, y: gapY + depth.y))
+            g.strokePath()
+            // Pores in the sponge below the pad, of a few sizes.
+            let pores: [(CGFloat, CGFloat, CGFloat)] = [
+                (0.13, 0.65, 0.045), (0.28, 0.71, 0.035), (0.44, 0.64, 0.050), (0.60, 0.74, 0.040),
+                (0.74, 0.65, 0.032), (0.19, 0.80, 0.035), (0.36, 0.81, 0.045), (0.52, 0.82, 0.030),
+                (0.70, 0.81, 0.042), (0.92, 0.60, 0.028), (0.92, 0.74, 0.028),
+            ]
+            for (px, py, r) in pores {
+                g.fillEllipse(in: CGRect(x: w * px - r * h, y: h * py - r * h, width: 2 * r * h, height: 2 * r * h))
+            }
+            g.setBlendMode(.normal)
+        }
+        return image.withRenderingMode(.alwaysTemplate)
+    }
+
+    /// A drop of water, filled with a check mark when on, outlined when off.
+    static func soluble(on: Bool, pointSize: CGFloat = 17) -> UIImage? {
+        let config = UIImage.SymbolConfiguration(pointSize: pointSize, weight: .regular)
+        guard let drop = UIImage(systemName: on ? "drop.fill" : "drop", withConfiguration: config) else { return nil }
+        guard on, let check = UIImage(systemName: "checkmark.circle.fill",
+                                       withConfiguration: UIImage.SymbolConfiguration(pointSize: pointSize * 0.55,
+                                                                                      weight: .bold)) else { return drop }
+        let size = CGSize(width: drop.size.width + check.size.width * 0.5, height: drop.size.height)
+        let format = UIGraphicsImageRendererFormat.preferred()
+        format.opaque = false
+        return UIGraphicsImageRenderer(size: size, format: format).image { _ in
+            drop.withTintColor(.tintColor, renderingMode: .alwaysOriginal).draw(at: .zero)
+            let at = CGPoint(x: size.width - check.size.width, y: size.height - check.size.height)
+            // A ring in the panel's colour keeps the check readable over the drop.
+            UIColor.systemBackground.setFill()
+            UIBezierPath(ovalIn: CGRect(origin: at, size: check.size).insetBy(dx: -1, dy: -1)).fill()
+            check.withTintColor(.systemGreen, renderingMode: .alwaysOriginal).draw(at: at)
+        }.withRenderingMode(.alwaysOriginal)
     }
 }

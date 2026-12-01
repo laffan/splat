@@ -31,9 +31,12 @@ public struct RecordedTool {
     public var seed: Float
     /// Sponge outline: 0 = roughly round, 1 = roughly square, 2 = torn.
     public var shape: Float
+    /// Pencil: a water-soluble lead.
+    public var soluble: Bool
 
     public init(kind: ToolKind, radius: Float, load: Float, water: Float, presence: Float,
-                paintDensity: Float = 0.5, color: SIMD3<Float>, seed: Float, shape: Float = 0) {
+                paintDensity: Float = 0.5, color: SIMD3<Float>, seed: Float, shape: Float = 0,
+                soluble: Bool = false) {
         self.kind = kind
         self.radius = radius
         self.load = load
@@ -43,6 +46,7 @@ public struct RecordedTool {
         self.color = color
         self.seed = seed
         self.shape = shape
+        self.soluble = soluble
     }
 }
 
@@ -81,6 +85,10 @@ public enum DocumentEvent {
 }
 
 public final class StrokeDocument {
+    /// Identifies the document's file in the library.
+    public var id = UUID()
+    /// When the drawing last changed.
+    public var modified = Date()
     /// Size in reference pixels.
     public var size: SIMD2<Float>
     /// Where this document sits on the (unbounded) sheet of paper, in
@@ -129,6 +137,7 @@ public final class StrokeDocument {
     /// Render at a new scale (Resize): the paper's density changes with it,
     /// so the result looks the same, with more or fewer pixels.
     public func setScale(_ s: Float) {
+        modified = Date()
         density *= s / scale
         scale = s
     }
@@ -153,6 +162,7 @@ public final class StrokeDocument {
     // MARK: Recording (reference pixels, document seconds)
 
     private func append(_ e: DocumentEvent, undoable isUndoable: Bool) {
+        modified = Date()
         events.append(e)
         ids.append(nextID)
         if isUndoable {
@@ -170,6 +180,7 @@ public final class StrokeDocument {
 
     public func addSample(_ sample: StylusSample) {
         guard let i = openStroke, case .stroke(var s) = events[i] else { return }
+        modified = Date()
         s.samples.append(sample)
         events[i] = .stroke(s)
     }
@@ -196,11 +207,13 @@ public final class StrokeDocument {
     public func undo() {
         endStroke()
         guard let id = undoable.popLast(), let i = ids.firstIndex(of: id) else { return }
+        modified = Date()
         events.remove(at: i)
         ids.remove(at: i)
     }
 
     public func clear() {
+        modified = Date()
         dryTime = currentDryTime
         events.removeAll()
         ids.removeAll()
@@ -312,5 +325,161 @@ public final class StrokeDocument {
             return RecordedStroke(tool: stroke.tool, samples: Array(samples[a...b]),
                                   resume: a == 0 ? stroke.resume : state[a])
         }
+    }
+}
+
+// MARK: - Files
+
+/// A document's file: a small binary header, then its events. Little
+/// endian throughout. Undo is not kept; a document opened from a file can
+/// undo its last strokes as after a redraw.
+extension StrokeDocument {
+    private static let magic: UInt32 = 0x544C_5053   // "SPLT"
+    private static let fileVersion: UInt32 = 1
+
+    public enum FileError: Error { case notADocument, newerVersion, damaged }
+
+    public func encoded() -> Data {
+        var w = ByteWriter()
+        w.u32(Self.magic); w.u32(Self.fileVersion)
+        withUnsafeBytes(of: id.uuid) { w.data.append(contentsOf: $0) }
+        w.f64(modified.timeIntervalSince1970)
+        w.string(name)
+        w.f32(size.x); w.f32(size.y)
+        w.f32(paperOrigin.x); w.f32(paperOrigin.y)
+        w.i32(Int32(surface))
+        w.f32(dryTime ?? .nan)
+        w.f32(scale); w.f32(density)
+        w.f64(elapsed)
+        w.u32(UInt32(events.count))
+        for e in events {
+            switch e {
+            case .stroke(let s):
+                w.u8(0)
+                let t = s.tool
+                w.u8(UInt8(t.kind.rawValue))
+                for v in [t.radius, t.load, t.water, t.presence, t.paintDensity,
+                          t.color.x, t.color.y, t.color.z, t.seed, t.shape] { w.f32(v) }
+                w.u8(t.soluble ? 1 : 0)
+                if let r = s.resume { w.u8(1); w.f32(r.reservoir); w.f32(r.travel) } else { w.u8(0) }
+                w.u32(UInt32(s.samples.count))
+                for p in s.samples {
+                    w.f32(p.position.x); w.f32(p.position.y); w.f32(p.force); w.f32(p.altitude)
+                    w.f32(p.azimuth.x); w.f32(p.azimuth.y); w.f64(p.timestamp)
+                }
+            case .dry(let time):
+                w.u8(1); w.f64(time)
+            case .surface(let kind, let time):
+                w.u8(2); w.i32(Int32(kind)); w.f64(time)
+            case .dryTime(let seconds, let time):
+                w.u8(3); w.f32(seconds ?? .nan); w.f64(time)
+            }
+        }
+        return w.data
+    }
+
+    public static func decode(_ data: Data) throws -> StrokeDocument {
+        var r = ByteReader(data)
+        guard try r.u32() == magic else { throw FileError.notADocument }
+        guard try r.u32() <= fileVersion else { throw FileError.newerVersion }
+        let idBytes = try r.bytes(16)
+        let uuid: uuid_t = idBytes.withUnsafeBytes { $0.loadUnaligned(as: uuid_t.self) }
+        let modified = Date(timeIntervalSince1970: try r.f64())
+        let name = try r.string()
+        let size = SIMD2<Float>(try r.f32(), try r.f32())
+        let origin = SIMD2<Float>(try r.f32(), try r.f32())
+        let surface = Int(try r.i32())
+        let dry = try r.f32()
+        let scale = try r.f32(), density = try r.f32()
+        let elapsed = try r.f64()
+        guard size.x > 0, size.y > 0, scale > 0, density > 0 else { throw FileError.damaged }
+        let doc = StrokeDocument(name: name, size: size, scale: scale, surface: surface,
+                                 paperOrigin: origin, density: density)
+        doc.id = UUID(uuid: uuid)
+        doc.dryTime = dry.isNaN ? nil : dry
+        doc.elapsed = elapsed
+        let count = Int(try r.u32())
+        for _ in 0..<count {
+            switch try r.u8() {
+            case 0:
+                guard let kind = ToolKind(rawValue: Int(try r.u8())) else { throw FileError.damaged }
+                var v: [Float] = []
+                for _ in 0..<10 { v.append(try r.f32()) }
+                let soluble = try r.u8() != 0
+                let tool = RecordedTool(kind: kind, radius: v[0], load: v[1], water: v[2], presence: v[3],
+                                        paintDensity: v[4], color: SIMD3(v[5], v[6], v[7]), seed: v[8],
+                                        shape: v[9], soluble: soluble)
+                var resume: StrokeResume?
+                if try r.u8() != 0 { resume = StrokeResume(reservoir: try r.f32(), travel: try r.f32()) }
+                let n = Int(try r.u32())
+                guard n <= r.remaining / 32 else { throw FileError.damaged }
+                var samples: [StylusSample] = []
+                samples.reserveCapacity(n)
+                for _ in 0..<n {
+                    let p = SIMD2<Float>(try r.f32(), try r.f32())
+                    let force = try r.f32(), altitude = try r.f32()
+                    let az = SIMD2<Float>(try r.f32(), try r.f32())
+                    samples.append(StylusSample(position: p, force: force, altitude: altitude,
+                                                azimuth: az, timestamp: try r.f64()))
+                }
+                doc.append(.stroke(RecordedStroke(tool: tool, samples: samples, resume: resume)), undoable: false)
+            case 1:
+                doc.append(.dry(time: try r.f64()), undoable: false)
+            case 2:
+                let kind = Int(try r.i32())
+                doc.append(.surface(kind: kind, time: try r.f64()), undoable: false)
+            case 3:
+                let s = try r.f32()
+                doc.append(.dryTime(seconds: s.isNaN ? nil : s, time: try r.f64()), undoable: false)
+            default:
+                throw FileError.damaged
+            }
+        }
+        doc.resetUndoToEnd()
+        doc.modified = modified
+        return doc
+    }
+}
+
+private struct ByteWriter {
+    var data = Data()
+    mutating func u8(_ v: UInt8) { data.append(v) }
+    mutating func u32(_ v: UInt32) { withUnsafeBytes(of: v.littleEndian) { data.append(contentsOf: $0) } }
+    mutating func i32(_ v: Int32) { withUnsafeBytes(of: v.littleEndian) { data.append(contentsOf: $0) } }
+    mutating func f32(_ v: Float) { u32(v.bitPattern) }
+    mutating func f64(_ v: Double) { withUnsafeBytes(of: v.bitPattern.littleEndian) { data.append(contentsOf: $0) } }
+    mutating func string(_ s: String) {
+        let bytes = Array(s.utf8)
+        u32(UInt32(bytes.count))
+        data.append(contentsOf: bytes)
+    }
+}
+
+private struct ByteReader {
+    private let buf: [UInt8]
+    private var at = 0
+    init(_ data: Data) { buf = [UInt8](data) }
+    var remaining: Int { buf.count - at }
+
+    mutating func bytes(_ n: Int) throws -> [UInt8] {
+        guard n >= 0, n <= remaining else { throw StrokeDocument.FileError.damaged }
+        defer { at += n }
+        return Array(buf[at..<(at + n)])
+    }
+    mutating func u8() throws -> UInt8 { try bytes(1)[0] }
+    mutating func u32() throws -> UInt32 {
+        let b = try bytes(4)
+        return UInt32(b[0]) | UInt32(b[1]) << 8 | UInt32(b[2]) << 16 | UInt32(b[3]) << 24
+    }
+    mutating func i32() throws -> Int32 { Int32(bitPattern: try u32()) }
+    mutating func f32() throws -> Float { Float(bitPattern: try u32()) }
+    mutating func f64() throws -> Double {
+        let lo = UInt64(try u32()), hi = UInt64(try u32())
+        return Double(bitPattern: lo | hi << 32)
+    }
+    mutating func string() throws -> String {
+        let n = Int(try u32())
+        guard let s = String(bytes: try bytes(n), encoding: .utf8) else { throw StrokeDocument.FileError.damaged }
+        return s
     }
 }
