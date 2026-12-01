@@ -71,7 +71,7 @@ final class CanvasViewController: UIViewController {
     private let dryButton = UIButton(type: .system)
     private static let dryTimeRange: ClosedRange<Float> = 1...120
     // The colour, between the tools and the presets.
-    private let colorWell = UIColorWell()
+    private let colorWell = ColorSwatchButton()
     private let toolOptions = UIStackView()
     private let toolColumn = UIStackView()
     // Presets: saved tools, below the tools.
@@ -432,10 +432,8 @@ final class CanvasViewController: UIViewController {
         toolOptions.layoutMargins = UIEdgeInsets(top: 0, left: 0, bottom: 6, right: 0)
         toolOptions.isLayoutMarginsRelativeArrangement = true
 
-        // The colour, for every tool but the sponge: the system colour
-        // picker (grid, spectrum and RGB sliders).
-        colorWell.supportsAlpha = false
-        colorWell.title = "Colour"
+        // The colour, for every tool but the sponge: a swatch that opens a
+        // wheel (hue ring, saturation and brightness square).
         colorWell.accessibilityLabel = "Colour"
         colorWell.addTarget(self, action: #selector(colorChanged), for: .valueChanged)
         colorWell.translatesAutoresizingMaskIntoConstraints = false

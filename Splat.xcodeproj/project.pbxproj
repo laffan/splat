@@ -22,6 +22,7 @@
 		A7E195D21058EE6BD8FA46DA /* Kernels.metal in Sources */ = {isa = PBXBuildFile; fileRef = 7835597F8ACC46E1082F43E0 /* Kernels.metal */; };
 		C1A0B2C3D4E5F60718293A41 /* CanvasSnapshot.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1A0B2C3D4E5F60718293A42 /* CanvasSnapshot.swift */; };
 		C1A0B2C3D4E5F60718293A43 /* DocumentBrowser.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1A0B2C3D4E5F60718293A44 /* DocumentBrowser.swift */; };
+		C1A0B2C3D4E5F60718293A45 /* ColorWheel.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1A0B2C3D4E5F60718293A46 /* ColorWheel.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -45,6 +46,7 @@
 		BF3E85D27AB3F5D183A2A628 /* Splat.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Splat.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		C1A0B2C3D4E5F60718293A42 /* CanvasSnapshot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "CanvasSnapshot.swift"; sourceTree = "<group>"; };
 		C1A0B2C3D4E5F60718293A44 /* DocumentBrowser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DocumentBrowser.swift"; sourceTree = "<group>"; };
+		C1A0B2C3D4E5F60718293A46 /* ColorWheel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ColorWheel.swift"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -93,6 +95,7 @@
 				4B3DAF801C6E5D7F9A1B2C44 /* ReplayCropOverlayView.swift */,
 				6D5FC1A23E806F9B1C3D4E66 /* ToolSidebar.swift */,
 				9B4D6F8A0C2E4B6D8F1A3C57 /* DocumentLibrary.swift */,
+				C1A0B2C3D4E5F60718293A46 /* ColorWheel.swift */,
 				C1A0B2C3D4E5F60718293A44 /* DocumentBrowser.swift */,
 			);
 			path = App;
@@ -206,6 +209,7 @@
 				B6E43FAA3ED6AC93D2E7D04B /* Renderer.swift in Sources */,
 				C1A0B2C3D4E5F60718293A41 /* CanvasSnapshot.swift in Sources */,
 				C1A0B2C3D4E5F60718293A43 /* DocumentBrowser.swift in Sources */,
+				C1A0B2C3D4E5F60718293A45 /* ColorWheel.swift in Sources */,
 				A7E195D21058EE6BD8FA46DA /* Kernels.metal in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
