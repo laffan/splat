@@ -139,6 +139,26 @@ struct ToolSettings: Codable, Equatable {
     }
 }
 
+/// Saved colours (sRGB 0...1, r g b), kept across drawings and launches.
+enum ColorPresets {
+    static func load() -> [[Float]] {
+        guard let url = ToolPreset.settingsFile("ColorPresets.json"), let data = try? Data(contentsOf: url),
+              let list = try? JSONDecoder().decode([[Float]].self, from: data) else { return [] }
+        return list.filter { $0.count == 3 }
+    }
+
+    static func save(_ list: [[Float]]) {
+        guard let url = ToolPreset.settingsFile("ColorPresets.json"),
+              let data = try? JSONEncoder().encode(list) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+
+    static func uiColor(_ c: [Float]) -> UIColor {
+        let c = c + [0, 0, 0]
+        return UIColor(red: CGFloat(c[0]), green: CGFloat(c[1]), blue: CGFloat(c[2]), alpha: 1)
+    }
+}
+
 /// A saved tool with all its settings.
 struct ToolPreset: Codable, Equatable {
     var tool: Int              // ToolKind.rawValue
