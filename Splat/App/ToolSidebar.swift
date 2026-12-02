@@ -162,6 +162,44 @@ enum ColorPresets {
     }
 }
 
+/// A saved set of colours, put back in place of the saved colours.
+struct ColorGroup: Codable, Equatable {
+    var name: String
+    var colors: [[Float]]      // sRGB 0...1, r g b
+}
+
+enum ColorGroups {
+    static func load() -> [ColorGroup] {
+        guard let url = ToolPreset.settingsFile("ColorGroups.json"), let data = try? Data(contentsOf: url),
+              let list = try? JSONDecoder().decode([ColorGroup].self, from: data) else { return [] }
+        return list.map { ColorGroup(name: $0.name, colors: $0.colors.filter { $0.count == 3 }) }
+    }
+
+    static func save(_ list: [ColorGroup]) {
+        guard let url = ToolPreset.settingsFile("ColorGroups.json"),
+              let data = try? JSONEncoder().encode(list) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+
+    /// A strip of the group's colours, for its row in the menu.
+    static func swatch(_ colors: [[Float]]) -> UIImage {
+        let n = max(min(colors.count, 8), 1)
+        let size = CGSize(width: CGFloat(n) * 10 + 4, height: 14)
+        let format = UIGraphicsImageRendererFormat()
+        format.opaque = false
+        return UIGraphicsImageRenderer(size: size, format: format).image { _ in
+            for (i, c) in colors.prefix(8).enumerated() {
+                ColorPresets.uiColor(c).setFill()
+                UIBezierPath(ovalIn: CGRect(x: CGFloat(i) * 10, y: 1, width: 12, height: 12)).fill()
+                UIColor(white: 0, alpha: 0.35).setStroke()
+                let ring = UIBezierPath(ovalIn: CGRect(x: CGFloat(i) * 10 + 0.25, y: 1.25, width: 11.5, height: 11.5))
+                ring.lineWidth = 0.5
+                ring.stroke()
+            }
+        }.withRenderingMode(.alwaysOriginal)
+    }
+}
+
 /// A saved tool with all its settings.
 struct ToolPreset: Codable, Equatable {
     var tool: Int              // ToolKind.rawValue

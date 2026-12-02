@@ -108,6 +108,19 @@ public struct PlacedImage {
     }
 }
 
+/// One pull of the tear tool across a floating piece: its path, and the
+/// tool's radius at each point (x, y, radius). In the units of the piece
+/// it tore: a lift's outline (reference pixels), an image's pixels.
+/// Where it passed the piece is gone; its edges look torn (see
+/// Renderer.tear). The same strokes always tear the same way.
+public struct TearStroke: Equatable {
+    public var points: [SIMD3<Float>]
+
+    public init(points: [SIMD3<Float>]) {
+        self.points = points
+    }
+}
+
 public enum DocumentEvent {
     case stroke(RecordedStroke)
     case dry(time: Double)
@@ -119,14 +132,15 @@ public enum DocumentEvent {
     /// reference pixels over the paper (what passes the edge is cut off).
     case move(offset: SIMD2<Float>, time: Double)
     /// An image placed on the page: everything dries, then it is printed
-    /// over the marks (opaque where it is opaque).
-    case image(PlacedImage, at: Placement, time: Double)
+    /// over the marks (opaque where it is opaque), less what was torn off it.
+    case image(PlacedImage, at: Placement, tears: [TearStroke], time: Double)
     /// The scissors: everything dries, the marks inside `outline`
     /// (reference pixels) are lifted and placed again (or copied, or
     /// removed: see `LiftMode`). The piece is the outline's bounding box, a
     /// canvas pixel more each way, cut to the canvas; its centre lands at
-    /// `to.center`.
-    case lift(outline: [SIMD2<Float>], to: Placement, mode: LiftMode, time: Double)
+    /// `to.center`. What `tears` took off the piece is not placed (it
+    /// leaves the page), and a copy's original goes back whole.
+    case lift(outline: [SIMD2<Float>], to: Placement, mode: LiftMode, tears: [TearStroke], time: Double)
 
     /// Document time at which the event starts.
     public var time: Double {
@@ -136,8 +150,8 @@ public enum DocumentEvent {
         case .surface(_, let t): return t
         case .dryTime(_, let t): return t
         case .move(_, let t): return t
-        case .image(_, _, let t): return t
-        case .lift(_, _, _, let t): return t
+        case .image(_, _, _, let t): return t
+        case .lift(_, _, _, _, let t): return t
         }
     }
 
@@ -275,15 +289,16 @@ public final class StrokeDocument {
         append(.move(offset: offset, time: time), undoable: true)
     }
 
-    public func recordImage(_ image: PlacedImage, at placement: Placement, time: Double) {
+    public func recordImage(_ image: PlacedImage, at placement: Placement, tears: [TearStroke] = [],
+                            time: Double) {
         endStroke()
-        append(.image(image, at: placement, time: time), undoable: true)
+        append(.image(image, at: placement, tears: tears, time: time), undoable: true)
     }
 
     public func recordLift(outline: [SIMD2<Float>], to placement: Placement, mode: LiftMode = .move,
-                           time: Double) {
+                           tears: [TearStroke] = [], time: Double) {
         endStroke()
-        append(.lift(outline: outline, to: placement, mode: mode, time: time), undoable: true)
+        append(.lift(outline: outline, to: placement, mode: mode, tears: tears, time: time), undoable: true)
     }
 
     public func recordDryTime(_ seconds: Float?, time: Double) {
@@ -399,13 +414,17 @@ public final class StrokeDocument {
                 }
             case .dry, .surface, .dryTime, .move:
                 doc.append(e, undoable: false)
-            case .image(let image, var at, let time):
+            case .image(let image, var at, let tears, let time):
                 at.center -= origin
-                doc.append(.image(image, at: at, time: time), undoable: false)
-            case .lift(let outline, var to, let mode, let time):
+                doc.append(.image(image, at: at, tears: tears, time: time), undoable: false)
+            case .lift(let outline, var to, let mode, let tears, let time):
                 to.center -= origin
-                doc.append(.lift(outline: outline.map { $0 - origin }, to: to, mode: mode, time: time),
-                           undoable: false)
+                // A lift's tears are in the outline's units, so they move with it.
+                let moved = tears.map { t in
+                    TearStroke(points: t.points.map { SIMD3<Float>($0.x - origin.x, $0.y - origin.y, $0.z) })
+                }
+                doc.append(.lift(outline: outline.map { $0 - origin }, to: to, mode: mode, tears: moved,
+                                 time: time), undoable: false)
             }
         }
         doc.resetUndoToEnd()
@@ -472,13 +491,22 @@ extension StrokeDocument {
     // 2: move events. 3: eraser and solvent strokes (bit 1 of the tool flags).
     // 4: placed images and the scissors. 5: the scissors' Copy and Remove
     // (event 7: a lift with its mode; a plain move is still event 6).
-    private static let fileVersion: UInt32 = 5
+    // 6: torn pieces (events 8 and 9: an image or a lift with its tears).
+    // A document with no tears is still written as version 5, so the
+    // versions before tearing still open it.
+    private static let fileVersion: UInt32 = 6
 
     public enum FileError: Error { case notADocument, newerVersion, damaged }
 
     public func encoded() -> Data {
         var w = ByteWriter()
-        w.u32(Self.magic); w.u32(Self.fileVersion)
+        let torn = events.contains { e in
+            switch e {
+            case .image(_, _, let tears, _), .lift(_, _, _, let tears, _): return !tears.isEmpty
+            default: return false
+            }
+        }
+        w.u32(Self.magic); w.u32(torn ? Self.fileVersion : 5)
         withUnsafeBytes(of: id.uuid) { w.data.append(contentsOf: $0) }
         w.f64(modified.timeIntervalSince1970)
         w.string(name)
@@ -512,13 +540,16 @@ extension StrokeDocument {
                 w.u8(3); w.f32(seconds ?? .nan); w.f64(time)
             case .move(let offset, let time):
                 w.u8(4); w.f32(offset.x); w.f32(offset.y); w.f64(time)
-            case .image(let image, let at, let time):
-                w.u8(5); Self.write(at, to: &w)
+            case .image(let image, let at, let tears, let time):
+                w.u8(tears.isEmpty ? 5 : 8); Self.write(at, to: &w)
                 w.u32(UInt32(image.width)); w.u32(UInt32(image.height))
                 w.u32(UInt32(image.data.count)); w.data.append(contentsOf: image.data)
+                if !tears.isEmpty { Self.write(tears, to: &w) }
                 w.f64(time)
-            case .lift(let outline, let to, let mode, let time):
-                if mode == .move {
+            case .lift(let outline, let to, let mode, let tears, let time):
+                if !tears.isEmpty {
+                    w.u8(9); w.u8(mode.rawValue)
+                } else if mode == .move {
                     w.u8(6)
                 } else {
                     w.u8(7); w.u8(mode.rawValue)
@@ -526,6 +557,7 @@ extension StrokeDocument {
                 Self.write(to, to: &w)
                 w.u32(UInt32(outline.count))
                 for p in outline { w.f32(p.x); w.f32(p.y) }
+                if !tears.isEmpty { Self.write(tears, to: &w) }
                 w.f64(time)
             }
         }
@@ -590,16 +622,17 @@ extension StrokeDocument {
                 let offset = SIMD2<Float>(try r.f32(), try r.f32())
                 guard offset.x.isFinite, offset.y.isFinite else { throw FileError.damaged }
                 doc.append(.move(offset: offset, time: try r.f64()), undoable: false)
-            case 5:
+            case 5, 8:
                 let at = try readPlacement(&r)
                 let width = Int(try r.u32()), height = Int(try r.u32())
                 let n = Int(try r.u32())
                 guard width > 0, height > 0, n <= r.remaining else { throw FileError.damaged }
                 let image = PlacedImage(data: try r.bytes(n), width: width, height: height)
-                doc.append(.image(image, at: at, time: try r.f64()), undoable: false)
-            case 6, 7:
+                let tears = tag == 8 ? try readTears(&r) : []
+                doc.append(.image(image, at: at, tears: tears, time: try r.f64()), undoable: false)
+            case 6, 7, 9:
                 var mode = LiftMode.move
-                if tag == 7 {
+                if tag != 6 {
                     guard let m = LiftMode(rawValue: try r.u8()) else { throw FileError.damaged }
                     mode = m
                 }
@@ -613,7 +646,9 @@ extension StrokeDocument {
                     guard p.x.isFinite, p.y.isFinite else { throw FileError.damaged }
                     outline.append(p)
                 }
-                doc.append(.lift(outline: outline, to: to, mode: mode, time: try r.f64()), undoable: false)
+                let tears = tag == 9 ? try readTears(&r) : []
+                doc.append(.lift(outline: outline, to: to, mode: mode, tears: tears, time: try r.f64()),
+                           undoable: false)
             default:
                 throw FileError.damaged
             }
@@ -627,6 +662,33 @@ extension StrokeDocument {
 extension StrokeDocument {
     fileprivate static func write(_ p: Placement, to w: inout ByteWriter) {
         w.f32(p.center.x); w.f32(p.center.y); w.f32(p.scale); w.f32(p.rotation)
+    }
+
+    fileprivate static func write(_ tears: [TearStroke], to w: inout ByteWriter) {
+        w.u32(UInt32(tears.count))
+        for t in tears {
+            w.u32(UInt32(t.points.count))
+            for p in t.points { w.f32(p.x); w.f32(p.y); w.f32(p.z) }
+        }
+    }
+
+    fileprivate static func readTears(_ r: inout ByteReader) throws -> [TearStroke] {
+        let count = Int(try r.u32())
+        guard count <= r.remaining / 4 else { throw FileError.damaged }
+        var tears: [TearStroke] = []
+        for _ in 0..<count {
+            let n = Int(try r.u32())
+            guard n >= 1, n <= r.remaining / 12 else { throw FileError.damaged }
+            var points: [SIMD3<Float>] = []
+            points.reserveCapacity(n)
+            for _ in 0..<n {
+                let p = SIMD3<Float>(try r.f32(), try r.f32(), try r.f32())
+                guard p.x.isFinite, p.y.isFinite, p.z.isFinite, p.z >= 0 else { throw FileError.damaged }
+                points.append(p)
+            }
+            tears.append(TearStroke(points: points))
+        }
+        return tears
     }
 
     fileprivate static func readPlacement(_ r: inout ByteReader) throws -> Placement {

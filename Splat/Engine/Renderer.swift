@@ -340,7 +340,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         // Pieces (the scissors, pasted images): see Piece.
         case lift(Piece, completion: ((Bool) -> Void)?)
         case pieceImage(Piece, image: MTLTexture)
-        case place(Piece, at: PiecePose)
+        case place(Piece, at: PiecePose, torn: Bool)
         case pieceAbort(Piece)
     }
     private var edits: [Edit] = [.surface(.flat), .clear]
@@ -349,6 +349,11 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// Draws a notebook page's fold, a faint line down the middle of the
     /// view (never into the canvas). Main thread.
     var showsFold = false { didSet { if showsFold != oldValue { needsPresent = true } } }
+    /// The mixing tray: the canvas shows its marks alone over `backdrop`
+    /// (a picture as large as the canvas, straight alpha), clear outside
+    /// it, and its ink never dries.
+    private(set) var backdrop: MTLTexture?
+    var neverDries = false
     /// Rounding at the canvas corners, in drawable pixels (0: square). Main thread.
     var cornerRadius: Float = 0 { didSet { if cornerRadius != oldValue { needsPresent = true } } }
     /// Drawable pixels kept clear around the canvas (top, left, bottom,
@@ -561,6 +566,23 @@ final class Renderer: NSObject, MTKViewDelegate {
         enqueue(.surface(s))
     }
 
+    /// Lays the canvas over a picture (`rgba`: straight alpha, sRGB, rows
+    /// top to bottom, `width` x `height`, stretched over the canvas), or
+    /// back on its paper with nil.
+    func setBackdrop(_ rgba: [UInt8]?, width: Int, height: Int) {
+        guard let rgba = rgba, width > 0, height > 0, rgba.count >= width * height * 4 else {
+            backdrop = nil
+            needsFullComposite = true
+            needsPresent = true
+            return
+        }
+        backdrop = rgba.withUnsafeBytes { b in
+            uploadedTexture(.rgba8Unorm, width, height, bytes: b.baseAddress!, bytesPerRow: width * 4)
+        }
+        needsFullComposite = true
+        needsPresent = true
+    }
+
     func clear() {
         guard replay == nil else { return }
         if strokes.isActive { strokeEnded(nil) }
@@ -713,6 +735,18 @@ final class Renderer: NSObject, MTKViewDelegate {
         /// Copy was pressed: the lifted marks are back where they were and
         /// this is a copy of them.
         var copied = false
+        /// What tearing has left of the piece, a byte per piece pixel (255:
+        /// all of it), and its texture; nil until it is first torn. Only
+        /// where the piece is placed: Copy's original and Cancel put the
+        /// marks back whole.
+        var tear: MTLTexture?
+        var tearBytes: [UInt8] = []
+        /// The pulls of the tear tool so far, in tear units: piece pixel q
+        /// is at tear point (q + origin) / tearUnit (a lift: the outline's
+        /// reference pixels; an image: its pixels).
+        var tears: [TearStroke] = []
+        var tearUnit: Float = 1
+        var tearOrigin: SIMD2<Float> { SIMD2<Float>(Float(origin.x), Float(origin.y)) }
 
         var isImage: Bool { if case .image = source { return true } else { return false } }
 
@@ -760,6 +794,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         if strokes.isActive { strokeEnded(nil) }
         let outline = viewOutline.map { canvasPoint(fromViewPoint: $0, scale: scale) }
         guard let p = makeLiftPiece(outline: outline) else { completion(false); return }
+        p.tearUnit = document.scale
         piece = p
         edits.append(.lift(p, completion: { [weak self, weak p] found in
             guard let self = self, let p = p, self.piece === p else { completion(false); return }
@@ -827,20 +862,22 @@ final class Renderer: NSObject, MTKViewDelegate {
     func commitPiece() {
         guard let p = piece else { return }
         guard p.ready else { cancelPiece(); return }
-        if case .lift = p.source, p.pose == p.start { cancelPiece(); return }
+        tearEnded()
+        if case .lift = p.source, p.pose == p.start, p.tears.isEmpty { cancelPiece(); return }
         piece = nil
+        tearing = nil
         let time = documentTime(CACurrentMediaTime())
         let k = document.scale
         switch p.source {
         case .lift(let outline):
             document.recordLift(outline: outline.map { $0 / k },
                                 to: Placement(center: p.pose.center / k, scale: p.pose.scale, rotation: p.pose.rotation),
-                                mode: p.copied ? .copy : .move, time: time)
+                                mode: p.copied ? .copy : .move, tears: p.tears, time: time)
         case .image(let image):
             document.recordImage(image, at: Placement(center: p.pose.center / k, scale: p.pose.scale / k,
-                                                      rotation: p.pose.rotation), time: time)
+                                                      rotation: p.pose.rotation), tears: p.tears, time: time)
         }
-        edits.append(.place(p, at: p.pose))
+        edits.append(.place(p, at: p.pose, torn: true))
         needsPresent = true
         onPieceDone?()
     }
@@ -851,7 +888,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     func copyPiece() {
         guard let p = piece, p.ready, !p.isImage, !p.copied else { return }
         p.copied = true
-        edits.append(.place(p, at: p.start))
+        edits.append(.place(p, at: p.start, torn: false))
         needsPresent = true
     }
 
@@ -861,6 +898,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         guard let p = piece, p.ready, case .lift(let outline) = p.source else { return }
         if p.copied { cancelPiece(); return }
         piece = nil
+        tearing = nil
         let k = document.scale
         document.recordLift(outline: outline.map { $0 / k },
                             to: Placement(center: p.start.center / k, scale: 1, rotation: 0),
@@ -875,9 +913,212 @@ final class Renderer: NSObject, MTKViewDelegate {
     func cancelPiece() {
         guard let p = piece else { return }
         piece = nil
+        tearing = nil
         if case .lift = p.source { edits.append(.pieceAbort(p)) }
         needsPresent = true
         onPieceDone?()
+    }
+
+    // MARK: Tearing
+
+    /// The tear tool at work on the floating piece: the pull in progress
+    /// (tear units, with the radius at each point) and where the tool was.
+    private final class TearSession {
+        var pull: [SIMD3<Float>] = []
+        var last: (point: CGPoint, time: TimeInterval)?
+        var radius: Float = 0
+    }
+    private var tearing: TearSession?
+
+    /// The tear tool is on: the Pencil (or a finger) tears the floating
+    /// piece where it passes, until `endTearing`.
+    var isTearing: Bool { tearing != nil }
+
+    /// Turns the tear tool on for the floating piece.
+    func beginTearing() {
+        guard let p = piece, p.ready, tearing == nil else { return }
+        if p.tear == nil {
+            let w = Int(p.size.x), h = Int(p.size.y)
+            guard w > 0, h > 0 else { return }
+            p.tearBytes = [UInt8](repeating: 255, count: w * h)
+            p.tear = p.tearBytes.withUnsafeBytes { b in
+                uploadedTexture(.r8Unorm, w, h, bytes: b.baseAddress!, bytesPerRow: w)
+            }
+            guard p.tear != nil else { p.tearBytes = []; return }
+        }
+        tearing = TearSession()
+    }
+
+    /// Turns the tear tool off; what it tore stays torn.
+    func endTearing() {
+        tearEnded()
+        tearing = nil
+    }
+
+    /// The tear tool at a view point (a pull starts with its first point):
+    /// `force` 0...1, `time` in seconds. Pressing harder tears a wider
+    /// strip; moving fast, a narrower one.
+    func tearMoved(toViewPoint v: CGPoint, force: Float, time: TimeInterval, scale: CGFloat) {
+        guard let p = piece, let t = tearing, p.tear != nil else { return }
+        let pose = p.pose
+        let k = max(pose.scale, 1e-4)
+        let d = canvasPoint(fromViewPoint: v, scale: scale) - pose.center
+        let c = cos(pose.rotation), s = sin(pose.rotation)
+        let local = SIMD2<Float>(c * d.x + s * d.y, -s * d.x + c * d.y) / k + p.size * 0.5
+        let q = (local + p.tearOrigin) / p.tearUnit
+        var speed: Float = 0
+        if let last = t.last, time > last.time {
+            speed = Float(hypot(v.x - last.point.x, v.y - last.point.y) / CGFloat(time - last.time))
+        }
+        t.last = (v, time)
+        // 12 points across at a medium press, in view points, then in tear units.
+        let points = 12 * (0.4 + 1.2 * min(max(force, 0), 1)) / (1 + speed / 1800)
+        let r = points * Float(scale) / max(displayMapping().scale, 1e-4) / k / p.tearUnit
+        guard r.isFinite, q.x.isFinite, q.y.isFinite else { return }
+        t.radius = t.pull.isEmpty ? r : t.radius * 0.75 + r * 0.25
+        let point = SIMD3<Float>(q.x, q.y, t.radius)
+        if let prev = t.pull.last {
+            guard simd_distance(SIMD2<Float>(prev.x, prev.y), q) >= max(0.25 * t.radius, 0.75) else { return }
+            tear(p, from: prev, to: point)
+        }
+        t.pull.append(point)
+    }
+
+    /// The tool lifts: a touch that did not move tears where it was.
+    func tearEnded() {
+        guard let p = piece, let t = tearing, !t.pull.isEmpty else { return }
+        if t.pull.count == 1 { tear(p, from: t.pull[0], to: t.pull[0]) }
+        p.tears.append(TearStroke(points: t.pull))
+        t.pull = []
+        t.last = nil
+    }
+
+    /// Tears a piece along recorded pulls (a redraw), before it is placed.
+    private func applyTears(_ tears: [TearStroke], to p: Piece) {
+        guard !tears.isEmpty else { return }
+        let w = Int(p.size.x), h = Int(p.size.y)
+        guard w > 0, h > 0 else { return }
+        p.tearBytes = [UInt8](repeating: 255, count: w * h)
+        for pull in tears {
+            guard let first = pull.points.first else { continue }
+            if pull.points.count == 1 {
+                _ = Renderer.tear(&p.tearBytes, width: w, height: h, unit: p.tearUnit, origin: p.tearOrigin,
+                                  from: first, to: first)
+            }
+            for (a, b) in zip(pull.points, pull.points.dropFirst()) {
+                _ = Renderer.tear(&p.tearBytes, width: w, height: h, unit: p.tearUnit, origin: p.tearOrigin,
+                                  from: a, to: b)
+            }
+        }
+        p.tears = tears
+        p.tear = p.tearBytes.withUnsafeBytes { b in
+            uploadedTexture(.r8Unorm, w, h, bytes: b.baseAddress!, bytesPerRow: w)
+        }
+    }
+
+    /// One stretch of a live pull: torn on the CPU, then the pixels it
+    /// changed go up to the piece's tear texture.
+    private func tear(_ p: Piece, from a: SIMD3<Float>, to b: SIMD3<Float>) {
+        let w = Int(p.size.x), h = Int(p.size.y)
+        guard let tex = p.tear, p.tearBytes.count == w * h,
+              let r = Renderer.tear(&p.tearBytes, width: w, height: h, unit: p.tearUnit, origin: p.tearOrigin,
+                                    from: a, to: b) else { return }
+        p.tearBytes.withUnsafeBytes { bytes in
+            tex.replace(region: MTLRegionMake2D(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0), mipmapLevel: 0,
+                        withBytes: bytes.baseAddress! + r.y0 * w + r.x0, bytesPerRow: w)
+        }
+        needsPresent = true
+    }
+
+    /// Tears the stretch of a pull from `a` to `b` (tear units: x, y and
+    /// the tool's radius) out of a piece's tear bytes, keeping the least
+    /// of what was left and what this leaves, so pulls and stretches can
+    /// come in any order and tear the same. Piece pixel q is at tear
+    /// point (q + 0.5 + origin) / unit. Returns the piece pixels it could
+    /// change (x1, y1 past the end), nil when none.
+    ///
+    /// Inside the radius the piece is gone. The torn line wanders, wobbles
+    /// and frays (noise at three sizes, fixed to the paper, so the same
+    /// place always tears the same way); past it lies a pale shelf, wide
+    /// in places and gone in others, where the paper split in two, with
+    /// fibres reaching across it and out from the edge.
+    static func tear(_ bytes: inout [UInt8], width w: Int, height h: Int, unit k: Float, origin: SIMD2<Float>,
+                     from a: SIMD3<Float>, to b: SIMD3<Float>) -> (x0: Int, y0: Int, x1: Int, y1: Int)? {
+        let rmax = max(a.z, b.z)
+        guard k > 0, rmax > 0, rmax.isFinite, a.x.isFinite, a.y.isFinite, b.x.isFinite, b.y.isFinite else { return nil }
+        let reach = rmax * 2.1 + 4
+        let lo = (pointwiseMin(SIMD2<Float>(a.x, a.y), SIMD2<Float>(b.x, b.y)) - reach) * k - origin
+        let hi = (pointwiseMax(SIMD2<Float>(a.x, a.y), SIMD2<Float>(b.x, b.y)) + reach) * k - origin
+        let x0 = max(Int(lo.x.rounded(.down)), 0), y0 = max(Int(lo.y.rounded(.down)), 0)
+        let x1 = min(Int(hi.x.rounded(.up)) + 1, w), y1 = min(Int(hi.y.rounded(.up)) + 1, h)
+        guard x1 > x0, y1 > y0 else { return nil }
+        let pa = SIMD2<Float>(a.x, a.y), ab = SIMD2<Float>(b.x - a.x, b.y - a.y)
+        let l2 = simd_length_squared(ab)
+        for y in y0..<y1 {
+            for x in x0..<x1 {
+                let i = y * w + x
+                if bytes[i] == 0 { continue }
+                let X = (Float(x) + 0.5 + origin.x) / k, Y = (Float(y) + 0.5 + origin.y) / k
+                let pt = SIMD2<Float>(X, Y)
+                let t = l2 > 1e-6 ? min(max(simd_dot(pt - pa, ab) / l2, 0), 1) : 0
+                let off = pt - (pa + ab * t)
+                let d = simd_length(off)
+                let r = a.z + (b.z - a.z) * t
+                if d > r * 2.1 + 4 { continue }
+                let edge = r * (1 + 0.42 * fbm(X / 55, Y / 55, 11, 3)) + 0.22 * r * fbm(X / 9, Y / 9, 17, 3) +
+                    1.2 * fbm(X / 2.2, Y / 2.2, 23, 2)
+                let e = d - edge
+                let n = d > 1e-6 ? off / d : SIMD2<Float>(0, 1)
+                // Fibres: streaks across the edge.
+                let u = (X * -n.y + Y * n.x) * 1.4, v = (X * n.x + Y * n.y) * 0.1
+                let fibre = noise(u, v, 37) * 0.6 + noise(u * 2.7, v * 1.9, 41) * 0.4
+                let shelf = max(0, r * 0.4 * (fbm(X / 38, Y / 38, 53, 3) + 0.15)) + 0.8
+                let inner = e - shelf
+                let pale = 0.04 + 0.5 * min(max(fibre - 0.5, 0), 1)
+                let left: Float = inner < 0
+                    ? pale * smooth(-0.6, 0.6, e + (fibre - 0.5) * 3.6)
+                    : max(smooth(-0.5, 1.2, inner + (fibre - 0.5) * 1.6), pale)
+                let byte = UInt8(min(max(left, 0), 1) * 255 + 0.5)
+                if byte < bytes[i] { bytes[i] = byte }
+            }
+        }
+        return (x0, y0, x1, y1)
+    }
+
+    private static func smooth(_ e0: Float, _ e1: Float, _ x: Float) -> Float {
+        let t = min(max((x - e0) / (e1 - e0), 0), 1)
+        return t * t * (3 - 2 * t)
+    }
+
+    private static func hash(_ x: Int32, _ y: Int32, _ seed: UInt32) -> Float {
+        var h = UInt32(bitPattern: x) &* 374_761_393 &+ UInt32(bitPattern: y) &* 668_265_263 &+ seed &* 2_246_822_519
+        h = (h ^ (h >> 13)) &* 1_274_126_177
+        h ^= h >> 16
+        return Float(h & 0xFF_FFFF) / Float(0xFF_FFFF)
+    }
+
+    /// Value noise, 0...1.
+    private static func noise(_ x: Float, _ y: Float, _ seed: UInt32) -> Float {
+        let fx = x.rounded(.down), fy = y.rounded(.down)
+        let tx = x - fx, ty = y - fy
+        let ux = tx * tx * (3 - 2 * tx), uy = ty * ty * (3 - 2 * ty)
+        let ix = Int32(clamping: Int(fx)), iy = Int32(clamping: Int(fy))
+        let a = hash(ix, iy, seed), b = hash(ix &+ 1, iy, seed)
+        let c = hash(ix, iy &+ 1, seed), d = hash(ix &+ 1, iy &+ 1, seed)
+        let top = a + (b - a) * ux, bottom = c + (d - c) * ux
+        return top + (bottom - top) * uy
+    }
+
+    /// Noise at a few sizes, -1...1.
+    private static func fbm(_ x: Float, _ y: Float, _ seed: UInt32, _ octaves: Int) -> Float {
+        var sum: Float = 0, amp: Float = 0.5, total: Float = 0, f: Float = 1
+        for o in 0..<octaves {
+            sum += amp * noise(x * f, y * f, seed &+ UInt32(o))
+            total += amp
+            amp *= 0.55
+            f *= 2.03
+        }
+        return sum / total * 2 - 1
     }
 
     private func clampedPose(_ pose: PiecePose, for p: Piece) -> PiecePose {
@@ -951,6 +1192,12 @@ final class Renderer: NSObject, MTKViewDelegate {
         var zero = [UInt16](repeating: 0, count: 4)
         emptyPiece = uploadedTexture(.rgba16Float, 1, 1, bytes: &zero, bytesPerRow: 8)
     }
+
+    /// A tear that has taken nothing: stands in for a piece not torn.
+    private lazy var untorn: MTLTexture? = {
+        var one: UInt8 = 255
+        return uploadedTexture(.r8Unorm, 1, 1, bytes: &one, bytesPerRow: 1)
+    }()
 
     /// The piece an outline (canvas pixels) cuts out: its bounding box, a
     /// pixel more each way, on the canvas, and the outline's coverage of
@@ -1390,24 +1637,27 @@ final class Renderer: NSObject, MTKViewDelegate {
                 let d = (offset * r.doc.scale).rounded(.toNearestOrAwayFromZero)
                 enqueue(.move(SIMD2<Int>(Int(d.x), Int(d.y))))
                 r.next += 1
-            case .image(let image, let at, _):
+            case .image(let image, let at, let tears, _):
                 if let made = makeImagePiece(image) {
                     made.piece.pose = PiecePose(center: at.center * r.doc.scale, scale: at.scale * r.doc.scale,
                                                 rotation: at.rotation)
+                    applyTears(tears, to: made.piece)
                     enqueue(.pieceImage(made.piece, image: made.texture))
-                    enqueue(.place(made.piece, at: made.piece.pose))
+                    enqueue(.place(made.piece, at: made.piece.pose, torn: true))
                 }
                 r.next += 1
-            case .lift(let outline, let to, let mode, _):
+            case .lift(let outline, let to, let mode, let tears, _):
                 if let p = makeLiftPiece(outline: outline.map { $0 * r.doc.scale }) {
                     let pose = PiecePose(center: to.center * r.doc.scale, scale: to.scale, rotation: to.rotation)
+                    p.tearUnit = r.doc.scale
+                    applyTears(tears, to: p)
                     enqueue(.lift(p, completion: nil))
                     switch mode {
                     case .move:
-                        enqueue(.place(p, at: pose))
+                        enqueue(.place(p, at: pose, torn: true))
                     case .copy:
-                        enqueue(.place(p, at: p.start))
-                        enqueue(.place(p, at: pose))
+                        enqueue(.place(p, at: p.start, torn: false))
+                        enqueue(.place(p, at: pose, torn: true))
                     case .remove:
                         break
                     }
@@ -1618,9 +1868,9 @@ final class Renderer: NSObject, MTKViewDelegate {
                 encodeLift(cb, compute: &compute, piece: p, completion: completion)
             case .pieceImage(let p, let image):
                 encodePieceImage(encoder(), piece: p, image: image)
-            case .place(let p, let pose):
+            case .place(let p, let pose, let torn):
                 metrics?.touchdowns.removeAll()
-                encodePlace(cb, compute: &compute, piece: p, at: pose)
+                encodePlace(cb, compute: &compute, piece: p, at: pose, torn: torn)
             case .pieceAbort(let p):
                 encodePieceAbort(cb, compute: &compute, piece: p, now: now)
             case .dry:
@@ -1749,6 +1999,12 @@ final class Renderer: NSObject, MTKViewDelegate {
                 re.setFragmentTexture(floating?.0.surf ?? empty, index: 4)
                 re.setFragmentTexture(floating?.0.stain ?? empty, index: 5)
                 re.setFragmentTexture(floating?.0.lead ?? empty, index: 6)
+                re.setFragmentTexture(backdrop ?? display, index: 7)
+                re.setFragmentTexture(floating?.0.tear ?? untorn, index: 8)
+                du.backdrop = backdrop == nil ? 0 : 1
+                if backdrop != nil {
+                    re.setFragmentBytes(&du, length: MemoryLayout<SplatDisplayUniforms>.stride, index: 0)
+                }
                 re.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
                 re.endEncoding()
                 metrics?.presenting(drawable)
@@ -1824,6 +2080,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         u.surface = SplatDefaultSurface(Int32(surface.rawValue))
         var k = Renderer.redrawDryingFactor(density: document.density, magnification: document.magnification)
         if let seconds = dryTime { k *= Renderer.dryingMultiplier(seconds: seconds, paper: surface.texture) }
+        // The mixing tray: nothing evaporates or soaks in, so its ink
+        // stays wet and can be worked again at any time.
+        if neverDries { k = 0 }
         if k != 1 { u.surface = SplatSurfaceDrying(u.surface, k) }
         u.surface.resScale = document.density
         u.paperOrigin = document.paperOrigin * document.density
@@ -2205,6 +2464,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         lastCompositedTiles = entries.count
         var u = uniforms()
         u.tileCount = Int32(entries.count)
+        // Over a backdrop: the marks alone, on white, alpha = cover.
+        if backdrop != nil { u.flags = Int32(SPLAT_COMPOSITE_CLEAR) }
         setUniforms(enc, u)
         enc.setBuffer(compositeListBuffers[fi], offset: 0, index: Int(BUF_TILES))
         enc.setBuffer(wetFlagBuffers[fi], offset: 0, index: Int(BUF_WET_FLAGS))
@@ -2301,7 +2562,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         du.scale = Float(tw) / Float(w)
         re.setRenderPipelineState(pipe)
         re.setFragmentBytes(&du, length: MemoryLayout<SplatDisplayUniforms>.stride, index: 0)
-        for i in 0...6 { re.setFragmentTexture(display, index: i) }
+        for i in 0...8 { re.setFragmentTexture(display, index: i) }
         re.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         re.endEncoding()
         let blit = cb.makeBlitCommandEncoder()!
@@ -2639,7 +2900,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// there); an image opens one (everything wet dries first, as for a
     /// lift).
     private func encodePlace(_ cb: MTLCommandBuffer, compute: inout MTLComputeCommandEncoder?, piece p: Piece,
-                             at pose: PiecePose) {
+                             at pose: PiecePose, torn: Bool) {
         guard canvasWidth > 0 else { return }
         if p.isImage { openUndoLevel() }
         let rect = placedRect(p, at: pose)
@@ -2650,6 +2911,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         let enc = compute!
         setUniforms(enc, uniforms())
         bindPiece(enc, p, at: pose)
+        enc.setTexture(torn ? p.tear ?? untorn : untorn, index: Int(TEX_PIECE_TEAR))
         bindPieceCanvas(enc)
         upload(tiles, to: enc, index: Int(BUF_TILES))
         dispatchTiles(enc, "k_placePiece", count: tiles.count)
@@ -2664,7 +2926,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     private func encodePieceAbort(_ cb: MTLCommandBuffer, compute: inout MTLComputeCommandEncoder?, piece p: Piece,
                                   now: Double) {
         if p.unsaved || undoStack.isEmpty {
-            if !p.copied { encodePlace(cb, compute: &compute, piece: p, at: p.start) }
+            if !p.copied { encodePlace(cb, compute: &compute, piece: p, at: p.start, torn: false) }
             return
         }
         compute?.endEncoding()

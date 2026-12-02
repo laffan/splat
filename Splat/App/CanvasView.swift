@@ -89,7 +89,12 @@ final class CanvasView: MTKView {
         fatalError("init(coder:) is not used")
     }
 
+    /// Off: the Pencil does not draw here (the mixing tray, while the
+    /// tool is one it does not take).
+    var drawingEnabled = true
+
     private func accepts(_ t: UITouch) -> Bool {
+        if !drawingEnabled && !moveMode && !cutMode { return false }
         #if targetEnvironment(simulator)
         return true
         #else
@@ -251,15 +256,24 @@ final class CanvasView: MTKView {
 /// or a pasted image), over the canvas view. Drag inside it to move it,
 /// drag a corner to scale it, drag the knob above it to turn it, or pinch
 /// and twist with two fingers. A tap outside it, or Place, puts it down;
-/// Cancel drops it (cut marks go back where they were).
+/// Cancel drops it (cut marks go back where they were). Tear puts the
+/// handles away while the Pencil or a finger tears the piece, until
+/// Finish Tearing.
 final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
     weak var renderer: Renderer?
     var onPlace: (() -> Void)?
     var onCancel: (() -> Void)?
     var onCopy: (() -> Void)?
     var onRemove: (() -> Void)?
+    /// Tear or Finish Tearing was pressed.
+    var onTear: (() -> Void)?
     private let copyButton: UIButton
+    private let tearButton: UIButton
     private let removeButton: UIButton
+    /// The tear tool is on: touches tear the piece instead of moving it.
+    private(set) var tearing = false
+    private var tearTouch: UITouch?
+    private var gestures: [UIGestureRecognizer] = []
 
     private let frameLayer = CAShapeLayer()
     private let frameShade = CAShapeLayer()
@@ -282,6 +296,10 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         copy.title = "Copy"
         copy.cornerStyle = .capsule
         copyButton = UIButton(configuration: copy)
+        var tear = UIButton.Configuration.gray()
+        tear.title = "Tear"
+        tear.cornerStyle = .capsule
+        tearButton = UIButton(configuration: tear)
         var remove = UIButton.Configuration.gray()
         remove.title = "Remove"
         remove.cornerStyle = .capsule
@@ -311,6 +329,7 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
             g.allowedTouchTypes = touchTypes
             addGestureRecognizer(g)
         }
+        gestures = [drag, pinch, twist, tap]
 
         var cancel = UIButton.Configuration.gray()
         cancel.title = "Cancel"
@@ -324,7 +343,8 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         placeButton.addAction(UIAction { [weak self] _ in self?.onPlace?() }, for: .touchUpInside)
         copyButton.addAction(UIAction { [weak self] _ in self?.onCopy?() }, for: .touchUpInside)
         removeButton.addAction(UIAction { [weak self] _ in self?.onRemove?() }, for: .touchUpInside)
-        let bar = UIStackView(arrangedSubviews: [cancelButton, copyButton, removeButton, placeButton])
+        tearButton.addAction(UIAction { [weak self] _ in self?.onTear?() }, for: .touchUpInside)
+        let bar = UIStackView(arrangedSubviews: [cancelButton, copyButton, tearButton, removeButton, placeButton])
         bar.axis = .horizontal
         bar.spacing = 12
         bar.translatesAutoresizingMaskIntoConstraints = false
@@ -342,19 +362,67 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
     private var viewScale: CGFloat { (superview ?? self).contentScaleFactor }
 
     /// Copy and Remove show for cut marks, not a pasted image; Copy is
-    /// used once (after it, the frame holds the copy).
-    func update(cut: Bool, copied: Bool) {
+    /// used once (after it, the frame holds the copy). Tear shows for
+    /// both; while tearing it reads Finish Tearing, and Copy and Remove
+    /// wait.
+    func update(cut: Bool, copied: Bool, tearing: Bool) {
         copyButton.isHidden = !cut
         removeButton.isHidden = !cut
-        copyButton.isEnabled = !copied
+        copyButton.isEnabled = !copied && !tearing
+        removeButton.isEnabled = !tearing
         copyButton.configuration?.title = copied ? "Copied" : "Copy"
+        tearButton.configuration?.title = tearing ? "Finish Tearing" : "Tear"
+        tearButton.configuration?.baseForegroundColor = tearing ? .white : nil
+        tearButton.configuration?.baseBackgroundColor = tearing ? .tintColor : nil
+        if tearing != self.tearing {
+            self.tearing = tearing
+            if !tearing { endTear() }
+            for g in gestures { g.isEnabled = !tearing }
+            refresh()
+        }
     }
 
-    // Touches stop here: none reach the canvas view to draw or cut.
-    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {}
-    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {}
-    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {}
-    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {}
+    // Touches stop here: none reach the canvas view to draw or cut. While
+    // tearing, one touch at a time (the Pencil or a finger) tears.
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard tearing, tearTouch == nil, let t = touches.first(where: { !($0.view is UIControl) }) else { return }
+        tearTouch = t
+        tear(t, event: event)
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let t = tearTouch, touches.contains(t) else { return }
+        tear(t, event: event)
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let t = tearTouch, touches.contains(t) else { return }
+        tear(t, event: event)
+        endTear()
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let t = tearTouch, touches.contains(t) else { return }
+        endTear()
+    }
+
+    private func tear(_ t: UITouch, event: UIEvent?) {
+        for touch in event?.coalescedTouches(for: t) ?? [t] {
+            // The Pencil's force; a finger tears at a medium press.
+            var force: Float = 0.5
+            if touch.type == .pencil, touch.maximumPossibleForce > 0 {
+                force = Float(touch.force / touch.maximumPossibleForce)
+            }
+            renderer?.tearMoved(toViewPoint: touch.preciseLocation(in: self), force: force,
+                                time: touch.timestamp, scale: viewScale)
+        }
+    }
+
+    private func endTear() {
+        guard tearTouch != nil else { return }
+        tearTouch = nil
+        renderer?.tearEnded()
+    }
 
     override func layoutSubviews() {
         super.layoutSubviews()
@@ -389,6 +457,18 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         outline.addLine(to: k)
         frameLayer.path = outline
         frameShade.path = outline
+        // While tearing, the frame alone, dashed, and no handles.
+        if tearing {
+            let frame = CGMutablePath()
+            frame.addLines(between: corners)
+            frame.closeSubpath()
+            frameLayer.path = frame
+            frameShade.path = frame
+            frameLayer.lineDashPattern = [6, 4]
+            handleLayer.path = nil
+            return
+        }
+        frameLayer.lineDashPattern = nil
         let handles = CGMutablePath()
         for p in corners { handles.addEllipse(in: CGRect(x: p.x - 6, y: p.y - 6, width: 12, height: 12)) }
         handles.addEllipse(in: CGRect(x: k.x - 7, y: k.y - 7, width: 14, height: 14))

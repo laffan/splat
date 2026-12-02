@@ -78,6 +78,7 @@
 #define TEX_PIECE_LEAD  25  // rgb = as TEX_LEAD, a = as TEX_SOLUBLE
 #define TEX_PIECE_MASK  26  // k_liftPiece: r = inside the drawn outline (antialiased)
 #define TEX_PIECE_IMAGE 27  // k_pieceFromImage: the image, sRGB, premultiplied alpha
+#define TEX_PIECE_TEAR  28  // k_placePiece: r = how much of the piece is left after tearing (1: all)
 
 #define BUF_UNIFORMS    0
 #define BUF_DABS        1
@@ -202,8 +203,10 @@ typedef struct {
     simd_float2 shift;       // canvas pixels the marks are dragged by (while moving)
     float fold;              // 1 to draw a notebook page's fold down the middle
     float radius;            // drawable pixels of rounding at the canvas corners (0: square)
-    float floating;          // 1 while a piece floats over the canvas (textures 3 to 6 bound)
-    float padD;
+    float floating;          // 1 while a piece floats over the canvas (textures 3 to 6, and its
+                             // tear in 8, bound)
+    float backdrop;          // 1: the canvas holds marks only (on white, alpha = cover), laid
+                             // over texture 7, a picture under the canvas (the mixing tray)
     // Canvas pixel -> piece pixel while floating: (dot(axisX, p - center),
     // dot(axisY, p - center)) + size / 2.
     simd_float2 pieceCenter;

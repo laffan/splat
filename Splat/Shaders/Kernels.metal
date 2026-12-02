@@ -1052,9 +1052,13 @@ static inline splat::Piece samplePiece(float2 cp, constant SplatPieceUniforms& P
                                        texture2d<float, access::sample> pBase,
                                        texture2d<float, access::sample> pSurf,
                                        texture2d<float, access::sample> pStain,
-                                       texture2d<float, access::sample> pLead)
+                                       texture2d<float, access::sample> pLead,
+                                       texture2d<float, access::sample> pTear)
 {
     constexpr sampler s(filter::linear, address::clamp_to_zero);
+    // The tear is as large as the piece and only ever multiplies it, so
+    // its edge pixels stand for past the edge (where the piece is zero).
+    constexpr sampler e(filter::linear, address::clamp_to_edge);
     int n = clamp(P.taps, 1, 4);
     splat::Piece acc;
     acc.base = float4(0.0f); acc.surf = float4(0.0f); acc.stain = float4(0.0f); acc.lead = float4(0.0f);
@@ -1064,11 +1068,12 @@ static inline splat::Piece samplePiece(float2 cp, constant SplatPieceUniforms& P
             float2 d = cp + o - P.center;
             float2 q = splat::f2(dot(P.axisX, d), dot(P.axisY, d)) + P.size * 0.5f;
             float2 uv = q / P.size;
-            acc.base += pBase.sample(s, uv);
+            float left = pTear.sample(e, uv).x;
+            acc.base += pBase.sample(s, uv) * left;
             if (P.image == 0) {
-                acc.surf += pSurf.sample(s, uv);
-                acc.stain += pStain.sample(s, uv);
-                acc.lead += pLead.sample(s, uv);
+                acc.surf += pSurf.sample(s, uv) * left;
+                acc.stain += pStain.sample(s, uv) * left;
+                acc.lead += pLead.sample(s, uv) * left;
             }
         }
     }
@@ -1086,6 +1091,7 @@ kernel void k_placePiece(constant SplatUniforms& U                   [[buffer(BU
                          texture2d<float, access::sample> pSurf      [[texture(TEX_PIECE_SURF)]],
                          texture2d<float, access::sample> pStain     [[texture(TEX_PIECE_STAIN)]],
                          texture2d<float, access::sample> pLead      [[texture(TEX_PIECE_LEAD)]],
+                         texture2d<float, access::sample> pTear      [[texture(TEX_PIECE_TEAR)]],
                          texture2d<float, access::read_write> base    [[texture(TEX_BASE)]],
                          texture2d<float, access::read_write> surf    [[texture(TEX_SURF)]],
                          texture2d<float, access::read_write> stain   [[texture(TEX_STAIN)]],
@@ -1096,7 +1102,7 @@ kernel void k_placePiece(constant SplatUniforms& U                   [[buffer(BU
 {
     int2 p = tilePixel(tiles[tg.x], tid);
     if (!insideCanvas(p, U)) return;
-    splat::Piece piece = samplePiece(splat::toF2(p) + 0.5f, P, pBase, pSurf, pStain, pLead);
+    splat::Piece piece = samplePiece(splat::toF2(p) + 0.5f, P, pBase, pSurf, pStain, pLead, pTear);
     if (splat::pieceIsEmpty(piece)) return;
     uint2 c = splat::toU2(p);
     splat::PieceCanvas cv;
@@ -1248,12 +1254,26 @@ fragment float4 f_display(DisplayVertexOut in                     [[stage_in]],
                           texture2d<float, access::sample> pBase  [[texture(3)]],
                           texture2d<float, access::sample> pSurf  [[texture(4)]],
                           texture2d<float, access::sample> pStain [[texture(5)]],
-                          texture2d<float, access::sample> pLead  [[texture(6)]])
+                          texture2d<float, access::sample> pLead  [[texture(6)]],
+                          texture2d<float, access::sample> under  [[texture(7)]],
+                          texture2d<float, access::sample> pTear  [[texture(8)]])
 {
     const float4 gutter = splat::f4(0.17f, 0.17f, 0.18f, 1.0f);
     float2 cp = (in.position.xy - D.offset) / D.scale;
     if (cp.x < 0.0f || cp.y < 0.0f || cp.x >= D.canvasSize.x || cp.y >= D.canvasSize.y) {
-        return gutter;
+        return D.backdrop > 0.5f ? float4(0.0f) : gutter;
+    }
+    if (D.backdrop > 0.5f) {
+        // The mixing tray: the marks (composited on white, alpha = how
+        // much they hide what is under them) over the tray's picture, as
+        // the move preview lays them over the paper. Transparent media
+        // multiply, opaque paint covers; outside the tray (its alpha) is
+        // clear, so the bar shows through. Premultiplied for the layer.
+        constexpr sampler s(filter::linear, address::clamp_to_edge);
+        float4 m = image.sample(s, cp / D.canvasSize);
+        float4 t = under.sample(s, cp / D.canvasSize);
+        float3 rgb = splat::lerp(t.xyz * m.xyz, m.xyz, saturate(m.w));
+        return splat::f4(rgb * t.w, t.w);
     }
     // A canvas larger than the view is shown smaller than its pixels:
     // average an n x n grid of bilinear taps over the screen pixel's
@@ -1282,11 +1302,14 @@ fragment float4 f_display(DisplayVertexOut in                     [[stage_in]],
         float2 q = splat::f2(dot(D.pieceAxisX, d), dot(D.pieceAxisY, d)) + D.pieceSize * 0.5f;
         if (q.x > -2.0f && q.y > -2.0f && q.x < D.pieceSize.x + 2.0f && q.y < D.pieceSize.y + 2.0f) {
             float2 uv = q / D.pieceSize;
+            // What tearing has left of it (see samplePiece).
+            constexpr sampler e(filter::linear, address::clamp_to_edge);
+            float left = pTear.sample(e, uv).x;
             splat::Piece piece;
-            piece.base = pBase.sample(s, uv);
-            piece.surf = pSurf.sample(s, uv);
-            piece.stain = pStain.sample(s, uv);
-            piece.lead = pLead.sample(s, uv);
+            piece.base = pBase.sample(s, uv) * left;
+            piece.surf = pSurf.sample(s, uv) * left;
+            piece.stain = pStain.sample(s, uv) * left;
+            piece.lead = pLead.sample(s, uv) * left;
             if (!splat::pieceIsEmpty(piece)) {
                 float4 look = splat::pieceLook(piece);
                 float3 under = splat::srgbToLinear(c.xyz);

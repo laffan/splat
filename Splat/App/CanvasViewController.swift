@@ -2,8 +2,8 @@
 //
 // Full-screen canvas with a bar on top:
 //   ‹ (the drawings) | canvas settings | ☰ (Export, Clear, Replay), the
-//   open/redraw progress and a notebook's pages on the left; the colour on
-//   the right (a dot that opens the wheel, a strip of hue and lightness,
+//   open/redraw progress and a notebook's pages on the left; the mixing
+//   tray in the middle; the colour on the right (a dot that opens the wheel, a strip of hue and lightness,
 //   the saturation), with the saved colours under it, tucked under the
 //   page's top edge
 // and a sidebar on the left edge: Move, one icon per tool with the
@@ -14,7 +14,9 @@
 // Two fingers zoom and pan the view; a two-finger tap undoes.
 // Drawings save themselves a moment after each change (DocumentLibrary).
 
+import ImageIO
 import MetalKit
+import simd
 import UIKit
 #if os(iOS)
 import os
@@ -114,6 +116,9 @@ final class CanvasViewController: UIViewController {
     // Saved colours, under the colour: + saves the current one.
     private var colorPresets: [[Float]] = []
     private let addColorButton = UIButton(type: .system)
+    /// Next to +: saved groups of colours, and Save Group.
+    private let colorGroupButton = UIButton(type: .system)
+    private var colorGroups: [ColorGroup] = []
     private let colorPresetScroll = UIScrollView()
     private let colorPresetList = JiggleList(axis: .horizontal, inset: UIEdgeInsets(top: 6, left: 4, bottom: 0, right: 0))
     private static let maxColorPresets = 16
@@ -151,6 +156,10 @@ final class CanvasViewController: UIViewController {
     private weak var topPanel: UIView?
     private weak var sidebarView: UIView?
     private weak var topRowView: UIView?
+    // The mixing tray, between the buttons and the colour (see MixingTray).
+    private var mixingTray: MixingTray?
+    private weak var navView: UIView?
+    private weak var colorRowView: UIView?
     /// Space between the canvas and the bars, and the screen's edges.
     private static let canvasMargin: CGFloat = 15
     /// Rounding at a notebook page's corners, in points.
@@ -290,6 +299,7 @@ final class CanvasViewController: UIViewController {
         pieceOverlay.onCancel = { [weak self] in self?.finishPlacing(apply: false) }
         pieceOverlay.onCopy = { [weak self] in self?.copyPiece() }
         pieceOverlay.onRemove = { [weak self] in self?.removePiece() }
+        pieceOverlay.onTear = { [weak self] in self?.toggleTearing() }
         cv.addSubview(pieceOverlay)
         // Images dragged in from another app float to be placed.
         cv.addInteraction(UIDropInteraction(delegate: self))
@@ -322,6 +332,7 @@ final class CanvasViewController: UIViewController {
         updateCanvasInsets()
         // Centred, or kept in sight after a turn or resize.
         layoutSidebar()
+        layoutMixingTray()
     }
 
     /// Fits the canvas below the top bar's buttons and right of the
@@ -407,9 +418,10 @@ final class CanvasViewController: UIViewController {
         progress.axis = .vertical
         progress.spacing = 3
         progress.alignment = .leading
-        // The joined control at the left edge, then a notebook's pages,
-        // then the progress.
-        let leftGroup = UIStackView(arrangedSubviews: [nav, pageStrip, progress])
+        // The joined control at the left edge, then the progress, then a
+        // notebook's pages (which run on under the mixing tray when there
+        // are many of them).
+        let leftGroup = UIStackView(arrangedSubviews: [nav, progress, pageStrip])
         leftGroup.axis = .horizontal
         leftGroup.spacing = 16
         leftGroup.alignment = .center
@@ -490,7 +502,7 @@ final class CanvasViewController: UIViewController {
         snug.priority = UILayoutPriority(1)
         rowConstraints += [
             leftGroup.leadingAnchor.constraint(equalTo: topRow.leadingAnchor),
-            colorRow.leadingAnchor.constraint(greaterThanOrEqualTo: leftGroup.trailingAnchor, constant: 32),
+            colorRow.leadingAnchor.constraint(greaterThanOrEqualTo: leftGroup.trailingAnchor, constant: 16),
             colorRow.trailingAnchor.constraint(equalTo: topRow.trailingAnchor),
             snug,
         ]
@@ -529,7 +541,62 @@ final class CanvasViewController: UIViewController {
         // Over the sidebar, so a touch on the sidebar ends putting the
         // colours in order.
         buildColorPresets(under: colorRow)
+        navView = nav
+        colorRowView = colorRow
+        buildMixingTray()
         updateDryTimeControl()
+    }
+
+    /// The mixing tray, over the top bar between the buttons and the
+    /// colour; laid out in layoutMixingTray.
+    private func buildMixingTray() {
+        guard let device = canvasView?.device, let tray = MixingTray(device: device) else { return }
+        tray.onCollect = { [weak self] colors in self?.addCollectedColors(colors) }
+        view.addSubview(tray)
+        mixingTray = tray
+    }
+
+    /// The tray takes the middle of the top bar: from the buttons to the
+    /// colour, leaving room after the buttons for a few of a notebook's
+    /// pages (more of them run on under the tray), narrowed to fit.
+    private func layoutMixingTray() {
+        guard let tray = mixingTray, let panel = topPanel, let nav = navView, let colors = colorRowView,
+              panel.window != nil else { return }
+        let bar = panel.frame
+        let lo = nav.convert(nav.bounds, to: view).maxX + 16
+        let hi = colors.convert(colors.bounds, to: view).minX - 16
+        let avail = hi - lo
+        guard avail >= 140, bar.height > 0 else {
+            tray.isHidden = true
+            return
+        }
+        tray.isHidden = false
+        let reserve: CGFloat = pageStrip.isHidden ? 0 : min(180, avail * 0.3)
+        let usable = avail - reserve
+        let width = min(max(usable, 200), 700, avail).rounded(.down)
+        let x = max(lo, min(lo + reserve + max(usable - width, 0) / 2, hi - width)).rounded()
+        tray.place(x: x, y: bar.minY, width: width, barHeight: bar.height,
+                   maxHeight: view.bounds.height * 0.45)
+        // The pages that run on under the tray can be scrolled out from it.
+        let strip = pageStrip.convert(pageStrip.bounds, to: view)
+        let under = pageStrip.isHidden ? 0 : max(strip.maxX - x + 8, 0)
+        if pageStrip.contentInset.right != under { pageStrip.contentInset.right = under }
+    }
+
+    /// The colours Collect found on the tray join the saved colours (any
+    /// already there are skipped; the oldest go past the limit).
+    private func addCollectedColors(_ colors: [[Float]]) {
+        var added = false
+        for rgb in colors where !colorPresets.contains(where: { a in
+            zip(a, rgb).allSatisfy { abs($0 - $1) < 3 / 255 }
+        }) {
+            colorPresets.append(rgb)
+            added = true
+        }
+        guard added else { return }
+        if colorPresets.count > Self.maxColorPresets { colorPresets.removeFirst(colorPresets.count - Self.maxColorPresets) }
+        ColorPresets.save(colorPresets)
+        rebuildColorPresets()
     }
 
     /// The saved colours, in a row under the colour, tucked a little under
@@ -549,6 +616,20 @@ final class CanvasViewController: UIViewController {
         addColorButton.addAction(UIAction { [weak self] _ in self?.saveColorPreset() }, for: .touchUpInside)
         addColorButton.widthAnchor.constraint(equalToConstant: Self.colorChip).isActive = true
         addColorButton.heightAnchor.constraint(equalToConstant: Self.colorChip).isActive = true
+        var groupConfig = addConfig
+        groupConfig.image = UIImage(systemName: "swatchpalette",
+                                    withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .bold))
+        colorGroupButton.configuration = groupConfig
+        colorGroupButton.accessibilityLabel = "Colour groups"
+        colorGroupButton.showsMenuAsPrimaryAction = true
+        colorGroupButton.preferredMenuElementOrder = .fixed
+        // Built as it opens, so it shows the groups saved since.
+        colorGroupButton.menu = UIMenu(children: [
+            UIDeferredMenuElement.uncached { [weak self] done in done(self?.colorGroupItems() ?? []) },
+        ])
+        colorGroupButton.widthAnchor.constraint(equalToConstant: Self.colorChip).isActive = true
+        colorGroupButton.heightAnchor.constraint(equalToConstant: Self.colorChip).isActive = true
+        colorGroups = ColorGroups.load()
         colorPresetList.stack.spacing = 8
         colorPresetList.stack.alignment = .bottom
         colorPresetList.onMove = { [weak self] from, to in
@@ -565,7 +646,7 @@ final class CanvasViewController: UIViewController {
             guard let self = self else { return }
             self.reorderChanged(self.colorPresetList, editing: on)
         }
-        let row = UIStackView(arrangedSubviews: [colorPresetList, addColorButton])
+        let row = UIStackView(arrangedSubviews: [colorPresetList, addColorButton, colorGroupButton])
         row.axis = .horizontal
         row.spacing = 8
         row.alignment = .bottom
@@ -1300,6 +1381,72 @@ final class CanvasViewController: UIViewController {
         rebuildColorPresets()
     }
 
+    /// The groups menu: a row per saved group (choosing one puts its
+    /// colours in place of the saved colours), Delete Group, and Save
+    /// Group at the bottom.
+    private func colorGroupItems() -> [UIMenuElement] {
+        var items: [UIMenuElement] = []
+        let groups = colorGroups.enumerated().map { i, g in
+            UIAction(title: g.name, image: ColorGroups.swatch(g.colors)) { [weak self] _ in
+                self?.useColorGroup(at: i)
+            }
+        }
+        if !groups.isEmpty {
+            items.append(UIMenu(title: "", options: .displayInline, children: groups))
+            let deletes = colorGroups.enumerated().map { i, g in
+                UIAction(title: g.name, image: ColorGroups.swatch(g.colors), attributes: .destructive) { [weak self] _ in
+                    guard let self = self, i < self.colorGroups.count else { return }
+                    self.colorGroups.remove(at: i)
+                    ColorGroups.save(self.colorGroups)
+                }
+            }
+            items.append(UIMenu(title: "Delete Group", image: UIImage(systemName: "trash"), children: deletes))
+        }
+        let save = UIAction(title: "Save Group", image: UIImage(systemName: "plus"),
+                            attributes: colorPresets.isEmpty ? .disabled : []) { [weak self] _ in
+            self?.askSaveColorGroup()
+        }
+        items.append(UIMenu(title: "", options: .displayInline, children: [save]))
+        return items
+    }
+
+    private func useColorGroup(at i: Int) {
+        guard i < colorGroups.count else { return }
+        endReorder()
+        colorPresets = Array(colorGroups[i].colors.prefix(Self.maxColorPresets))
+        ColorPresets.save(colorPresets)
+        rebuildColorPresets()
+    }
+
+    /// Save Group: names the saved colours as they are now and keeps them
+    /// as a group (a name already in use is replaced).
+    private func askSaveColorGroup() {
+        guard !colorPresets.isEmpty, presentedViewController == nil else { return }
+        let alert = UIAlertController(title: "Save Group", message: "Saves the colours as they are now.",
+                                      preferredStyle: .alert)
+        let fallback = "Group \(colorGroups.count + 1)"
+        alert.addTextField { field in
+            field.placeholder = fallback
+            field.text = fallback
+            field.clearButtonMode = .whileEditing
+            field.autocapitalizationType = .words
+        }
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Save", style: .default) { [weak self, weak alert] _ in
+            guard let self = self else { return }
+            let typed = alert?.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let name = typed.isEmpty ? fallback : typed
+            let group = ColorGroup(name: name, colors: self.colorPresets)
+            if let at = self.colorGroups.firstIndex(where: { $0.name == name }) {
+                self.colorGroups[at] = group
+            } else {
+                self.colorGroups.append(group)
+            }
+            ColorGroups.save(self.colorGroups)
+        })
+        present(alert, animated: true)
+    }
+
     private static func sameColor(_ a: [Float], _ b: [Float]) -> Bool {
         a.count == b.count && zip(a, b).allSatisfy { abs($0 - $1) < 0.5 / 255 }
     }
@@ -1501,16 +1648,24 @@ final class CanvasViewController: UIViewController {
         guard let r = renderer, r.isPlacing, r.pieceIsReady else { return }
         placing = true
         for g in canvasGestures { g.isEnabled = false }
-        pieceOverlay.update(cut: r.pieceIsCut, copied: r.pieceIsCopied)
+        pieceOverlay.update(cut: r.pieceIsCut, copied: r.pieceIsCopied, tearing: false)
         pieceOverlay.isHidden = false
         pieceOverlay.refresh()
     }
 
     /// Copy: the cut marks go back and a copy floats in the frame.
     private func copyPiece() {
-        guard let r = renderer, placing else { return }
+        guard let r = renderer, placing, !r.isTearing else { return }
         r.copyPiece()
-        pieceOverlay.update(cut: r.pieceIsCut, copied: r.pieceIsCopied)
+        pieceOverlay.update(cut: r.pieceIsCut, copied: r.pieceIsCopied, tearing: false)
+    }
+
+    /// Tear: the handles go and the Pencil (or a finger) tears the piece;
+    /// Finish Tearing brings them back, the piece torn.
+    private func toggleTearing() {
+        guard let r = renderer, placing else { return }
+        if r.isTearing { r.endTearing() } else { r.beginTearing() }
+        pieceOverlay.update(cut: r.pieceIsCut, copied: r.pieceIsCopied, tearing: r.isTearing)
     }
 
     /// Remove: the cut marks come off the page (after Copy, the copy goes).
@@ -1534,6 +1689,7 @@ final class CanvasViewController: UIViewController {
         guard placing else { return }
         placing = false
         for g in canvasGestures { g.isEnabled = true }
+        pieceOverlay.update(cut: false, copied: false, tearing: false)
         pieceOverlay.isHidden = true
     }
 
@@ -1598,6 +1754,16 @@ final class CanvasViewController: UIViewController {
                           erase: erasing && Self.eraseSymbols[currentTool] != nil)
         t.keptSeed = currentTool == .sponge ? p.keptSeed : nil
         renderer?.tool = t
+        // The mixing tray takes ink, oil and the sponge, always at the same
+        // size and load; not the pencil or a tool's other end.
+        if currentTool == .pencil || t.erase {
+            mixingTray?.setTool(nil)
+        } else {
+            var tray = t
+            tray.radius = 10
+            tray.load = 0.4
+            mixingTray?.setTool(tray)
+        }
         // The tool's picture follows its size and colour.
         refreshToolArt()
     }
@@ -1903,6 +2069,7 @@ final class CanvasViewController: UIViewController {
     /// it is now.
     private func showBrowser(animated: Bool) {
         endReorder()
+        mixingTray?.putAway()
         finishPlacing(apply: true)
         autosave(force: true)
         let b: DocumentBrowserViewController
@@ -2217,6 +2384,8 @@ final class CanvasViewController: UIViewController {
     /// The page thumbnails and + in the top bar; hidden for a scrap.
     private func refreshPageStrip() {
         for v in pageStack.arrangedSubviews { v.removeFromSuperview() }
+        // The mixing tray makes room for the pages, or takes it back.
+        defer { view.setNeedsLayout() }
         guard let r = renderer, let n = library.notebook(ofPage: r.latestDocument.id) else {
             pageStrip.isHidden = true
             return
@@ -2835,4 +3004,387 @@ final class BarView: UIView {
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+}
+
+// MARK: - Mixing tray
+
+/// The mixing tray in the middle of the top bar: an enamel tray with a
+/// small canvas of its own laid over it, painted with ink, oil or the
+/// sponge at a fixed size and load (see CanvasViewController.trayTool).
+/// Its ink never dries. Only its bottom shows in the bar; pull it down
+/// with a finger to see all of it, or push it up for Clean (wipes it)
+/// and Collect (saves its main colours).
+final class MixingTray: UIView, UIGestureRecognizerDelegate {
+    let renderer: Renderer
+    let canvas: CanvasView
+    /// The colours Collect found, sRGB 0...1, the most of the tray first.
+    var onCollect: (([[Float]]) -> Void)?
+    private let cleanButton = UIButton(configuration: .gray())
+    private let collectButton = UIButton(configuration: .filled())
+    /// How far the tray is pulled down (above zero) or pushed up (below).
+    private var pull: CGFloat = 0
+    private var pullStart: CGFloat = 0
+    private var barHeight: CGFloat = 0
+    private(set) var trayHeight: CGFloat = 0
+    /// The tray's picture as drawn on its canvas: RGBA, straight alpha.
+    private var picture: [UInt8] = []
+    private var pictureSize = (width: 0, height: 0)
+    private var collecting = false
+
+    /// Room for Clean and Collect when the tray is pushed up.
+    private static let reveal: CGFloat = 44
+    /// Space kept between the tray and the edges of what it shows.
+    private static let inset: CGFloat = 4
+    /// The ends of the tray (its rounded corners), as a share of its
+    /// height: kept as they are when it is narrowed or widened.
+    private static let capFraction: CGFloat = 0.22
+
+    init?(device: MTLDevice) {
+        guard let r = Renderer(device: device) else { return nil }
+        renderer = r
+        canvas = CanvasView(frame: .zero, device: device)
+        super.init(frame: .zero)
+        r.neverDries = true
+        clipsToBounds = true
+        backgroundColor = .clear
+        canvas.renderer = r
+        canvas.delegate = r
+        canvas.isOpaque = false
+        canvas.layer.isOpaque = false
+        canvas.backgroundColor = .clear
+        canvas.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+
+        cleanButton.configuration?.title = "Clean"
+        cleanButton.configuration?.cornerStyle = .capsule
+        cleanButton.addAction(UIAction { [weak self] _ in self?.clean() }, for: .touchUpInside)
+        collectButton.configuration?.title = "Collect"
+        collectButton.configuration?.cornerStyle = .capsule
+        collectButton.accessibilityHint = "Saves the tray's main colours"
+        collectButton.addAction(UIAction { [weak self] _ in self?.collect() }, for: .touchUpInside)
+        for b in [cleanButton, collectButton] {
+            b.alpha = 0
+            addSubview(b)
+        }
+        addSubview(canvas)
+
+        // A finger pulls the tray down or pushes it up (the Pencil paints).
+        let drag = UIPanGestureRecognizer(target: self, action: #selector(dragged(_:)))
+        let tap = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
+        for g in [drag, tap] as [UIGestureRecognizer] {
+            g.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+            g.delegate = self
+            addGestureRecognizer(g)
+        }
+        accessibilityLabel = "Mixing tray"
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not used")
+    }
+
+    /// Lays the tray out across `width` points from (`x`, `y`), over a
+    /// bar `barHeight` tall: its bottom shows in the bar. A new width
+    /// gives it a new canvas (the paint on it goes).
+    func place(x: CGFloat, y: CGFloat, width: CGFloat, barHeight: CGFloat, maxHeight: CGFloat) {
+        self.barHeight = barHeight
+        let h = min(max(width / 2, 150), 280, max(maxHeight, barHeight + 20)).rounded()
+        let scale = traitCollection.displayScale > 0 ? traitCollection.displayScale : 2
+        let pw = Int((width * scale).rounded()), ph = Int((h * scale).rounded())
+        if (pw, ph) != (pictureSize.width, pictureSize.height), pw > 0, ph > 0 {
+            trayHeight = h
+            pictureSize = (pw, ph)
+            picture = Self.trayPicture(width: pw, height: ph) ?? []
+            renderer.setBackdrop(picture.isEmpty ? nil : picture, width: pw, height: ph)
+            _ = renderer.newDocument(scale: 1, name: "Mixing tray", size: SIMD2<Float>(Float(pw), Float(ph)))
+        }
+        pull = min(max(pull, -Self.reveal), maxPull)
+        frame = CGRect(x: x, y: y, width: width, height: barHeight + max(pull, 0))
+        layoutTray()
+    }
+
+    private var maxPull: CGFloat { max(trayHeight + 2 * Self.inset - barHeight, 0) }
+
+    private func layoutTray() {
+        let h = bounds.height
+        canvas.frame = CGRect(x: 0, y: h - Self.inset - trayHeight + min(pull, 0), width: bounds.width,
+                              height: trayHeight)
+        let shown = min(max(-pull / Self.reveal, 0), 1)
+        let size = CGSize(width: 92, height: 32)
+        let cy = h - Self.reveal / 2
+        cleanButton.frame = CGRect(x: bounds.midX - size.width - 6, y: cy - size.height / 2,
+                                   width: size.width, height: size.height)
+        collectButton.frame = CGRect(x: bounds.midX + 6, y: cy - size.height / 2,
+                                     width: size.width, height: size.height)
+        for b in [cleanButton, collectButton] {
+            b.alpha = shown
+            b.isUserInteractionEnabled = shown > 0.9
+        }
+    }
+
+    private func setPull(_ p: CGFloat) {
+        pull = p
+        var f = frame
+        f.size.height = barHeight + max(pull, 0)
+        frame = f
+        layoutTray()
+    }
+
+    @objc private func dragged(_ g: UIPanGestureRecognizer) {
+        switch g.state {
+        case .began:
+            pullStart = pull
+        case .changed:
+            let t = pullStart + g.translation(in: superview).y
+            // A little give past either end.
+            let lo = -Self.reveal, hi = maxPull
+            let p = t < lo ? lo - sqrt(lo - t) : t > hi ? hi + sqrt(t - hi) : t
+            setPull(p)
+        default:
+            // Settles where it is headed: pushed up, in the bar, or pulled down.
+            let aim = pull + g.velocity(in: superview).y * 0.15
+            let stops: [CGFloat] = [-Self.reveal, 0, maxPull]
+            settle(at: stops.min { abs($0 - aim) < abs($1 - aim) } ?? 0)
+        }
+    }
+
+    @objc private func tapped(_ g: UITapGestureRecognizer) {
+        if pull != 0 { settle(at: 0) }
+    }
+
+    func gestureRecognizer(_ g: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        !(touch.view is UIControl) && !(touch.view?.superview is UIControl)
+    }
+
+    /// Back in the bar (the drawings' grid opens, say).
+    func putAway() {
+        if pull != 0 { settle(at: 0) }
+    }
+
+    private func settle(at p: CGFloat) {
+        UIView.animate(withDuration: 0.35, delay: 0, usingSpringWithDamping: 0.85, initialSpringVelocity: 0,
+                       options: [.allowUserInteraction, .beginFromCurrentState]) {
+            self.setPull(p)
+        }
+    }
+
+    /// The tool the Pencil paints with on the tray, or nil when it takes
+    /// none (the pencil, an eraser or a solvent).
+    func setTool(_ tool: ToolState?) {
+        if let t = tool { renderer.tool = t }
+        canvas.drawingEnabled = tool != nil
+    }
+
+    /// Clean: all the paint goes.
+    func clean() {
+        renderer.clear()
+        settle(at: 0)
+    }
+
+    /// Collect: the tray's main colours (up to five) go to the saved colours.
+    func collect() {
+        guard !collecting else { return }
+        collecting = true
+        collectButton.isEnabled = false
+        let picture = self.picture, size = pictureSize
+        renderer.export(transparent: true) { [weak self] data in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let colors = data.flatMap { MixingTray.mainColors(png: $0, tray: picture, traySize: size) } ?? []
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    self.collecting = false
+                    self.collectButton.isEnabled = true
+                    if !colors.isEmpty { self.onCollect?(colors) }
+                    self.settle(at: 0)
+                }
+            }
+        }
+    }
+
+    // MARK: The picture
+
+    /// The tray's picture at `width` x `height` pixels: its rounded ends
+    /// as they are, its middle stretched or squeezed between them. RGBA,
+    /// rows top to bottom, sRGB, straight alpha.
+    static func trayPicture(width: Int, height: Int) -> [UInt8]? {
+        guard let image = UIImage(named: "MixingTray")?.cgImage,
+              let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        let iw = image.width, ih = image.height
+        let cap = Int((CGFloat(ih) * capFraction).rounded())
+        let w = CGFloat(width), h = CGFloat(height)
+        let end = min((h * capFraction).rounded(), (w / 2).rounded(.down))
+        guard iw > 2 * cap, let left = image.cropping(to: CGRect(x: 0, y: 0, width: cap, height: ih)),
+              let middle = image.cropping(to: CGRect(x: cap, y: 0, width: iw - 2 * cap, height: ih)),
+              let right = image.cropping(to: CGRect(x: iw - cap, y: 0, width: cap, height: ih)) else { return nil }
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        let drawn: Bool = bytes.withUnsafeMutableBytes { b in
+            guard let ctx = CGContext(data: b.baseAddress, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: width * 4, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+            ctx.interpolationQuality = .high
+            ctx.draw(left, in: CGRect(x: 0, y: 0, width: end, height: h))
+            ctx.draw(middle, in: CGRect(x: end, y: 0, width: w - 2 * end, height: h))
+            ctx.draw(right, in: CGRect(x: w - end, y: 0, width: end, height: h))
+            return true
+        }
+        guard drawn else { return nil }
+        // Straight alpha, as the display expects it.
+        for i in stride(from: 0, to: bytes.count, by: 4) {
+            let a = Int(bytes[i + 3])
+            guard a > 0, a < 255 else { continue }
+            for c in 0..<3 { bytes[i + c] = UInt8(min(Int(bytes[i + c]) * 255 / a, 255)) }
+        }
+        return bytes
+    }
+
+    // MARK: Collect
+
+    /// Up to five colours that cover most of the tray's paint, the most
+    /// first (sRGB 0...1): the paint, read small and only where the tray
+    /// is, sorted into groups by colour (k-means in Oklab, each pixel
+    /// counting as much as there is paint on it).
+    static func mainColors(png: Data, tray: [UInt8], traySize: (width: Int, height: Int)) -> [[Float]] {
+        guard let source = CGImageSourceCreateWithData(png as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+              let rgba = straightRGBA(image) else { return [] }
+        let (pixels, iw, ih) = rgba
+        // Read small: about 200 pixels across.
+        let step = max(1, iw / 200)
+        let white = oklab(fromSRGB: SIMD3<Float>(1, 1, 1))
+        var lab: [SIMD3<Float>] = [], weight: [Float] = []
+        for y in stride(from: step / 2, to: ih, by: step) {
+            for x in stride(from: step / 2, to: iw, by: step) {
+                // Only paint on the tray itself, not past its rim.
+                if traySize.width > 0, tray.count == traySize.width * traySize.height * 4 {
+                    let tx = min(x * traySize.width / iw, traySize.width - 1)
+                    let ty = min(y * traySize.height / ih, traySize.height - 1)
+                    if tray[(ty * traySize.width + tx) * 4 + 3] < 128 { continue }
+                }
+                // The colour the marks have on white; how much paint is
+                // there: how much it hides (opaque paint) or how far it is
+                // from white (ink, which the paper shows through).
+                let i = (y * iw + x) * 4
+                let rgb = SIMD3<Float>(Float(pixels[i]), Float(pixels[i + 1]), Float(pixels[i + 2])) / 255
+                let c = oklab(fromSRGB: rgb)
+                let paint = max(Float(pixels[i + 3]) / 255, min(simd_distance(c, white) / 0.12, 1))
+                guard paint > 0.15 else { continue }
+                lab.append(c)
+                weight.append(paint)
+            }
+        }
+        guard !lab.isEmpty else { return [] }
+        // Seeds: the most covered pixel, then each time the pixel farthest
+        // from the seeds so far (counting its cover).
+        var centres: [SIMD3<Float>] = []
+        if let first = weight.indices.max(by: { weight[$0] < weight[$1] }) { centres.append(lab[first]) }
+        var nearest = lab.map { simd_distance_squared($0, centres[0]) }
+        while centres.count < 5 {
+            guard let far = lab.indices.max(by: { nearest[$0] * weight[$0] < nearest[$1] * weight[$1] }),
+                  nearest[far] > 1e-6 else { break }
+            centres.append(lab[far])
+            for i in lab.indices { nearest[i] = min(nearest[i], simd_distance_squared(lab[i], lab[far])) }
+        }
+        var group = [Int](repeating: 0, count: lab.count)
+        var totals = [Float](repeating: 0, count: centres.count)
+        for _ in 0..<12 {
+            for i in lab.indices {
+                var best = 0, bestD = Float.infinity
+                for (j, c) in centres.enumerated() {
+                    let d = simd_distance_squared(lab[i], c)
+                    if d < bestD { bestD = d; best = j }
+                }
+                group[i] = best
+            }
+            var sums = [SIMD3<Float>](repeating: .zero, count: centres.count)
+            totals = [Float](repeating: 0, count: centres.count)
+            for i in lab.indices {
+                sums[group[i]] += lab[i] * weight[i]
+                totals[group[i]] += weight[i]
+            }
+            for j in centres.indices where totals[j] > 0 { centres[j] = sums[j] / totals[j] }
+        }
+        // The biggest groups first; specks and near repeats go.
+        let all = totals.reduce(0, +)
+        var picked: [SIMD3<Float>] = []
+        for j in centres.indices.sorted(by: { totals[$0] > totals[$1] }) where totals[j] >= all * 0.03 {
+            if picked.contains(where: { simd_distance($0, centres[j]) < 0.04 }) { continue }
+            picked.append(centres[j])
+        }
+        return picked.map { c in
+            let s = srgb(fromOklab: c)
+            return [s.x, s.y, s.z].map { min(max($0, 0), 1) }
+        }
+    }
+
+    /// The image's pixels as 8-bit RGBA with straight (not premultiplied)
+    /// alpha, rows top to bottom: an exported tray keeps the colour of
+    /// ink even where it hides almost nothing, which drawing it into a
+    /// premultiplied context would lose.
+    private static func straightRGBA(_ image: CGImage) -> ([UInt8], Int, Int)? {
+        let w = image.width, h = image.height
+        guard w > 0, h > 0 else { return nil }
+        let info = image.bitmapInfo
+        let order = info.intersection(.byteOrderMask)
+        let alpha = image.alphaInfo
+        if image.bitsPerComponent == 8, image.bitsPerPixel == 32,
+           order == [] || order == .byteOrder32Big,
+           alpha == .last || alpha == .premultipliedLast || alpha == .noneSkipLast,
+           let data = image.dataProvider?.data, let base = CFDataGetBytePtr(data) {
+            var out = [UInt8](repeating: 0, count: w * h * 4)
+            let row = image.bytesPerRow
+            guard CFDataGetLength(data) >= row * h else { return nil }
+            for y in 0..<h {
+                for x in 0..<w {
+                    let s = y * row + x * 4, d = (y * w + x) * 4
+                    var a = Int(base[s + 3])
+                    if alpha == .noneSkipLast { a = 255 }
+                    for c in 0..<3 {
+                        let v = Int(base[s + c])
+                        out[d + c] = alpha == .premultipliedLast && a > 0 ? UInt8(min(v * 255 / a, 255)) : UInt8(v)
+                    }
+                    out[d + 3] = UInt8(a)
+                }
+            }
+            return (out, w, h)
+        }
+        // Another layout: drawn over white (marks that hide little come out
+        // paler than they are, but keep their hue).
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        var out = [UInt8](repeating: 255, count: w * h * 4)
+        let drawn: Bool = out.withUnsafeMutableBytes { b in
+            guard let ctx = CGContext(data: b.baseAddress, width: w, height: h, bitsPerComponent: 8,
+                                      bytesPerRow: w * 4, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return false }
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        guard drawn else { return nil }
+        for i in stride(from: 3, to: out.count, by: 4) { out[i] = 0 }
+        return (out, w, h)
+    }
+
+    private static func oklab(fromSRGB c: SIMD3<Float>) -> SIMD3<Float> {
+        func lin(_ v: Float) -> Float { v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
+        let r = lin(c.x), g = lin(c.y), b = lin(c.z)
+        let l = cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+        let m = cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+        let s = cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+        return SIMD3<Float>(0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+                            1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+                            0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s)
+    }
+
+    private static func srgb(fromOklab c: SIMD3<Float>) -> SIMD3<Float> {
+        let l = c.x + 0.3963377774 * c.y + 0.2158037573 * c.z
+        let m = c.x - 0.1055613458 * c.y - 0.0638541728 * c.z
+        let s = c.x - 0.0894841775 * c.y - 1.2914855480 * c.z
+        let l3 = l * l * l, m3 = m * m * m, s3 = s * s * s
+        let r = 4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3
+        let g = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3
+        let b = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3
+        func enc(_ v: Float) -> Float {
+            let v = min(max(v, 0), 1)
+            return v <= 0.0031308 ? v * 12.92 : 1.055 * pow(v, 1 / 2.4) - 0.055
+        }
+        return SIMD3<Float>(enc(r), enc(g), enc(b))
+    }
 }
