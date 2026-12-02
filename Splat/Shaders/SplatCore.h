@@ -2163,6 +2163,124 @@ SPL_INLINE float4 composite(CompositeIn c, SplatSurfaceParams S, float3 L)
     return f4(col + spec, hidden);
 }
 
+
+// ---------------------------------------------------------------------------
+// Pieces: marks lifted with the scissors, or a pasted image, floating over
+// the canvas until they are placed (moved, turned and scaled).
+//
+// A piece is kept so that zero means empty, so it can be sampled between
+// pixels and past its edges: the base as the paint over black (base rgb
+// less the paper showing through) and how much it hides the paper; the
+// pencil, ink and relief layers as on the canvas; the pencil's soluble
+// share in the lead's alpha. Everything is already multiplied by the
+// outline (antialiased), so a pixel half inside the outline is half there.
+// ---------------------------------------------------------------------------
+
+struct Piece {
+    float4 base;    // rgb = paint on black, a = how much it hides the paper
+    float4 surf;    // as the canvas's surf
+    float4 stain;   // as the canvas's stain
+    float4 lead;    // rgb = pencil colour density, a = soluble share
+};
+
+// The piece's share of one canvas pixel: `inside` is the outline's
+// coverage there.
+SPL_INLINE Piece pieceLift(float4 base, float4 surf, float4 stain, float4 lead, float soluble, float inside)
+{
+    Piece p;
+    float m = saturate(inside);
+    p.base = f4(base.xyz - float3(base.w), 1.0f - base.w) * m;
+    p.surf = surf * m;
+    p.stain = stain * m;
+    p.lead = f4(lead.xyz, soluble) * m;
+    return p;
+}
+
+// A pasted image's pixel (sRGB, premultiplied alpha) as a piece's base:
+// printed on the paper, like opaque paint where it is opaque.
+SPL_INLINE float4 pieceImageBase(float4 rgba)
+{
+    float a = saturate(rgba.w);
+    if (a <= 0.0f) return float4(0.0f);
+    float3 linear = srgbToLinear(clamp(rgba.xyz / a, float3(0.0f), float3(1.0f)));
+    return f4(linear * a, a);
+}
+
+// Ink and pencil folded into a base, as when fresh paint covers them
+// (oilBake with no paint): the result on white paper, and the paper
+// still showing through. The composite of what is left is unchanged.
+SPL_INLINE float4 foldedBase(float4 base, float4 stain, float graphite, float3 lead)
+{
+    float3 t = exp(-max(stain.xyz, float3(0.0f)));
+    float cg = graphiteCoverage(graphite);
+    float3 lc = leadColor(lead);
+    float bc = inkBodyCover(stain.w);
+    float3 under = inkBodyOver(base.xyz * t, stain.xyz, stain.w, bc);
+    return f4(lerp(under, lc, cg), base.w * luminance(t) * (1.0f - bc) * (1.0f - cg));
+}
+
+// The piece folded the same way, as paint over black (rgb) and the share
+// of what is under it that still shows (a): over a background b it reads
+// rgb + a * b. Used for the preview and where it lands on other marks.
+SPL_INLINE float4 pieceLook(Piece p)
+{
+    float w = 1.0f - saturate(p.base.w);
+    float4 f = foldedBase(f4(p.base.xyz + float3(w), w), p.stain, p.surf.x, p.lead.xyz);
+    return f4(f.xyz - float3(f.w), f.w);
+}
+
+// How much of the paper the piece hides: what counts as marks when the
+// scissors lift it.
+SPL_INLINE float pieceHides(Piece p)
+{
+    return 1.0f - pieceLook(p).w;
+}
+
+SPL_INLINE bool pieceIsEmpty(Piece p)
+{
+    return p.base.w < 1e-4f && p.surf.x < 1e-4f && p.surf.z < 1e-4f &&
+           max(p.stain.x, max(p.stain.y, max(p.stain.z, p.stain.w))) < 1e-4f;
+}
+
+// The canvas at one pixel, the layers a piece touches.
+struct PieceCanvas {
+    float4 base;
+    float4 surf;
+    float4 stain;
+    float4 lead;
+    float  soluble;
+};
+
+// Places a piece on a canvas pixel. Where the paper is bare, the piece's
+// layers are laid as they were, so moved pencil stays pencil and ink
+// stays ink. Over other marks, both are folded into the base (the
+// composite is unchanged where the piece is clear) and the piece covers
+// them as far as it hides the paper.
+SPL_INLINE PieceCanvas piecePlace(PieceCanvas c, Piece p)
+{
+    if (pieceIsEmpty(p)) return c;
+    bool bare = c.base.w > 0.9999f && c.surf.x < 1e-5f && c.surf.z < 1e-5f &&
+                max(c.stain.x, max(c.stain.y, max(c.stain.z, c.stain.w))) < 1e-5f;
+    PieceCanvas o;
+    if (bare) {
+        float w = 1.0f - saturate(p.base.w);
+        o.base = f4(p.base.xyz + float3(w), w);
+        o.surf = p.surf;
+        o.stain = p.stain;
+        o.lead = f4(p.lead.xyz, 0.0f);
+        o.soluble = saturate(p.lead.w);
+        return o;
+    }
+    float4 look = pieceLook(p);
+    float4 under = foldedBase(c.base, c.stain, c.surf.x, c.lead.xyz);
+    o.base = f4(look.xyz + under.xyz * look.w, under.w * look.w);
+    o.surf = f4(0.0f, 0.0f, c.surf.z * look.w + p.surf.z, c.surf.w * look.w + p.surf.w);
+    o.stain = float4(0.0f);
+    o.lead = float4(0.0f);
+    o.soluble = 0.0f;
+    return o;
+}
+
 } // namespace splat
 
 #endif // SPLAT_CORE_H

@@ -1,9 +1,12 @@
 // CanvasView.swift
 //
 // The Metal view that receives Apple Pencil input. Finger touches are
-// ignored for drawing (palm rejection for free) but drag with the move tool,
-// as does a mouse; in the Simulator, mouse/finger input is accepted so the
-// app can be clicked through.
+// ignored for drawing (palm rejection for free) but drag with the move tool
+// and draw the scissors' outline, as does a mouse; in the Simulator,
+// mouse/finger input is accepted so the app can be clicked through.
+//
+// PieceOverlay, below, is the frame and handles around a cut-out or pasted
+// piece while it is moved, turned and scaled into place.
 
 import MetalKit
 import UIKit
@@ -27,6 +30,14 @@ final class CanvasView: MTKView {
     /// Where a move-tool drag started (view points), until it ends.
     private var moveStart: CGPoint?
 
+    /// The scissors: the Pencil, one finger or a mouse draws a closed
+    /// outline; `onCut` gets it (view points) when the touch lifts.
+    var cutMode = false { didSet { if !cutMode { clearLasso() } } }
+    var onCut: (([CGPoint]) -> Void)?
+    private var lasso: [CGPoint]?
+    private let lassoLayer = CAShapeLayer()
+    private let lassoShade = CAShapeLayer()
+
     override init(frame: CGRect, device: MTLDevice?) {
         super.init(frame: frame, device: device)
         isMultipleTouchEnabled = true
@@ -37,6 +48,41 @@ final class CanvasView: MTKView {
         isPaused = false
         autoResizeDrawable = true
         clearColor = MTLClearColor(red: 0.17, green: 0.17, blue: 0.18, alpha: 1)
+        // The outline being drawn: white dashes over a dark line, so it
+        // shows on any marks.
+        lassoShade.strokeColor = UIColor(white: 0, alpha: 0.45).cgColor
+        lassoShade.fillColor = UIColor(white: 1, alpha: 0.08).cgColor
+        lassoShade.lineWidth = 3
+        lassoShade.lineJoin = .round
+        lassoLayer.strokeColor = UIColor.white.cgColor
+        lassoLayer.fillColor = nil
+        lassoLayer.lineWidth = 1.5
+        lassoLayer.lineDashPattern = [6, 4]
+        lassoLayer.lineJoin = .round
+        layer.addSublayer(lassoShade)
+        layer.addSublayer(lassoLayer)
+    }
+
+    /// Takes the scissors' outline off the screen.
+    func clearLasso() {
+        lasso = nil
+        lassoLayer.path = nil
+        lassoShade.path = nil
+    }
+
+    private func addLassoPoint(_ p: CGPoint) {
+        guard var pts = lasso else { return }
+        if let last = pts.last, hypot(p.x - last.x, p.y - last.y) < 1 { return }
+        pts.append(p)
+        lasso = pts
+        let path = CGMutablePath()
+        path.addLines(between: pts)
+        path.closeSubpath()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        lassoLayer.path = path
+        lassoShade.path = path
+        CATransaction.commit()
     }
 
     required init(coder: NSCoder) {
@@ -49,7 +95,7 @@ final class CanvasView: MTKView {
         #else
         // The move tool also takes a finger, or a mouse or trackpad click
         // (an indirect pointer, as the app supports indirect input).
-        return t.type == .pencil || (moveMode && (t.type == .direct || t.type == .indirectPointer))
+        return t.type == .pencil || ((moveMode || cutMode) && (t.type == .direct || t.type == .indirectPointer))
         #endif
     }
 
@@ -113,6 +159,11 @@ final class CanvasView: MTKView {
             moveStart = t.location(in: self)
             return
         }
+        if cutMode {
+            lasso = []
+            addLassoPoint(t.location(in: self))
+            return
+        }
         strokeStarted = false
         heldSamples.removeAll()
         let all = event?.coalescedTouches(for: t) ?? [t]
@@ -129,6 +180,10 @@ final class CanvasView: MTKView {
                 renderer?.beginMove()
             }
             renderer?.updateMove(viewTranslation: shift, scale: contentScaleFactor)
+            return
+        }
+        if lasso != nil {
+            for touch in event?.coalescedTouches(for: t) ?? [t] { addLassoPoint(touch.location(in: self)) }
             return
         }
         // Apple Pencil reports at 240 Hz; UIKit batches the extra samples
@@ -149,6 +204,20 @@ final class CanvasView: MTKView {
             activeTouch = nil
             return
         }
+        if lasso != nil {
+            addLassoPoint(t.location(in: self))
+            activeTouch = nil
+            let pts = lasso ?? []
+            let xs = pts.map(\.x), ys = pts.map(\.y)
+            // A tap or a line encloses nothing.
+            if pts.count >= 3, let x0 = xs.min(), let x1 = xs.max(), let y0 = ys.min(), let y1 = ys.max(),
+               x1 - x0 >= 4, y1 - y0 >= 4 {
+                onCut?(pts)
+            } else {
+                clearLasso()
+            }
+            return
+        }
         let all = event?.coalescedTouches(for: t) ?? [t]
         for touch in all.dropLast() { feed(touch) }
         let last = sample(t)
@@ -166,9 +235,230 @@ final class CanvasView: MTKView {
             activeTouch = nil
             return
         }
+        if lasso != nil {
+            clearLasso()
+            activeTouch = nil
+            return
+        }
         if strokeStarted { renderer?.strokeEnded(nil) }
         heldSamples.removeAll()
         strokeStarted = false
         activeTouch = nil
+    }
+}
+
+/// The frame around a piece being placed (marks cut out with the scissors,
+/// or a pasted image), over the canvas view. Drag inside it to move it,
+/// drag a corner to scale it, drag the knob above it to turn it, or pinch
+/// and twist with two fingers. A tap outside it, or Place, puts it down;
+/// Cancel drops it (cut marks go back where they were).
+final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
+    weak var renderer: Renderer?
+    var onPlace: (() -> Void)?
+    var onCancel: (() -> Void)?
+
+    private let frameLayer = CAShapeLayer()
+    private let frameShade = CAShapeLayer()
+    private let handleLayer = CAShapeLayer()
+    private var corners: [CGPoint] = []
+    private var knob: CGPoint?
+    private enum Grab { case move, scale, turn }
+    private var grab: Grab?
+    private var grabStart = CGPoint.zero
+    private var startPose: Renderer.PiecePose?
+    private var twoFingerStart: (pose: Renderer.PiecePose, centroid: CGPoint)?
+    private let pinch = UIPinchGestureRecognizer()
+    private let twist = UIRotationGestureRecognizer()
+    private static let knobDistance: CGFloat = 32
+    private static let grabRadius: CGFloat = 28
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        frameShade.strokeColor = UIColor(white: 0, alpha: 0.45).cgColor
+        frameShade.fillColor = nil
+        frameShade.lineWidth = 3
+        frameLayer.strokeColor = UIColor.white.cgColor
+        frameLayer.fillColor = nil
+        frameLayer.lineWidth = 1.5
+        handleLayer.fillColor = UIColor.white.cgColor
+        handleLayer.strokeColor = UIColor.tintColor.cgColor
+        handleLayer.lineWidth = 2
+        for l in [frameShade, frameLayer, handleLayer] { layer.addSublayer(l) }
+
+        let drag = UIPanGestureRecognizer(target: self, action: #selector(dragged(_:)))
+        drag.maximumNumberOfTouches = 1
+        pinch.addTarget(self, action: #selector(twoFingers(_:)))
+        twist.addTarget(self, action: #selector(twoFingers(_:)))
+        let tap = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
+        let touchTypes = [UITouch.TouchType.direct, .pencil, .indirectPointer].map { NSNumber(value: $0.rawValue) }
+        for g in [drag, pinch, twist, tap] as [UIGestureRecognizer] {
+            g.delegate = self
+            g.allowedTouchTypes = touchTypes
+            addGestureRecognizer(g)
+        }
+
+        var cancel = UIButton.Configuration.gray()
+        cancel.title = "Cancel"
+        cancel.cornerStyle = .capsule
+        let cancelButton = UIButton(configuration: cancel)
+        cancelButton.addAction(UIAction { [weak self] _ in self?.onCancel?() }, for: .touchUpInside)
+        var place = UIButton.Configuration.filled()
+        place.title = "Place"
+        place.cornerStyle = .capsule
+        let placeButton = UIButton(configuration: place)
+        placeButton.addAction(UIAction { [weak self] _ in self?.onPlace?() }, for: .touchUpInside)
+        let bar = UIStackView(arrangedSubviews: [cancelButton, placeButton])
+        bar.axis = .horizontal
+        bar.spacing = 12
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(bar)
+        NSLayoutConstraint.activate([
+            bar.centerXAnchor.constraint(equalTo: centerXAnchor),
+            bar.bottomAnchor.constraint(equalTo: safeAreaLayoutGuide.bottomAnchor, constant: -24),
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not used")
+    }
+
+    private var viewScale: CGFloat { (superview ?? self).contentScaleFactor }
+
+    // Touches stop here: none reach the canvas view to draw or cut.
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {}
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {}
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {}
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {}
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        refresh()
+    }
+
+    /// Redraws the frame where the piece now sits.
+    func refresh() {
+        corners = renderer?.pieceCorners(scale: viewScale) ?? []
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        guard corners.count == 4 else {
+            knob = nil
+            frameLayer.path = nil
+            frameShade.path = nil
+            handleLayer.path = nil
+            return
+        }
+        // The knob stands off the middle of the top edge, away from the centre.
+        let mid = CGPoint(x: (corners[0].x + corners[1].x) / 2, y: (corners[0].y + corners[1].y) / 2)
+        let c = center(of: corners)
+        var n = CGPoint(x: mid.x - c.x, y: mid.y - c.y)
+        let len = hypot(n.x, n.y)
+        n = len > 0.01 ? CGPoint(x: n.x / len, y: n.y / len) : CGPoint(x: 0, y: -1)
+        let k = CGPoint(x: mid.x + n.x * Self.knobDistance, y: mid.y + n.y * Self.knobDistance)
+        knob = k
+        let outline = CGMutablePath()
+        outline.addLines(between: corners)
+        outline.closeSubpath()
+        outline.move(to: mid)
+        outline.addLine(to: k)
+        frameLayer.path = outline
+        frameShade.path = outline
+        let handles = CGMutablePath()
+        for p in corners { handles.addEllipse(in: CGRect(x: p.x - 6, y: p.y - 6, width: 12, height: 12)) }
+        handles.addEllipse(in: CGRect(x: k.x - 7, y: k.y - 7, width: 14, height: 14))
+        handleLayer.path = handles
+    }
+
+    private func center(of pts: [CGPoint]) -> CGPoint {
+        CGPoint(x: pts.map(\.x).reduce(0, +) / CGFloat(pts.count), y: pts.map(\.y).reduce(0, +) / CGFloat(pts.count))
+    }
+
+    private func isInside(_ p: CGPoint) -> Bool {
+        guard corners.count == 4 else { return false }
+        let path = CGMutablePath()
+        path.addLines(between: corners)
+        path.closeSubpath()
+        return path.contains(p)
+    }
+
+    private func grabKind(at p: CGPoint) -> Grab? {
+        if let k = knob, hypot(p.x - k.x, p.y - k.y) <= Self.grabRadius { return .turn }
+        if corners.contains(where: { hypot(p.x - $0.x, p.y - $0.y) <= Self.grabRadius }) { return .scale }
+        return isInside(p) ? .move : nil
+    }
+
+    private func canvasPoint(_ p: CGPoint) -> SIMD2<Float> {
+        renderer?.canvasPoint(fromViewPoint: p, scale: viewScale) ?? SIMD2<Float>(0, 0)
+    }
+
+    @objc private func dragged(_ g: UIPanGestureRecognizer) {
+        guard let r = renderer else { return }
+        let p = g.location(in: self)
+        switch g.state {
+        case .began:
+            // Where the touch went down, not where the drag was recognised.
+            let t = g.translation(in: self)
+            grabStart = CGPoint(x: p.x - t.x, y: p.y - t.y)
+            grab = grabKind(at: grabStart)
+            startPose = r.piecePose
+        case .changed:
+            guard let kind = grab, let start = startPose else { return }
+            var pose = start
+            let c = r.viewPoint(fromCanvasPoint: start.center, scale: viewScale)
+            switch kind {
+            case .move:
+                pose.center = start.center + canvasPoint(p) - canvasPoint(grabStart)
+            case .scale:
+                let d0 = max(hypot(grabStart.x - c.x, grabStart.y - c.y), 1)
+                pose.scale = start.scale * Float(hypot(p.x - c.x, p.y - c.y) / d0)
+            case .turn:
+                let a0 = atan2(grabStart.y - c.y, grabStart.x - c.x), a1 = atan2(p.y - c.y, p.x - c.x)
+                pose.rotation = start.rotation + Float(a1 - a0)
+            }
+            r.setPiecePose(pose)
+            refresh()
+        default:
+            grab = nil
+            startPose = nil
+        }
+    }
+
+    @objc private func twoFingers(_ g: UIGestureRecognizer) {
+        guard let r = renderer else { return }
+        let active: (UIGestureRecognizer) -> Bool = { $0.state == .began || $0.state == .changed }
+        guard active(pinch) || active(twist) else {
+            twoFingerStart = nil
+            return
+        }
+        let centroid = g.location(in: self)
+        if twoFingerStart == nil, let pose = r.piecePose {
+            twoFingerStart = (pose, centroid)
+            // Each gesture counts from here.
+            pinch.scale = 1
+            twist.rotation = 0
+        }
+        guard let start = twoFingerStart else { return }
+        var pose = start.pose
+        pose.scale = start.pose.scale * Float(pinch.scale)
+        pose.rotation = start.pose.rotation + Float(twist.rotation)
+        pose.center = start.pose.center + canvasPoint(centroid) - canvasPoint(start.centroid)
+        r.setPiecePose(pose)
+        refresh()
+    }
+
+    @objc private func tapped(_ g: UITapGestureRecognizer) {
+        let p = g.location(in: self)
+        if grabKind(at: p) == nil { onPlace?() }
+    }
+
+    func gestureRecognizer(_ g: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        (g === pinch && other === twist) || (g === twist && other === pinch)
+    }
+
+    func gestureRecognizer(_ g: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        // The buttons take their own taps.
+        !(touch.view is UIControl) && !(touch.view?.superview is UIControl)
     }
 }

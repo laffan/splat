@@ -82,6 +82,19 @@ struct Engine {
     // The move preview (f_display while dragging), as sRGB RGB bytes: the
     // marks composited on white slide by (dx, dy) over the paper alone.
     void movePreview(int dx, int dy, std::vector<uint8_t>& rgb) const;
+    // The scissors and pasted images (Renderer: lift, place). A piece
+    // (splat::Piece layers, "zero is empty") and how it maps to the canvas.
+    struct PieceTex { Tex4 base, surf, stain, lead; SplatPieceUniforms P{}; };
+    // k_liftPiece over the box at (x0, y0) of mask's size: Dry first, as
+    // the renderer does. Returns the lifted pixels that hold marks.
+    int liftPiece(const Tex4& mask, int x0, int y0, PieceTex& piece);
+    // k_pieceFromImage: rgba is sRGB with premultiplied alpha.
+    void pieceFromImage(const Tex4& rgba, PieceTex& piece) const;
+    // Sets piece.P so the piece's centre lands at `center` (canvas pixels),
+    // `scale` canvas pixels per piece pixel, turned by `rotation` radians.
+    static void pieceMapping(PieceTex& piece, float2 center, float scale, float rotation);
+    // k_placePiece over the whole canvas.
+    void placePiece(const PieceTex& piece);
 
     // Ink passes over explicit tiles (tileDt must be set for them).
     void inkFine(const std::vector<int>& tiles, std::vector<uint8_t>& flags);

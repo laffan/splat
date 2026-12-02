@@ -37,7 +37,7 @@ namespace metal {
 
 enum class access { read, write, read_write, sample };
 enum class filter { nearest, linear };
-enum class address { clamp_to_edge, repeat };
+enum class address { clamp_to_edge, clamp_to_zero, repeat };
 struct sampler { constexpr sampler(filter, address) {} };
 
 template <typename T, access A = access::sample> struct texture2d;
@@ -54,6 +54,7 @@ enum memory_order { memory_order_relaxed };
 void atomic_store_explicit(atomic_uint* a, uint v, memory_order o);
 uint atomic_load_explicit(atomic_uint* a, memory_order o);
 uint atomic_fetch_or_explicit(atomic_uint* a, uint v, memory_order o);
+uint atomic_fetch_add_explicit(atomic_uint* a, uint v, memory_order o);
 enum class mem_flags { mem_none, mem_threadgroup, mem_device };
 void threadgroup_barrier(mem_flags f);
 

@@ -12,6 +12,7 @@ import Metal
 import MetalKit
 import QuartzCore
 import os
+import ImageIO
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -195,7 +196,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
     }
     /// No stroke, redraw or command under way (ink may still be drying).
-    var isQuiet: Bool { replay == nil && edits.isEmpty && !strokes.isActive && !strokes.hasPendingDabs }
+    var isQuiet: Bool {
+        replay == nil && edits.isEmpty && !strokes.isActive && !strokes.hasPendingDabs && piece == nil
+    }
     /// Ink or damp paper is still being simulated.
     var isWet: Bool { inkTiles?.isActive ?? false }
     /// Redraw progress 0...1, then nil when it has finished (main thread).
@@ -333,6 +336,11 @@ final class Renderer: NSObject, MTKViewDelegate {
         case moveBegin
         case move(SIMD2<Int>)
         case moveCancel
+        // Pieces (the scissors, pasted images): see Piece.
+        case lift(Piece, completion: ((Bool) -> Void)?)
+        case pieceImage(Piece, image: MTLTexture)
+        case place(Piece)
+        case pieceAbort(Piece)
     }
     private var edits: [Edit] = [.surface(.flat), .clear]
     private var needsFullComposite = true
@@ -423,7 +431,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         let names = ["k_paperInit", "k_canvasClear", "k_coarsePaper", "k_coarseClear", "k_pencil", "k_inkDeposit",
                      "k_inkFine", "k_inkCopy", "k_inkCoarse", "k_coarseCopy", "k_oilBrushLoad",
-                     "k_oilBrush", "k_oilCanvas", "k_solvent", "k_dryAll", "k_composite", "k_shiftLayer"]
+                     "k_oilBrush", "k_oilCanvas", "k_solvent", "k_dryAll", "k_composite", "k_shiftLayer",
+                     "k_liftPiece", "k_pieceFromImage", "k_placePiece"]
         for n in names {
             guard let f = lib.makeFunction(name: n) else {
                 throw NSError(domain: "Splat", code: 2,
@@ -554,6 +563,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     func clear() {
         guard replay == nil else { return }
         if strokes.isActive { strokeEnded(nil) }
+        cancelPiece()
         document.clear()
         documentEpoch = CACurrentMediaTime()
         enqueue(.clear)
@@ -584,7 +594,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
 
     func dryAll() {
-        guard replay == nil else { return }
+        guard replay == nil, piece == nil else { return }
         if strokes.isActive { strokeEnded(nil) }
         document.recordDry(time: documentTime(CACurrentMediaTime()))
         enqueue(.dry)
@@ -614,7 +624,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// A drag with the move tool starts: the marks slide over the paper in
     /// the view until it ends.
     func beginMove() {
-        guard replay == nil, canvasWidth > 0, moveShift == nil else { return }
+        guard replay == nil, canvasWidth > 0, moveShift == nil, piece == nil else { return }
         if strokes.isActive { strokeEnded(nil) }
         moveShift = SIMD2<Float>(0, 0)
         edits.append(.moveBegin)
@@ -657,8 +667,344 @@ final class Renderer: NSObject, MTKViewDelegate {
         needsPresent = true
     }
 
+    // MARK: - Pieces (the scissors, pasted images)
+
+    /// Where a floating piece sits: its centre in canvas pixels, canvas
+    /// pixels per piece pixel, and its turn in radians (clockwise on screen).
+    struct PiecePose: Equatable {
+        var center: SIMD2<Float>
+        var scale: Float
+        var rotation: Float
+    }
+
+    /// Marks cut out with the scissors, or a pasted image, floating over
+    /// the canvas while they are moved, turned and scaled. The canvas does
+    /// not change until the piece is placed (a lift has already taken its
+    /// marks off the canvas; Cancel puts them back).
+    final class Piece {
+        enum Source {
+            case lift(outline: [SIMD2<Float>])   // canvas pixels
+            case image(PlacedImage)
+        }
+        let source: Source
+        let base: MTLTexture
+        let surf: MTLTexture?, stain: MTLTexture?, lead: MTLTexture?   // nil for an image
+        let mask: MTLTexture?                  // a lift's outline, antialiased
+        let size: SIMD2<Float>                 // piece pixels
+        let origin: SIMD2<Int>                 // a lift: canvas pixel of piece pixel (0, 0)
+        let start: PiecePose
+        var pose: PiecePose
+        /// Shown and movable (a lift: once it turned out to hold marks).
+        var ready = false
+        // Set on the render side when the piece is lifted.
+        var soluble = false
+        var evictedUndo = false
+        var unsaved = false
+
+        var isImage: Bool { if case .image = source { return true } else { return false } }
+
+        init(source: Source, base: MTLTexture, surf: MTLTexture?, stain: MTLTexture?, lead: MTLTexture?,
+             mask: MTLTexture?, size: SIMD2<Float>, origin: SIMD2<Int>, pose: PiecePose) {
+            self.source = source
+            self.base = base
+            self.surf = surf
+            self.stain = stain
+            self.lead = lead
+            self.mask = mask
+            self.size = size
+            self.origin = origin
+            self.start = pose
+            self.pose = pose
+        }
+    }
+
+    private var piece: Piece?
+    // A 1 x 1 piece pixel of nothing: stands in for an image's missing layers.
+    private var emptyPiece: MTLTexture?
+
+    /// A piece floats over the canvas, waiting to be placed.
+    var isPlacing: Bool { piece != nil }
+    /// The floating piece was placed or dropped, by the UI or because the
+    /// canvas changed under it (another document, Clear). Main thread.
+    var onPieceDone: (() -> Void)?
+    /// The floating piece is ready to be moved (a lift found marks).
+    var pieceIsReady: Bool { piece?.ready ?? false }
+
+    /// Cuts out the marks inside a closed outline drawn on the view (view
+    /// points) and floats them. Everything wet dries first. `completion`
+    /// runs on the main queue: false if the outline held no marks (the
+    /// canvas is left as it was, wet paint and all).
+    func beginLift(viewOutline: [CGPoint], scale: CGFloat, completion: @escaping (Bool) -> Void) {
+        guard replay == nil, canvasWidth > 0, piece == nil, moveShift == nil, viewOutline.count >= 3 else {
+            completion(false)
+            return
+        }
+        if strokes.isActive { strokeEnded(nil) }
+        let outline = viewOutline.map { canvasPoint(fromViewPoint: $0, scale: scale) }
+        guard let p = makeLiftPiece(outline: outline) else { completion(false); return }
+        piece = p
+        edits.append(.lift(p, completion: { [weak self, weak p] found in
+            guard let self = self, let p = p, self.piece === p else { completion(false); return }
+            if found {
+                p.ready = true
+            } else {
+                self.piece = nil
+                self.edits.append(.pieceAbort(p))
+            }
+            self.needsPresent = true
+            completion(found)
+        }))
+    }
+
+    /// Floats a pasted or dropped image over the view, fitted inside it:
+    /// centred on `viewPoint` (view points) when given, else on the middle
+    /// of what shows of the canvas. False if it cannot be used.
+    @discardableResult
+    func beginImage(_ image: CGImage, atViewPoint viewPoint: CGPoint? = nil, scale: CGFloat = 1) -> Bool {
+        guard replay == nil, canvasWidth > 0, piece == nil, moveShift == nil else { return false }
+        if strokes.isActive { strokeEnded(nil) }
+        guard let placed = Renderer.placedImage(image, maxSide: min(4096, maxTextureSide,
+                                                                    2 * max(canvasWidth, canvasHeight))),
+              let made = makeImagePiece(placed) else { return false }
+        let p = made.piece
+        // The visible part of the canvas, in canvas pixels.
+        let m = displayMapping()
+        let area = fitArea()
+        let lo = pointwiseMax((area.origin - m.offset) / m.scale, SIMD2<Float>(0, 0))
+        let hi = pointwiseMin((area.origin + area.size - m.offset) / m.scale,
+                          SIMD2<Float>(Float(canvasWidth), Float(canvasHeight)))
+        let seen = pointwiseMax(hi - lo, SIMD2<Float>(1, 1))
+        let fit = min(seen.x / p.size.x, seen.y / p.size.y) * 0.7
+        let center = viewPoint.map { canvasPoint(fromViewPoint: $0, scale: scale) } ?? (lo + hi) * 0.5
+        p.pose = PiecePose(center: center, scale: min(fit, 1), rotation: 0)
+        p.pose = clampedPose(p.pose, for: p)
+        p.ready = true
+        piece = p
+        edits.append(.pieceImage(p, image: made.texture))
+        needsPresent = true
+        return true
+    }
+
+    /// Where the floating piece sits (nil when none floats).
+    var piecePose: PiecePose? { piece?.pose }
+
+    /// Moves, turns or scales the floating piece. Its centre stays on the
+    /// canvas, and it stays between a few pixels and a few canvases across.
+    func setPiecePose(_ pose: PiecePose) {
+        guard let p = piece, p.ready else { return }
+        p.pose = clampedPose(pose, for: p)
+        needsPresent = true
+    }
+
+    /// The floating piece's corners in view points, clockwise from its top
+    /// left (as it was before turning).
+    func pieceCorners(scale: CGFloat) -> [CGPoint]? {
+        guard let p = piece, p.ready else { return nil }
+        return Renderer.corners(of: p).map { viewPoint(fromCanvasPoint: $0, scale: scale) }
+    }
+
+    /// Places the floating piece where it sits, as one step Undo takes back.
+    func commitPiece() {
+        guard let p = piece else { return }
+        guard p.ready else { cancelPiece(); return }
+        if case .lift = p.source, p.pose == p.start { cancelPiece(); return }
+        piece = nil
+        let time = documentTime(CACurrentMediaTime())
+        let k = document.scale
+        switch p.source {
+        case .lift(let outline):
+            document.recordLift(outline: outline.map { $0 / k },
+                                to: Placement(center: p.pose.center / k, scale: p.pose.scale, rotation: p.pose.rotation),
+                                time: time)
+        case .image(let image):
+            document.recordImage(image, at: Placement(center: p.pose.center / k, scale: p.pose.scale / k,
+                                                      rotation: p.pose.rotation), time: time)
+        }
+        edits.append(.place(p))
+        needsPresent = true
+        onPieceDone?()
+    }
+
+    /// Drops the floating piece: lifted marks go back as they were, a
+    /// pasted image is not placed.
+    func cancelPiece() {
+        guard let p = piece else { return }
+        piece = nil
+        if case .lift = p.source { edits.append(.pieceAbort(p)) }
+        needsPresent = true
+        onPieceDone?()
+    }
+
+    private func clampedPose(_ pose: PiecePose, for p: Piece) -> PiecePose {
+        var out = pose
+        let side = max(p.size.x, p.size.y, 1)
+        let long = Float(max(canvasWidth, canvasHeight))
+        let lo = 16 / side, hi = max(4 * long / side, 1)
+        out.scale = min(max(pose.scale.isFinite ? pose.scale : 1, lo), hi)
+        out.center = pose.center.clamped(lowerBound: SIMD2<Float>(0, 0),
+                                         upperBound: SIMD2<Float>(Float(canvasWidth), Float(canvasHeight)))
+        if !out.rotation.isFinite { out.rotation = 0 }
+        return out
+    }
+
+    /// The piece's corners in canvas pixels, clockwise from its top left.
+    private static func corners(of p: Piece) -> [SIMD2<Float>] {
+        let c = cos(p.pose.rotation) * p.pose.scale, s = sin(p.pose.rotation) * p.pose.scale
+        let h = p.size * 0.5
+        return [SIMD2(-h.x, -h.y), SIMD2(h.x, -h.y), SIMD2(h.x, h.y), SIMD2(-h.x, h.y)].map { q in
+            p.pose.center + SIMD2(c * q.x - s * q.y, s * q.x + c * q.y)
+        }
+    }
+
+    /// The canvas pixels the placed piece can touch.
+    private func placedRect(_ p: Piece) -> PixelRect {
+        let pts = Renderer.corners(of: p)
+        let lo = pts.reduce(SIMD2<Float>(repeating: .infinity)) { pointwiseMin($0, $1) }
+        let hi = pts.reduce(SIMD2<Float>(repeating: -.infinity)) { pointwiseMax($0, $1) }
+        guard lo.x.isFinite, hi.x.isFinite, lo.y.isFinite, hi.y.isFinite else {
+            return PixelRect(x0: 0, y0: 0, x1: 0, y1: 0)
+        }
+        return PixelRect(x0: max(Int(lo.x.rounded(.down)) - 2, 0), y0: max(Int(lo.y.rounded(.down)) - 2, 0),
+                         x1: min(Int(hi.x.rounded(.up)) + 2, canvasWidth),
+                         y1: min(Int(hi.y.rounded(.up)) + 2, canvasHeight))
+    }
+
+    private func pieceUniforms(_ p: Piece) -> SplatPieceUniforms {
+        var P = SplatPieceUniforms()
+        let scale = max(p.pose.scale, 1e-4)
+        let c = cos(p.pose.rotation) / scale, s = sin(p.pose.rotation) / scale
+        P.center = p.pose.center
+        P.axisX = SIMD2<Float>(c, s)
+        P.axisY = SIMD2<Float>(-s, c)
+        P.size = p.size
+        P.origin = SIMD2<Int32>(Int32(p.origin.x), Int32(p.origin.y))
+        P.taps = Int32(min(4, max(1, Int((1 / scale - 0.01).rounded(.up)))))
+        P.image = p.isImage ? 1 : 0
+        return P
+    }
+
+    /// A texture filled from bytes on the CPU (read by kernels only).
+    private func uploadedTexture(_ format: MTLPixelFormat, _ w: Int, _ h: Int,
+                                 bytes: UnsafeRawPointer, bytesPerRow: Int) -> MTLTexture? {
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: w, height: h, mipmapped: false)
+        d.usage = [.shaderRead]
+        #if os(macOS)
+        d.storageMode = .managed
+        #else
+        d.storageMode = .shared
+        #endif
+        guard let t = device.makeTexture(descriptor: d) else { return nil }
+        t.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: bytes, bytesPerRow: bytesPerRow)
+        return t
+    }
+
+    private func ensureEmptyPiece() {
+        guard emptyPiece == nil else { return }
+        var zero = [UInt16](repeating: 0, count: 4)
+        emptyPiece = uploadedTexture(.rgba16Float, 1, 1, bytes: &zero, bytesPerRow: 8)
+    }
+
+    /// The piece an outline (canvas pixels) cuts out: its bounding box, a
+    /// pixel more each way, on the canvas, and the outline's coverage of
+    /// each of its pixels. The same outline always gives the same piece,
+    /// live and when redrawn.
+    private func makeLiftPiece(outline: [SIMD2<Float>]) -> Piece? {
+        guard canvasWidth > 0, outline.count >= 3, outline.allSatisfy({ $0.x.isFinite && $0.y.isFinite }) else {
+            return nil
+        }
+        let lo = outline.reduce(SIMD2<Float>(repeating: .infinity)) { pointwiseMin($0, $1) }
+        let hi = outline.reduce(SIMD2<Float>(repeating: -.infinity)) { pointwiseMax($0, $1) }
+        let x0 = max(Int(lo.x.rounded(.down)) - 1, 0), y0 = max(Int(lo.y.rounded(.down)) - 1, 0)
+        let x1 = min(Int(hi.x.rounded(.up)) + 1, canvasWidth), y1 = min(Int(hi.y.rounded(.up)) + 1, canvasHeight)
+        let w = x1 - x0, h = y1 - y0
+        guard w >= 2, h >= 2,
+              let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceGray(),
+                                  bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return nil }
+        // Rows top to bottom, as the canvas.
+        ctx.translateBy(x: 0, y: CGFloat(h))
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.translateBy(x: CGFloat(-x0), y: CGFloat(-y0))
+        ctx.setShouldAntialias(true)
+        ctx.setFillColor(gray: 1, alpha: 1)
+        ctx.move(to: CGPoint(x: CGFloat(outline[0].x), y: CGFloat(outline[0].y)))
+        for q in outline.dropFirst() { ctx.addLine(to: CGPoint(x: CGFloat(q.x), y: CGFloat(q.y))) }
+        ctx.closePath()
+        ctx.fillPath()
+        guard let data = ctx.data,
+              let mask = uploadedTexture(.r8Unorm, w, h, bytes: data, bytesPerRow: ctx.bytesPerRow) else { return nil }
+        ensureEmptyPiece()
+        let size = SIMD2<Float>(Float(w), Float(h))
+        return Piece(source: .lift(outline: outline),
+                     base: makeTexture(.rgba16Float, w, h), surf: makeTexture(.rgba16Float, w, h),
+                     stain: makeTexture(.rgba16Float, w, h), lead: makeTexture(.rgba16Float, w, h),
+                     mask: mask, size: size, origin: SIMD2<Int>(x0, y0),
+                     pose: PiecePose(center: SIMD2<Float>(Float(x0), Float(y0)) + size * 0.5, scale: 1, rotation: 0))
+    }
+
+    /// An image as a piece: its pixels (sRGB, premultiplied) to upload and
+    /// the base they become (k_pieceFromImage).
+    private func makeImagePiece(_ placed: PlacedImage) -> (piece: Piece, texture: MTLTexture)? {
+        guard let source = CGImageSourceCreateWithData(Data(placed.data) as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+              let rgba = Renderer.premultipliedPixels(image, width: placed.width, height: placed.height),
+              let texture = rgba.withUnsafeBytes({ b in
+                  uploadedTexture(.rgba8Unorm, placed.width, placed.height, bytes: b.baseAddress!,
+                                  bytesPerRow: placed.width * 4)
+              }) else { return nil }
+        ensureEmptyPiece()
+        let size = SIMD2<Float>(Float(placed.width), Float(placed.height))
+        let p = Piece(source: .image(placed), base: makeTexture(.rgba16Float, placed.width, placed.height),
+                      surf: nil, stain: nil, lead: nil, mask: nil, size: size, origin: SIMD2<Int>(0, 0),
+                      pose: PiecePose(center: size * 0.5, scale: 1, rotation: 0))
+        p.ready = true
+        return (p, texture)
+    }
+
+    /// RGBA bytes of an image drawn at width x height (sRGB, alpha
+    /// premultiplied, rows top to bottom).
+    private static func premultipliedPixels(_ image: CGImage, width: Int, height: Int) -> [UInt8]? {
+        guard width > 0, height > 0, let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        let drawn: Bool = bytes.withUnsafeMutableBytes { b in
+            guard let ctx = CGContext(data: b.baseAddress, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: width * 4, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+            ctx.interpolationQuality = .high
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        return drawn ? bytes : nil
+    }
+
+    /// A pasted image as the document keeps it: at most `maxSide` pixels
+    /// across, PNG where any of it is see-through and JPEG otherwise.
+    static func placedImage(_ image: CGImage, maxSide: Int) -> PlacedImage? {
+        let w0 = image.width, h0 = image.height
+        guard w0 > 0, h0 > 0, maxSide > 0 else { return nil }
+        let k = min(1, Double(maxSide) / Double(max(w0, h0)))
+        let w = max(1, Int((Double(w0) * k).rounded())), h = max(1, Int((Double(h0) * k).rounded()))
+        guard var rgba = premultipliedPixels(image, width: w, height: h),
+              let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        var clear = false
+        for i in stride(from: 3, to: rgba.count, by: 4) where rgba[i] < 255 { clear = true; break }
+        let made: CGImage? = rgba.withUnsafeMutableBytes { b in
+            CGContext(data: b.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: space,
+                      bitmapInfo: (clear ? CGImageAlphaInfo.premultipliedLast : .noneSkipLast).rawValue)?.makeImage()
+        }
+        guard let flat = made else { return nil }
+        let out = NSMutableData()
+        let type = (clear ? "public.png" : "public.jpeg") as CFString
+        guard let dest = CGImageDestinationCreateWithData(out as CFMutableData, type, 1, nil) else { return nil }
+        let options: CFDictionary? = clear ? nil :
+            [kCGImageDestinationLossyCompressionQuality as String: 0.92] as CFDictionary
+        CGImageDestinationAddImage(dest, flat, options)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return PlacedImage(data: [UInt8](out as Data), width: w, height: h)
+    }
+
     func undo() {
-        guard replay == nil else { return }
+        guard replay == nil, piece == nil else { return }
         if strokes.isActive { strokeEnded(nil) }
         document.undo()
         enqueue(.undo)
@@ -669,6 +1015,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// becomes the one new strokes are recorded into.
     func load(_ doc: StrokeDocument) {
         if strokes.isActive { strokeEnded(nil) }
+        commitPiece()
         if replay == nil { document.elapsed = documentTime(CACurrentMediaTime()) }
         replay = nil
         enqueue(.load(doc))
@@ -680,6 +1027,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     func open(_ doc: StrokeDocument, snapshot: CanvasSnapshot?) {
         guard let snap = snapshot, canRestore(snap, for: doc) else { load(doc); return }
         if strokes.isActive { strokeEnded(nil) }
+        commitPiece()
         if replay == nil { document.elapsed = documentTime(CACurrentMediaTime()) }
         replay = nil
         enqueue(.restore(doc, snap))
@@ -750,7 +1098,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     // MARK: - Input (main thread)
 
     func strokeBegan(_ s: StylusSample) {
-        guard replay == nil else { return }
+        guard replay == nil, piece == nil else { return }
         if strokes.isActive { strokeEnded(nil) }
         // The size slider is in screen pixels on the paper: on a magnified
         // (cropped) document the stroke is recorded correspondingly smaller.
@@ -994,6 +1342,21 @@ final class Renderer: NSObject, MTKViewDelegate {
                 let d = (offset * r.doc.scale).rounded(.toNearestOrAwayFromZero)
                 enqueue(.move(SIMD2<Int>(Int(d.x), Int(d.y))))
                 r.next += 1
+            case .image(let image, let at, _):
+                if let made = makeImagePiece(image) {
+                    made.piece.pose = PiecePose(center: at.center * r.doc.scale, scale: at.scale * r.doc.scale,
+                                                rotation: at.rotation)
+                    enqueue(.pieceImage(made.piece, image: made.texture))
+                    enqueue(.place(made.piece))
+                }
+                r.next += 1
+            case .lift(let outline, let to, _):
+                if let p = makeLiftPiece(outline: outline.map { $0 * r.doc.scale }) {
+                    p.pose = PiecePose(center: to.center * r.doc.scale, scale: to.scale, rotation: to.rotation)
+                    enqueue(.lift(p, completion: nil))
+                    enqueue(.place(p))
+                }
+                r.next += 1
             }
         }
     }
@@ -1190,6 +1553,16 @@ final class Renderer: NSObject, MTKViewDelegate {
                 // The moved canvas is composited below, before this refresh
                 // presents, so the preview gives way without a flash.
                 endMovePreview()
+            case .lift(let p, let completion):
+                metrics?.touchdowns.removeAll()
+                encodeLift(cb, compute: &compute, piece: p, completion: completion)
+            case .pieceImage(let p, let image):
+                encodePieceImage(encoder(), piece: p, image: image)
+            case .place(let p):
+                metrics?.touchdowns.removeAll()
+                encodePlace(cb, compute: &compute, piece: p)
+            case .pieceAbort(let p):
+                encodePieceAbort(cb, compute: &compute, piece: p, now: now)
             case .dry:
                 // Dry writes only possible wet oil/ink. Snapshot and bake the
                 // same domain; fibre moisture lives on the coarse grid.
@@ -1287,16 +1660,35 @@ final class Renderer: NSObject, MTKViewDelegate {
                let re = cb.makeRenderCommandEncoder(descriptor: rpd) {
                 let m = displayMapping()
                 let preview = moveShift.flatMap { s in movePaper.flatMap { p in moveMarks.map { (s, p, $0) } } }
-                var du = SplatDisplayUniforms(canvasSize: SIMD2<Float>(Float(canvasWidth), Float(canvasHeight)),
-                                              offset: m.offset, scale: m.scale,
-                                              moving: preview == nil ? 0 : 1,
-                                              shift: preview?.0 ?? SIMD2<Float>(0, 0),
-                                              fold: showsFold ? 1 : 0, radius: cornerRadius)
+                var du = SplatDisplayUniforms()
+                du.canvasSize = SIMD2<Float>(Float(canvasWidth), Float(canvasHeight))
+                du.offset = m.offset
+                du.scale = m.scale
+                du.moving = preview == nil ? 0 : 1
+                du.shift = preview?.0 ?? SIMD2<Float>(0, 0)
+                du.fold = showsFold ? 1 : 0
+                du.radius = cornerRadius
+                let floating = piece.flatMap { p in emptyPiece.map { (p, $0) } }
+                if let f = floating {
+                    let P = pieceUniforms(f.0)
+                    du.floating = 1
+                    du.pieceCenter = P.center
+                    du.pieceAxisX = P.axisX
+                    du.pieceAxisY = P.axisY
+                    du.pieceSize = P.size
+                }
                 re.setRenderPipelineState(pipe)
                 re.setFragmentBytes(&du, length: MemoryLayout<SplatDisplayUniforms>.stride, index: 0)
                 re.setFragmentTexture(display, index: 0)
                 re.setFragmentTexture(preview?.1 ?? display, index: 1)
                 re.setFragmentTexture(preview?.2 ?? display, index: 2)
+                // Textures 3 to 6 are read only while a piece floats; the
+                // empty piece stands in for an image's missing layers.
+                let empty = floating?.1 ?? display!
+                re.setFragmentTexture(floating?.0.base ?? empty, index: 3)
+                re.setFragmentTexture(floating?.0.surf ?? empty, index: 4)
+                re.setFragmentTexture(floating?.0.stain ?? empty, index: 5)
+                re.setFragmentTexture(floating?.0.lead ?? empty, index: 6)
                 re.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
                 re.endEncoding()
                 metrics?.presenting(drawable)
@@ -2032,6 +2424,129 @@ final class Renderer: NSObject, MTKViewDelegate {
         needsFullComposite = true
     }
 
+    // MARK: - Pieces
+
+    /// Dries everything wet (as Dry) and saves into the newest undo level
+    /// the blocks that changes and the blocks of `rect`.
+    private func encodeDryEverything(_ cb: MTLCommandBuffer, compute: inout MTLComputeCommandEncoder?,
+                                     saving rect: PixelRect) {
+        for t in inkTiles.candidates { oilTiles.insert(t) }
+        let wet = oilTiles.indices
+        markBlocks(for: wet)
+        if !rect.isEmpty { blockGrid.forEachTile(rect) { pendingBlocks.insert($0) } }
+        for b in pendingBlocks.indices { contentBlocks.insert(b) }
+        saveBlocks(cb: cb, compute: &compute)
+        if compute == nil { compute = cb.makeComputeCommandEncoder()! }
+        if !wet.isEmpty {
+            encodeDryAll(compute!, tiles: wet)
+            for t in wet { grid.addHalo(around: t, to: &dirty) }
+        }
+        encodeCoarseClear(compute!)
+        inkTiles.reset()
+        oilTiles.clear()
+    }
+
+    private func bindPiece(_ enc: MTLComputeCommandEncoder, _ p: Piece) {
+        var P = pieceUniforms(p)
+        enc.setBytes(&P, length: MemoryLayout<SplatPieceUniforms>.stride, index: Int(BUF_PIECE))
+        let empty = emptyPiece ?? p.base
+        enc.setTexture(p.base, index: Int(TEX_PIECE_BASE))
+        enc.setTexture(p.surf ?? empty, index: Int(TEX_PIECE_SURF))
+        enc.setTexture(p.stain ?? empty, index: Int(TEX_PIECE_STAIN))
+        enc.setTexture(p.lead ?? empty, index: Int(TEX_PIECE_LEAD))
+    }
+
+    private func bindPieceCanvas(_ enc: MTLComputeCommandEncoder) {
+        enc.setTexture(base, index: Int(TEX_BASE))
+        enc.setTexture(surf, index: Int(TEX_SURF))
+        enc.setTexture(stain, index: Int(TEX_STAIN))
+        enc.setTexture(lead, index: Int(TEX_LEAD))
+        enc.setTexture(soluble, index: Int(TEX_SOLUBLE))
+    }
+
+    /// The scissors: one undo level opens, everything dries, and the marks
+    /// inside the outline move from the canvas into the piece.
+    /// `completion` (when given) learns whether any marks were lifted.
+    private func encodeLift(_ cb: MTLCommandBuffer, compute: inout MTLComputeCommandEncoder?, piece p: Piece,
+                            completion: ((Bool) -> Void)?) {
+        guard let mask = p.mask, canvasWidth > 0 else {
+            if let completion = completion { DispatchQueue.main.async { completion(false) } }
+            return
+        }
+        let rect = PixelRect(x0: p.origin.x, y0: p.origin.y,
+                             x1: p.origin.x + Int(p.size.x), y1: p.origin.y + Int(p.size.y))
+        p.evictedUndo = undoStack.count >= maxUndo
+        openUndoLevel()
+        encodeDryEverything(cb, compute: &compute, saving: rect)
+        p.unsaved = undoStack.isEmpty
+        grid.forEachTile(rect) { if solubleTiles.contains($0) { p.soluble = true } }
+
+        let count = device.makeBuffer(length: 4, options: .storageModeShared)!
+        count.contents().storeBytes(of: UInt32(0), as: UInt32.self)
+        let enc = compute!
+        setUniforms(enc, uniforms())
+        bindPiece(enc, p)
+        enc.setBuffer(count, offset: 0, index: Int(BUF_COUNT))
+        enc.setTexture(mask, index: Int(TEX_PIECE_MASK))
+        bindPieceCanvas(enc)
+        dispatchRect(enc, "k_liftPiece", width: rect.width, height: rect.height)
+        grid.forEachTile(rect, margin: 1) { dirty.insert($0) }
+        if let completion = completion {
+            cb.addCompletedHandler { _ in
+                let n = count.contents().load(as: UInt32.self)
+                DispatchQueue.main.async { completion(n > 0) }
+            }
+        }
+    }
+
+    /// A pasted image's pixels become its piece.
+    private func encodePieceImage(_ enc: MTLComputeCommandEncoder, piece p: Piece, image: MTLTexture) {
+        var P = pieceUniforms(p)
+        enc.setBytes(&P, length: MemoryLayout<SplatPieceUniforms>.stride, index: Int(BUF_PIECE))
+        enc.setTexture(image, index: Int(TEX_PIECE_IMAGE))
+        enc.setTexture(p.base, index: Int(TEX_PIECE_BASE))
+        dispatchRect(enc, "k_pieceFromImage", width: Int(p.size.x), height: Int(p.size.y))
+    }
+
+    /// Lays the piece on the canvas where it sits. A lift adds to the undo
+    /// level its lifting opened; an image opens one (everything wet dries
+    /// first, as for a lift).
+    private func encodePlace(_ cb: MTLCommandBuffer, compute: inout MTLComputeCommandEncoder?, piece p: Piece) {
+        guard canvasWidth > 0 else { return }
+        if p.isImage { openUndoLevel() }
+        let rect = placedRect(p)
+        encodeDryEverything(cb, compute: &compute, saving: rect)
+        guard !rect.isEmpty else { return }
+        var tiles: [UInt32] = []
+        grid.forEachTile(rect) { tiles.append(grid.packed($0)) }
+        let enc = compute!
+        setUniforms(enc, uniforms())
+        bindPiece(enc, p)
+        bindPieceCanvas(enc)
+        upload(tiles, to: enc, index: Int(BUF_TILES))
+        dispatchTiles(enc, "k_placePiece", count: tiles.count)
+        if p.soluble { grid.forEachTile(rect) { solubleTiles.insert($0) } }
+        grid.forEachTile(rect, margin: 1) { dirty.insert($0) }
+    }
+
+    /// A lift taken back: its undo level is undone, which also brings back
+    /// the paint the lift dried. Without one (undo storage ran out), the
+    /// piece goes back where it came from.
+    private func encodePieceAbort(_ cb: MTLCommandBuffer, compute: inout MTLComputeCommandEncoder?, piece p: Piece,
+                                  now: Double) {
+        if p.unsaved || undoStack.isEmpty {
+            p.pose = p.start
+            encodePlace(cb, compute: &compute, piece: p)
+            return
+        }
+        compute?.endEncoding()
+        compute = nil
+        undoLast(cb, now: now)
+        // Opening the lift's level let go of the oldest; the document,
+        // which never recorded the lift, lets go of its oldest too.
+        if p.evictedUndo { document.dropOldestUndo() }
+    }
+
     // MARK: - Undo
 
     // Bytes per pixel and order match the private canvas textures above.
@@ -2156,7 +2671,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         let doc = document
         let id = doc.id
         func fail() { DispatchQueue.main.async { completion(id, nil) } }
-        guard canvasWidth > 0, replay == nil, !strokes.isActive, !strokes.hasPendingDabs, moveShift == nil else {
+        guard canvasWidth > 0, replay == nil, !strokes.isActive, !strokes.hasPendingDabs, moveShift == nil,
+              piece == nil else {
             fail(); return
         }
         // The blocks that may hold marks, wet paint or pencil.

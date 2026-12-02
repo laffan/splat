@@ -986,6 +986,134 @@ kernel void k_shiftLayer(constant SplatUniforms& U                [[buffer(BUF_U
 }
 
 // ---------------------------------------------------------------------------
+// Pieces (the scissors, pasted images). See splat::Piece.
+// ---------------------------------------------------------------------------
+
+// The scissors: the marks inside the drawn outline leave the canvas for
+// the piece; the canvas keeps what lies outside it. Counts the lifted
+// pixels that hold marks. Dispatched over the piece's pixels.
+kernel void k_liftPiece(constant SplatUniforms& U                   [[buffer(BUF_UNIFORMS)]],
+                        constant SplatPieceUniforms& P              [[buffer(BUF_PIECE)]],
+                        device atomic_uint* count                   [[buffer(BUF_COUNT)]],
+                        texture2d<float, access::read> mask          [[texture(TEX_PIECE_MASK)]],
+                        texture2d<float, access::read_write> base    [[texture(TEX_BASE)]],
+                        texture2d<float, access::read_write> surf    [[texture(TEX_SURF)]],
+                        texture2d<float, access::read_write> stain   [[texture(TEX_STAIN)]],
+                        texture2d<float, access::read_write> lead    [[texture(TEX_LEAD)]],
+                        texture2d<float, access::read_write> soluble [[texture(TEX_SOLUBLE)]],
+                        texture2d<float, access::write> pBase        [[texture(TEX_PIECE_BASE)]],
+                        texture2d<float, access::write> pSurf        [[texture(TEX_PIECE_SURF)]],
+                        texture2d<float, access::write> pStain       [[texture(TEX_PIECE_STAIN)]],
+                        texture2d<float, access::write> pLead        [[texture(TEX_PIECE_LEAD)]],
+                        uint2 gid [[thread_position_in_grid]])
+{
+    if (float(gid.x) >= P.size.x || float(gid.y) >= P.size.y) return;
+    int2 p = P.origin + splat::toI2(gid);
+    float m = insideCanvas(p, U) ? saturate(mask.read(gid).x) : 0.0f;
+    float4 zero = float4(0.0f);
+    if (m <= 0.0f) {
+        pBase.write(zero, gid);
+        pSurf.write(zero, gid);
+        pStain.write(zero, gid);
+        pLead.write(zero, gid);
+        return;
+    }
+    uint2 c = splat::toU2(p);
+    float4 b = base.read(c), sf = surf.read(c), st = stain.read(c), ld = lead.read(c);
+    float sol = soluble.read(c).x;
+    splat::Piece piece = splat::pieceLift(b, sf, st, ld, sol, m);
+    pBase.write(piece.base, gid);
+    pSurf.write(piece.surf, gid);
+    pStain.write(piece.stain, gid);
+    pLead.write(piece.lead, gid);
+    if (m > 0.5f && splat::pieceHides(piece) > 0.02f) atomic_fetch_add_explicit(count, 1u, memory_order_relaxed);
+    // What stays behind: the share outside the outline.
+    float k = 1.0f - m;
+    base.write(splat::f4(splat::lerp(b.xyz, float3(1.0f), m), b.w + (1.0f - b.w) * m), c);
+    surf.write(sf * k, c);
+    stain.write(st * k, c);
+    lead.write(ld * k, c);
+    soluble.write(splat::f4(sol * k, 0.0f, 0.0f, 0.0f), c);
+}
+
+// A pasted image becomes a piece's base. Over the image's pixels.
+kernel void k_pieceFromImage(constant SplatPieceUniforms& P        [[buffer(BUF_PIECE)]],
+                             texture2d<float, access::read> image   [[texture(TEX_PIECE_IMAGE)]],
+                             texture2d<float, access::write> pBase  [[texture(TEX_PIECE_BASE)]],
+                             uint2 gid [[thread_position_in_grid]])
+{
+    if (float(gid.x) >= P.size.x || float(gid.y) >= P.size.y) return;
+    pBase.write(splat::pieceImageBase(image.read(gid)), gid);
+}
+
+// The piece at canvas pixel p: n x n bilinear taps over the pixel when
+// the piece is shrunk (so it does not alias). Zero past its edges.
+static inline splat::Piece samplePiece(float2 cp, constant SplatPieceUniforms& P,
+                                       texture2d<float, access::sample> pBase,
+                                       texture2d<float, access::sample> pSurf,
+                                       texture2d<float, access::sample> pStain,
+                                       texture2d<float, access::sample> pLead)
+{
+    constexpr sampler s(filter::linear, address::clamp_to_zero);
+    int n = clamp(P.taps, 1, 4);
+    splat::Piece acc;
+    acc.base = float4(0.0f); acc.surf = float4(0.0f); acc.stain = float4(0.0f); acc.lead = float4(0.0f);
+    for (int j = 0; j < n; ++j) {
+        for (int i = 0; i < n; ++i) {
+            float2 o = (splat::f2(float(i), float(j)) + 0.5f) / float(n) - 0.5f;
+            float2 d = cp + o - P.center;
+            float2 q = splat::f2(dot(P.axisX, d), dot(P.axisY, d)) + P.size * 0.5f;
+            float2 uv = q / P.size;
+            acc.base += pBase.sample(s, uv);
+            if (P.image == 0) {
+                acc.surf += pSurf.sample(s, uv);
+                acc.stain += pStain.sample(s, uv);
+                acc.lead += pLead.sample(s, uv);
+            }
+        }
+    }
+    float k = 1.0f / float(n * n);
+    acc.base *= k; acc.surf *= k; acc.stain *= k; acc.lead *= k;
+    return acc;
+}
+
+// Places the piece where it has been moved, turned and scaled to. Over
+// the tiles it covers.
+kernel void k_placePiece(constant SplatUniforms& U                   [[buffer(BUF_UNIFORMS)]],
+                         constant SplatPieceUniforms& P              [[buffer(BUF_PIECE)]],
+                         device const uint* tiles                    [[buffer(BUF_TILES)]],
+                         texture2d<float, access::sample> pBase      [[texture(TEX_PIECE_BASE)]],
+                         texture2d<float, access::sample> pSurf      [[texture(TEX_PIECE_SURF)]],
+                         texture2d<float, access::sample> pStain     [[texture(TEX_PIECE_STAIN)]],
+                         texture2d<float, access::sample> pLead      [[texture(TEX_PIECE_LEAD)]],
+                         texture2d<float, access::read_write> base    [[texture(TEX_BASE)]],
+                         texture2d<float, access::read_write> surf    [[texture(TEX_SURF)]],
+                         texture2d<float, access::read_write> stain   [[texture(TEX_STAIN)]],
+                         texture2d<float, access::read_write> lead    [[texture(TEX_LEAD)]],
+                         texture2d<float, access::read_write> soluble [[texture(TEX_SOLUBLE)]],
+                         uint2 tg [[threadgroup_position_in_grid]],
+                         uint2 tid [[thread_position_in_threadgroup]])
+{
+    int2 p = tilePixel(tiles[tg.x], tid);
+    if (!insideCanvas(p, U)) return;
+    splat::Piece piece = samplePiece(splat::toF2(p) + 0.5f, P, pBase, pSurf, pStain, pLead);
+    if (splat::pieceIsEmpty(piece)) return;
+    uint2 c = splat::toU2(p);
+    splat::PieceCanvas cv;
+    cv.base = base.read(c);
+    cv.surf = surf.read(c);
+    cv.stain = stain.read(c);
+    cv.lead = lead.read(c);
+    cv.soluble = soluble.read(c).x;
+    splat::PieceCanvas o = splat::piecePlace(cv, piece);
+    base.write(o.base, c);
+    surf.write(o.surf, c);
+    stain.write(o.stain, c);
+    lead.write(o.lead, c);
+    soluble.write(splat::f4(o.soluble, 0.0f, 0.0f, 0.0f), c);
+}
+
+// ---------------------------------------------------------------------------
 // Composite + lighting into the display texture, over a tile list.
 // ---------------------------------------------------------------------------
 static inline float2 heights(float4 pa, float4 sf, float4 ol, float4 wet, constant SplatUniforms& U)
@@ -1116,7 +1244,11 @@ fragment float4 f_display(DisplayVertexOut in                     [[stage_in]],
                           constant SplatDisplayUniforms& D        [[buffer(0)]],
                           texture2d<float, access::sample> image  [[texture(0)]],
                           texture2d<float, access::sample> paperOnly [[texture(1)]],
-                          texture2d<float, access::sample> marks  [[texture(2)]])
+                          texture2d<float, access::sample> marks  [[texture(2)]],
+                          texture2d<float, access::sample> pBase  [[texture(3)]],
+                          texture2d<float, access::sample> pSurf  [[texture(4)]],
+                          texture2d<float, access::sample> pStain [[texture(5)]],
+                          texture2d<float, access::sample> pLead  [[texture(6)]])
 {
     const float4 gutter = splat::f4(0.17f, 0.17f, 0.18f, 1.0f);
     float2 cp = (in.position.xy - D.offset) / D.scale;
@@ -1140,6 +1272,27 @@ fragment float4 f_display(DisplayVertexOut in                     [[stage_in]],
         if (q.x >= 0.0f && q.y >= 0.0f && q.x < D.canvasSize.x && q.y < D.canvasSize.y) {
             float4 m = displayTap(marks, q, D.canvasSize, footprint, n);
             c = splat::f4(splat::lerp(c.xyz * m.xyz, m.xyz, saturate(m.w)), 1.0f);
+        }
+    }
+    if (D.floating > 0.5f) {
+        // A piece floating over the canvas (being placed): folded as it
+        // will be where it lands on other marks, over what is shown here.
+        constexpr sampler s(filter::linear, address::clamp_to_zero);
+        float2 d = cp - D.pieceCenter;
+        float2 q = splat::f2(dot(D.pieceAxisX, d), dot(D.pieceAxisY, d)) + D.pieceSize * 0.5f;
+        if (q.x > -2.0f && q.y > -2.0f && q.x < D.pieceSize.x + 2.0f && q.y < D.pieceSize.y + 2.0f) {
+            float2 uv = q / D.pieceSize;
+            splat::Piece piece;
+            piece.base = pBase.sample(s, uv);
+            piece.surf = pSurf.sample(s, uv);
+            piece.stain = pStain.sample(s, uv);
+            piece.lead = pLead.sample(s, uv);
+            if (!splat::pieceIsEmpty(piece)) {
+                float4 look = splat::pieceLook(piece);
+                float3 under = splat::srgbToLinear(c.xyz);
+                float3 out = max(look.xyz + under * look.w, float3(0.0f));
+                c = splat::f4(splat::linearToSrgb(out), c.w);
+            }
         }
     }
     if (D.fold > 0.5f) {

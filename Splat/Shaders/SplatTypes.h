@@ -70,12 +70,22 @@
 #define TEX_SOLUBLE     19  // r = share of the pencil laid here that water can dissolve (water-soluble leads)
 #define TEX_SHIFT_SRC   20  // k_shiftLayer: a copy of one layer as it was before the move
 #define TEX_SHIFT_DST   21  // k_shiftLayer: that layer, moved
+// A piece floating over the canvas (lifted with the scissors, or a pasted
+// image) before it is placed. Piece pixels, "zero is empty":
+#define TEX_PIECE_BASE  22  // rgb = paint on black (base rgb - base a), a = how much it hides the paper
+#define TEX_PIECE_SURF  23  // as TEX_SURF
+#define TEX_PIECE_STAIN 24  // as TEX_STAIN
+#define TEX_PIECE_LEAD  25  // rgb = as TEX_LEAD, a = as TEX_SOLUBLE
+#define TEX_PIECE_MASK  26  // k_liftPiece: r = inside the drawn outline (antialiased)
+#define TEX_PIECE_IMAGE 27  // k_pieceFromImage: the image, sRGB, premultiplied alpha
 
 #define BUF_UNIFORMS    0
 #define BUF_DABS        1
 #define BUF_TILES       2   // tile xy packed in a uint; dab kernels pair xy with a dab bit mask
 #define BUF_WET_FLAGS   3   // one byte per dispatched tile (see SPLAT_TILE_*)
 #define BUF_TILE_DT     4   // float per canvas tile: seconds advanced this pass, 0 = not simulated
+#define BUF_PIECE       5   // SplatPieceUniforms
+#define BUF_COUNT       6   // k_liftPiece: atomic count of lifted pixels that hold marks
 
 // Per-tile feedback from the ink passes.
 #define SPLAT_TILE_WET      1   // surface water remains
@@ -192,7 +202,30 @@ typedef struct {
     simd_float2 shift;       // canvas pixels the marks are dragged by (while moving)
     float fold;              // 1 to draw a notebook page's fold down the middle
     float radius;            // drawable pixels of rounding at the canvas corners (0: square)
-} SplatDisplayUniforms;      // 40 bytes
+    float floating;          // 1 while a piece floats over the canvas (textures 3 to 6 bound)
+    float padD;
+    // Canvas pixel -> piece pixel while floating: (dot(axisX, p - center),
+    // dot(axisY, p - center)) + size / 2.
+    simd_float2 pieceCenter;
+    simd_float2 pieceAxisX;
+    simd_float2 pieceAxisY;
+    simd_float2 pieceSize;
+} SplatDisplayUniforms;      // 80 bytes
+
+// ---------------------------------------------------------------------------
+// A piece being lifted or placed (k_liftPiece, k_pieceFromImage,
+// k_placePiece). Canvas pixel p (continuous) -> piece pixel
+// (dot(axisX, p - center), dot(axisY, p - center)) + size / 2.
+// ---------------------------------------------------------------------------
+typedef struct {
+    simd_float2 center;      // canvas pixels where the piece's centre lands
+    simd_float2 axisX;
+    simd_float2 axisY;
+    simd_float2 size;        // piece pixels
+    simd_int2 origin;        // k_liftPiece: canvas pixel of piece pixel (0, 0)
+    int   taps;              // k_placePiece: n x n samples per canvas pixel (shrinking)
+    int   image;             // 1: only TEX_PIECE_BASE holds anything (a pasted image)
+} SplatPieceUniforms;        // 48 bytes
 
 // ---------------------------------------------------------------------------
 // Default tuning. Used by Swift and by the harness; never by Metal code.

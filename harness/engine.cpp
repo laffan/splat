@@ -994,6 +994,103 @@ void Engine::moveMarks(int dx, int dy)
     }
 }
 
+// Bilinear fetch, zero past the edges (address::clamp_to_zero).
+static float4 sampleZero(const Tex4& t, float2 uv)
+{
+    float2 q = uv * f2(float(t.w), float(t.h)) - 0.5f;
+    float2 f0 = floor(q);
+    float2 f = q - f0;
+    int x0 = int(f0.x), y0 = int(f0.y);
+    auto at = [&](int x, int y) { return x < 0 || y < 0 || x >= t.w || y >= t.h ? float4(0.0f) : t.read(x, y); };
+    float4 a = lerp(at(x0, y0), at(x0 + 1, y0), f.x);
+    float4 b = lerp(at(x0, y0 + 1), at(x0 + 1, y0 + 1), f.x);
+    return lerp(a, b, f.y);
+}
+
+int Engine::liftPiece(const Tex4& mask, int x0, int y0, PieceTex& piece)
+{
+    dryAll();
+    int w = mask.w, h = mask.h, count = 0;
+    for (Tex4* t : {&piece.base, &piece.surf, &piece.stain, &piece.lead}) t->init(w, h);
+    piece.P.origin.x = x0; piece.P.origin.y = y0;
+    piece.P.size = f2(float(w), float(h));
+    piece.P.image = 0;
+    for (int j = 0; j < h; ++j)
+        for (int i = 0; i < w; ++i) {
+            int x = x0 + i, y = y0 + j;
+            float m = inside(x, y) ? saturate(mask.read(i, j).x) : 0.0f;
+            if (m <= 0.0f) continue;
+            float4 b = base.read(x, y), sf = surf.read(x, y), st = stain.read(x, y), ld = lead.read(x, y);
+            float sol = soluble.read(x, y).x;
+            splat::Piece p = splat::pieceLift(b, sf, st, ld, sol, m);
+            piece.base.write(p.base, i, j);
+            piece.surf.write(p.surf, i, j);
+            piece.stain.write(p.stain, i, j);
+            piece.lead.write(p.lead, i, j);
+            if (m > 0.5f && splat::pieceHides(p) > 0.02f) ++count;
+            float k = 1.0f - m;
+            base.write(f4(lerp(b.xyz, float3(1.0f), m), b.w + (1.0f - b.w) * m), x, y);
+            surf.write(sf * k, x, y);
+            stain.write(st * k, x, y);
+            lead.write(ld * k, x, y);
+            soluble.write(f4(sol * k, 0.0f, 0.0f, 0.0f), x, y);
+        }
+    return count;
+}
+
+void Engine::pieceFromImage(const Tex4& rgba, PieceTex& piece) const
+{
+    for (Tex4* t : {&piece.base, &piece.surf, &piece.stain, &piece.lead}) t->init(rgba.w, rgba.h);
+    piece.P.size = f2(float(rgba.w), float(rgba.h));
+    piece.P.image = 1;
+    for (int j = 0; j < rgba.h; ++j)
+        for (int i = 0; i < rgba.w; ++i) piece.base.write(splat::pieceImageBase(rgba.read(i, j)), i, j);
+}
+
+void Engine::pieceMapping(PieceTex& piece, float2 center, float scale, float rotation)
+{
+    float c = std::cos(rotation) / scale, s = std::sin(rotation) / scale;
+    piece.P.center = center;
+    piece.P.axisX = f2(c, s);
+    piece.P.axisY = f2(-s, c);
+    piece.P.taps = std::min(4, std::max(1, int(std::ceil(1.0f / scale - 0.01f))));
+}
+
+void Engine::placePiece(const PieceTex& piece)
+{
+    dryAll();
+    const SplatPieceUniforms& P = piece.P;
+    int n = std::min(std::max(P.taps, 1), 4);
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x) {
+            splat::Piece acc{};
+            for (int j = 0; j < n; ++j)
+                for (int i = 0; i < n; ++i) {
+                    float2 o = (f2(float(i), float(j)) + 0.5f) / float(n) - 0.5f;
+                    float2 d = f2(float(x), float(y)) + 0.5f + o - P.center;
+                    float2 q = f2(splat::dot(P.axisX, d), splat::dot(P.axisY, d)) + P.size * 0.5f;
+                    float2 uv = q / P.size;
+                    acc.base += sampleZero(piece.base, uv);
+                    if (P.image == 0) {
+                        acc.surf += sampleZero(piece.surf, uv);
+                        acc.stain += sampleZero(piece.stain, uv);
+                        acc.lead += sampleZero(piece.lead, uv);
+                    }
+                }
+            float k = 1.0f / float(n * n);
+            acc.base *= k; acc.surf *= k; acc.stain *= k; acc.lead *= k;
+            if (splat::pieceIsEmpty(acc)) continue;
+            splat::PieceCanvas cv{base.read(x, y), surf.read(x, y), stain.read(x, y), lead.read(x, y),
+                                  soluble.read(x, y).x};
+            splat::PieceCanvas o = splat::piecePlace(cv, acc);
+            base.write(o.base, x, y);
+            surf.write(o.surf, x, y);
+            stain.write(o.stain, x, y);
+            lead.write(o.lead, x, y);
+            soluble.write(f4(o.soluble, 0.0f, 0.0f, 0.0f), x, y);
+        }
+}
+
 void Engine::movePreview(int dx, int dy, std::vector<uint8_t>& rgb) const
 {
     std::vector<uint8_t> under, marks;

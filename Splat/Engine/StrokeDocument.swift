@@ -69,6 +69,35 @@ public struct RecordedStroke {
     }
 }
 
+/// Where a piece lands: its centre in reference pixels, its scale and how
+/// far it is turned (radians, clockwise on screen).
+public struct Placement: Equatable {
+    public var center: SIMD2<Float>
+    /// Lifted marks: times their size. An image: reference pixels per
+    /// image pixel.
+    public var scale: Float
+    public var rotation: Float
+
+    public init(center: SIMD2<Float>, scale: Float, rotation: Float) {
+        self.center = center
+        self.scale = scale
+        self.rotation = rotation
+    }
+}
+
+/// A pasted or dropped image, as its encoded file (PNG or JPEG).
+public struct PlacedImage {
+    public var data: [UInt8]
+    public var width: Int
+    public var height: Int
+
+    public init(data: [UInt8], width: Int, height: Int) {
+        self.data = data
+        self.width = width
+        self.height = height
+    }
+}
+
 public enum DocumentEvent {
     case stroke(RecordedStroke)
     case dry(time: Double)
@@ -79,6 +108,14 @@ public enum DocumentEvent {
     /// The move tool: everything dries, then the marks slide by `offset`
     /// reference pixels over the paper (what passes the edge is cut off).
     case move(offset: SIMD2<Float>, time: Double)
+    /// An image placed on the page: everything dries, then it is printed
+    /// over the marks (opaque where it is opaque).
+    case image(PlacedImage, at: Placement, time: Double)
+    /// The scissors: everything dries, the marks inside `outline`
+    /// (reference pixels) are lifted and placed again. The piece is the
+    /// outline's bounding box, a canvas pixel more each way, cut to the
+    /// canvas; its centre lands at `to.center`.
+    case lift(outline: [SIMD2<Float>], to: Placement, time: Double)
 
     /// Document time at which the event starts.
     public var time: Double {
@@ -88,6 +125,17 @@ public enum DocumentEvent {
         case .surface(_, let t): return t
         case .dryTime(_, let t): return t
         case .move(_, let t): return t
+        case .image(_, _, let t): return t
+        case .lift(_, _, let t): return t
+        }
+    }
+
+    /// Carries marks to places a crop cannot follow (turned, scaled or
+    /// from anywhere on the page).
+    var placesMarks: Bool {
+        switch self {
+        case .image, .lift: return true
+        default: return false
         }
     }
 }
@@ -216,12 +264,22 @@ public final class StrokeDocument {
         append(.move(offset: offset, time: time), undoable: true)
     }
 
+    public func recordImage(_ image: PlacedImage, at placement: Placement, time: Double) {
+        endStroke()
+        append(.image(image, at: placement, time: time), undoable: true)
+    }
+
+    public func recordLift(outline: [SIMD2<Float>], to placement: Placement, time: Double) {
+        endStroke()
+        append(.lift(outline: outline, to: placement, time: time), undoable: true)
+    }
+
     public func recordDryTime(_ seconds: Float?, time: Double) {
         endStroke()
         append(.dryTime(seconds: seconds, time: time), undoable: false)
     }
 
-    /// Mirrors the renderer's Undo: removes the latest stroke, Dry or move that
+    /// Mirrors the renderer's Undo: removes the latest stroke, Dry, move or placement that
     /// is still within the undo levels.
     public func undo() {
         endStroke()
@@ -302,11 +360,14 @@ public final class StrokeDocument {
             later[i] = carried
             if case .move(let offset, _) = events[i] { carried += offset }
         }
+        // Marks lifted or turned into the region can come from anywhere
+        // before it: strokes up to the last placement are kept whole.
+        let lastPlacement = events.lastIndex(where: { $0.placesMarks }) ?? -1
         for (i, e) in events.enumerated() {
             switch e {
             case .stroke(let stroke):
                 var parts = [stroke]
-                if onlyInside {
+                if onlyInside && i > lastPlacement {
                     let here = StrokeDocument.parts(of: stroke, near: origin, size: cropSize)
                     var there: [RecordedStroke] = []
                     if later[i] != SIMD2<Float>(0, 0) {
@@ -326,6 +387,12 @@ public final class StrokeDocument {
                 }
             case .dry, .surface, .dryTime, .move:
                 doc.append(e, undoable: false)
+            case .image(let image, var at, let time):
+                at.center -= origin
+                doc.append(.image(image, at: at, time: time), undoable: false)
+            case .lift(let outline, var to, let time):
+                to.center -= origin
+                doc.append(.lift(outline: outline.map { $0 - origin }, to: to, time: time), undoable: false)
             }
         }
         doc.resetUndoToEnd()
@@ -390,7 +457,8 @@ public final class StrokeDocument {
 extension StrokeDocument {
     private static let magic: UInt32 = 0x544C_5053   // "SPLT"
     // 2: move events. 3: eraser and solvent strokes (bit 1 of the tool flags).
-    private static let fileVersion: UInt32 = 3
+    // 4: placed images and the scissors.
+    private static let fileVersion: UInt32 = 4
 
     public enum FileError: Error { case notADocument, newerVersion, damaged }
 
@@ -430,6 +498,16 @@ extension StrokeDocument {
                 w.u8(3); w.f32(seconds ?? .nan); w.f64(time)
             case .move(let offset, let time):
                 w.u8(4); w.f32(offset.x); w.f32(offset.y); w.f64(time)
+            case .image(let image, let at, let time):
+                w.u8(5); Self.write(at, to: &w)
+                w.u32(UInt32(image.width)); w.u32(UInt32(image.height))
+                w.u32(UInt32(image.data.count)); w.data.append(contentsOf: image.data)
+                w.f64(time)
+            case .lift(let outline, let to, let time):
+                w.u8(6); Self.write(to, to: &w)
+                w.u32(UInt32(outline.count))
+                for p in outline { w.f32(p.x); w.f32(p.y) }
+                w.f64(time)
             }
         }
         return w.data
@@ -492,6 +570,25 @@ extension StrokeDocument {
                 let offset = SIMD2<Float>(try r.f32(), try r.f32())
                 guard offset.x.isFinite, offset.y.isFinite else { throw FileError.damaged }
                 doc.append(.move(offset: offset, time: try r.f64()), undoable: false)
+            case 5:
+                let at = try readPlacement(&r)
+                let width = Int(try r.u32()), height = Int(try r.u32())
+                let n = Int(try r.u32())
+                guard width > 0, height > 0, n <= r.remaining else { throw FileError.damaged }
+                let image = PlacedImage(data: try r.bytes(n), width: width, height: height)
+                doc.append(.image(image, at: at, time: try r.f64()), undoable: false)
+            case 6:
+                let to = try readPlacement(&r)
+                let n = Int(try r.u32())
+                guard n >= 3, n <= r.remaining / 8 else { throw FileError.damaged }
+                var outline: [SIMD2<Float>] = []
+                outline.reserveCapacity(n)
+                for _ in 0..<n {
+                    let p = SIMD2<Float>(try r.f32(), try r.f32())
+                    guard p.x.isFinite, p.y.isFinite else { throw FileError.damaged }
+                    outline.append(p)
+                }
+                doc.append(.lift(outline: outline, to: to, time: try r.f64()), undoable: false)
             default:
                 throw FileError.damaged
             }
@@ -499,6 +596,20 @@ extension StrokeDocument {
         doc.resetUndoToEnd()
         doc.modified = modified
         return doc
+    }
+}
+
+extension StrokeDocument {
+    fileprivate static func write(_ p: Placement, to w: inout ByteWriter) {
+        w.f32(p.center.x); w.f32(p.center.y); w.f32(p.scale); w.f32(p.rotation)
+    }
+
+    fileprivate static func readPlacement(_ r: inout ByteReader) throws -> Placement {
+        let p = Placement(center: SIMD2<Float>(try r.f32(), try r.f32()), scale: try r.f32(), rotation: try r.f32())
+        guard p.center.x.isFinite, p.center.y.isFinite, p.scale.isFinite, p.scale > 0, p.rotation.isFinite else {
+            throw FileError.damaged
+        }
+        return p
     }
 }
 

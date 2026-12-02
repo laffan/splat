@@ -162,6 +162,17 @@ final class CanvasViewController: UIViewController {
     /// brush selected before stays current underneath.
     private var moveMode = false
     private var moveButton = UIButton()
+    /// The scissors: an outline drawn on the canvas cuts out the marks in
+    /// it, which then float to be moved, turned and scaled (as a pasted or
+    /// dropped image does) until they are placed.
+    private var cutMode = false
+    private var cutButton = UIButton()
+    private let pieceOverlay = PieceOverlay()
+    /// A piece floats over the canvas with its frame shown.
+    private var placing = false
+    /// The canvas's own finger gestures (zoom, pan, undo, eyedropper),
+    /// paused while a piece is placed.
+    private var canvasGestures: [UIGestureRecognizer] = []
 
     // Eyedropper: hold a finger still on the canvas. The ring shows the
     // colour under it (top) against the current one (bottom); lifting the
@@ -240,6 +251,18 @@ final class CanvasViewController: UIViewController {
             g.delaysTouchesEnded = false
             cv.addGestureRecognizer(g)
         }
+        canvasGestures = [pinch, pan, undoTap, hold]
+        cv.onCut = { [weak self] outline in self?.cut(outline) }
+        pieceOverlay.renderer = r
+        r.onPieceDone = { [weak self] in self?.pieceEnded() }
+        pieceOverlay.frame = cv.bounds
+        pieceOverlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        pieceOverlay.isHidden = true
+        pieceOverlay.onPlace = { [weak self] in self?.finishPlacing(apply: true) }
+        pieceOverlay.onCancel = { [weak self] in self?.finishPlacing(apply: false) }
+        cv.addSubview(pieceOverlay)
+        // Images dragged in from another app float to be placed.
+        cv.addInteraction(UIDropInteraction(delegate: self))
         loupe.isHidden = true
         view.addSubview(loupe)
 
@@ -291,6 +314,8 @@ final class CanvasViewController: UIViewController {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         updateCanvasControls()
+        // For Paste (Command-V) and the keys that place a piece.
+        becomeFirstResponder()
     }
 
     // MARK: - Panel
@@ -564,7 +589,11 @@ final class CanvasViewController: UIViewController {
                 self?.replayCropTapped()
             },
         ])
-        return [exportMenu, clear, replay]
+        let paste = UIAction(title: "Paste Image", image: UIImage(systemName: "doc.on.clipboard"),
+                             attributes: UIPasteboard.general.hasImages && editsEnabled ? [] : .disabled) { [weak self] _ in
+            self?.placeImage()
+        }
+        return [paste, exportMenu, clear, replay]
     }
 
     /// Replay redraws the strokes at a new size or as a crop: not for a
@@ -609,7 +638,14 @@ final class CanvasViewController: UIViewController {
         moveButton = moveB
         Self.squareOffCorners(moveB)
         toolColumn.addArrangedSubview(moveB)
-        toolColumn.setCustomSpacing(14, after: moveB)
+        // The scissors, under Move.
+        let cutB = makeSidebarIcon("scissors", label: "Cut")
+        cutB.accessibilityHint = "Draw around marks to cut them out, then move, turn or scale them"
+        cutB.addAction(UIAction { [weak self] _ in self?.selectCut() }, for: .touchUpInside)
+        cutButton = cutB
+        Self.squareOffCorners(cutB)
+        toolColumn.addArrangedSubview(cutB)
+        toolColumn.setCustomSpacing(14, after: cutB)
         // Icons only; the name is the button's accessibility label.
         for kind in Self.toolOrder {
             var config = UIButton.Configuration.plain()
@@ -1083,7 +1119,7 @@ final class CanvasViewController: UIViewController {
         currentTool = kind
         erasing = false
         if kind != .sponge { lastColorTool = kind }
-        setMoveMode(false)
+        setMode(move: false, cut: false)
         updateToolPalette()
         guard let p = prefs[kind] else { return }
         // The settings sit in a tray joined to the selected tool's icon.
@@ -1129,16 +1165,131 @@ final class CanvasViewController: UIViewController {
     /// The move tool: the brush stays selected underneath, its settings
     /// put away until a brush is chosen again.
     private func selectMove() {
-        setMoveMode(true)
+        setMode(move: true, cut: false)
         toolTray.removeFromSuperview()
         for b in paletteButtons.values { toolColumn.setCustomSpacing(UIStackView.spacingUseDefault, after: b) }
         updateToolPalette()
     }
 
-    private func setMoveMode(_ on: Bool) {
-        moveMode = on
-        canvasView?.moveMode = on
+    /// The scissors: as Move, the brush stays selected underneath.
+    private func selectCut() {
+        setMode(move: false, cut: true)
+        toolTray.removeFromSuperview()
+        for b in paletteButtons.values { toolColumn.setCustomSpacing(UIStackView.spacingUseDefault, after: b) }
+        updateToolPalette()
     }
+
+    /// A piece still floating is placed before the tool changes.
+    private func setMode(move: Bool, cut: Bool) {
+        finishPlacing(apply: true)
+        moveMode = move
+        cutMode = cut
+        canvasView?.moveMode = move
+        canvasView?.cutMode = cut
+    }
+
+    // MARK: - Pieces (the scissors, pasted and dropped images)
+
+    /// The scissors' outline lifted: cut out what it holds and float it.
+    private func cut(_ outline: [CGPoint]) {
+        guard let r = renderer, let cv = canvasView, editsEnabled, canvasShowing, !placing else {
+            canvasView?.clearLasso()
+            return
+        }
+        r.beginLift(viewOutline: outline, scale: cv.contentScaleFactor) { [weak self] found in
+            guard let self = self else { return }
+            self.canvasView?.clearLasso()
+            if found {
+                self.startPlacing()
+            } else {
+                // Nothing there to cut.
+                UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            }
+        }
+    }
+
+    /// Floats an image (the clipboard's when nil) to be placed, centred on
+    /// `point` (canvas view points) when given.
+    private func placeImage(_ image: UIImage? = nil, at point: CGPoint? = nil) {
+        guard let r = renderer, let cv = canvasView, editsEnabled, canvasShowing, presentedViewController == nil,
+              !cv.isDrawing, !r.isRedrawing else { return }
+        guard let picture = image ?? UIPasteboard.general.image, let cg = Self.uprightImage(picture) else { return }
+        finishPlacing(apply: true)
+        guard r.beginImage(cg, atViewPoint: point, scale: cv.contentScaleFactor) else {
+            showMessage("Can't Place Image", "This image could not be read.")
+            return
+        }
+        startPlacing()
+    }
+
+    private func startPlacing() {
+        guard let r = renderer, r.isPlacing, r.pieceIsReady else { return }
+        placing = true
+        for g in canvasGestures { g.isEnabled = false }
+        pieceOverlay.isHidden = false
+        pieceOverlay.refresh()
+    }
+
+    /// Places the floating piece (`apply`) or drops it.
+    private func finishPlacing(apply: Bool) {
+        if let r = renderer, r.isPlacing {
+            if apply { r.commitPiece() } else { r.cancelPiece() }
+        }
+        pieceEnded()
+    }
+
+    /// The piece is down (or dropped): the frame goes and the canvas's
+    /// gestures come back.
+    private func pieceEnded() {
+        guard placing else { return }
+        placing = false
+        for g in canvasGestures { g.isEnabled = true }
+        pieceOverlay.isHidden = true
+    }
+
+    /// The canvas is on screen (the grid of drawings is not over it).
+    private var canvasShowing: Bool { browser.map { $0.view.isHidden } ?? true }
+
+    /// The image as its pixels stand upright, at most 4096 pixels across
+    /// (the renderer scales it down further to suit the canvas).
+    private static func uprightImage(_ image: UIImage) -> CGImage? {
+        let w = image.size.width * image.scale, h = image.size.height * image.scale
+        guard w >= 1, h >= 1 else { return nil }
+        if image.imageOrientation == .up, let cg = image.cgImage { return cg }
+        let k = min(1, 4096 / max(w, h))
+        let size = CGSize(width: (w * k).rounded(), height: (h * k).rounded())
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = false
+        return UIGraphicsImageRenderer(size: size, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: size))
+        }.cgImage
+    }
+
+    override var canBecomeFirstResponder: Bool { true }
+
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if action == #selector(paste(_:)) {
+            return editsEnabled && canvasShowing && UIPasteboard.general.hasImages
+        }
+        return super.canPerformAction(action, withSender: sender)
+    }
+
+    override func paste(_ sender: Any?) {
+        placeImage()
+    }
+
+    override var keyCommands: [UIKeyCommand]? {
+        guard placing else { return super.keyCommands }
+        let place = UIKeyCommand(input: "\r", modifierFlags: [], action: #selector(placeKey))
+        place.discoverabilityTitle = "Place"
+        let cancel = UIKeyCommand(input: UIKeyCommand.inputEscape, modifierFlags: [], action: #selector(cancelKey))
+        cancel.discoverabilityTitle = "Cancel"
+        return [place, cancel]
+    }
+
+    @objc private func placeKey() { finishPlacing(apply: true) }
+    @objc private func cancelKey() { finishPlacing(apply: false) }
 
     private func pushTool() {
         guard let p = prefs[currentTool] else { return }
@@ -1176,9 +1327,11 @@ final class CanvasViewController: UIViewController {
 
     /// The brush palette fills the current tool's button.
     private func updateToolPalette() {
-        let buttons: [(ToolKind?, UIButton)] = paletteButtons.map { ($0.key, $0.value) } + [(nil, moveButton)]
+        let buttons: [(ToolKind?, UIButton)] = paletteButtons.map { ($0.key, $0.value) } +
+            [(nil, moveButton), (nil, cutButton)]
         for (kind, b) in buttons {
-            let on = kind == nil ? moveMode : (!moveMode && kind == currentTool)
+            let on = b === moveButton ? moveMode : b === cutButton ? cutMode
+                : (!moveMode && !cutMode && kind == currentTool)
             var config = b.configuration
             config?.background.backgroundColor = on ? UIColor.tintColor : UIColor.clear
             config?.baseForegroundColor = on ? UIColor.white : UIColor.label
@@ -1209,7 +1362,7 @@ final class CanvasViewController: UIViewController {
         guard now - lastPencilTap > 0.2 else { return }   // one tap, reported twice
         lastPencilTap = now
         guard UIPencilInteraction.preferredTapAction != .ignore,
-              !moveMode, Self.eraseSymbols[currentTool] != nil else { return }
+              !moveMode, !cutMode, Self.eraseSymbols[currentTool] != nil else { return }
         erasing.toggle()
         updateToolPalette()
         pushTool()
@@ -1416,6 +1569,7 @@ final class CanvasViewController: UIViewController {
 
     private func showBusy(_ p: Double?, _ verb: String) {
         let busy = p != nil
+        if busy { finishPlacing(apply: true) }
         for b in editButtons { b.isEnabled = !busy }
         editsEnabled = !busy
         dryTimeScrub.isEnabled = !busy
@@ -1441,6 +1595,7 @@ final class CanvasViewController: UIViewController {
 
     @objc private func documentsTapped() {
         guard presentedViewController == nil, !opening else { return }
+        finishPlacing(apply: true)
         showBrowser(animated: true)
     }
 
@@ -1448,6 +1603,7 @@ final class CanvasViewController: UIViewController {
     /// it is now.
     private func showBrowser(animated: Bool) {
         endReorder()
+        finishPlacing(apply: true)
         autosave(force: true)
         let b: DocumentBrowserViewController
         if let existing = browser {
@@ -1571,6 +1727,7 @@ final class CanvasViewController: UIViewController {
     /// Saves the current drawing, then reads the chosen one and redraws it.
     private func openDocument(_ id: UUID) {
         guard renderer != nil, !opening else { return }
+        finishPlacing(apply: true)
         autosave(force: true)
         opening = true
         showBusy(0, "Opening")
@@ -1654,6 +1811,7 @@ final class CanvasViewController: UIViewController {
     private func create(notebook: Bool, name: String, size: SIMD2<Float>, scale: Float) {
         guard let r = renderer, !opening else { return }
         hideBrowser()
+        finishPlacing(apply: true)
         autosave(force: true)
         if notebook {
             let n = library.createNotebook(name: name.isEmpty ? library.nextName("Notebook") : name,
@@ -1669,6 +1827,7 @@ final class CanvasViewController: UIViewController {
     /// A blank page at the end of a notebook, opened.
     private func addPage(to n: DocumentLibrary.Notebook) {
         guard let r = renderer, !opening else { return }
+        finishPlacing(apply: true)
         autosave(force: true)
         var scale = n.scale
         while scale > 0.25 {
@@ -1909,6 +2068,7 @@ final class CanvasViewController: UIViewController {
     // Redraw every stroke at a new canvas size (aspect ratio kept).
     private func replayResizeTapped() {
         guard let r = renderer else { return }
+        finishPlacing(apply: true)
         let doc = r.document
         let size = doc.canvasSize
         let alert = UIAlertController(title: "Replay: Resize",
@@ -1935,6 +2095,7 @@ final class CanvasViewController: UIViewController {
 
     private func replayCropTapped() {
         guard let r = renderer, let cv = canvasView, replayCropOverlay == nil else { return }
+        finishPlacing(apply: true)
         let scale = cv.contentScaleFactor
         let size = SIMD2<Float>(Float(r.document.canvasSize.width), Float(r.document.canvasSize.height))
         let topLeft = r.viewPoint(fromCanvasPoint: SIMD2<Float>(0, 0), scale: scale)
@@ -1948,6 +2109,7 @@ final class CanvasViewController: UIViewController {
         overlay.onNew = { [weak self] rect, only in self?.finishReplayCrop(rect, asNew: true, onlyInside: only) }
         cv.addSubview(overlay)
         replayCropOverlay = overlay
+        finishPlacing(apply: true)
         for b in editButtons { b.isEnabled = false }
         editsEnabled = false
         dryTimeScrub.isEnabled = false
@@ -2110,6 +2272,7 @@ final class CanvasViewController: UIViewController {
     // MARK: - Export
 
     private func export(transparent: Bool, from source: UIView) {
+        finishPlacing(apply: true)
         menuButton.isEnabled = false
         renderer?.export(transparent: transparent) { [weak self] data in
             guard let self = self else { return }
@@ -2163,6 +2326,25 @@ extension CanvasViewController: UIPencilInteractionDelegate {
 /// kind of setting (background, scale), each with its own page of controls.
 /// The controls belong to the canvas view controller; this only lays them
 /// out. Add a tab by passing another (title, page).
+extension CanvasViewController: UIDropInteractionDelegate {
+    func dropInteraction(_ interaction: UIDropInteraction, canHandle session: UIDropSession) -> Bool {
+        session.canLoadObjects(ofClass: UIImage.self)
+    }
+
+    func dropInteraction(_ interaction: UIDropInteraction, sessionDidUpdate session: UIDropSession) -> UIDropProposal {
+        UIDropProposal(operation: editsEnabled && canvasShowing && presentedViewController == nil ? .copy : .forbidden)
+    }
+
+    func dropInteraction(_ interaction: UIDropInteraction, performDrop session: UIDropSession) {
+        let point = session.location(in: interaction.view ?? view)
+        // Delivered on the main queue.
+        _ = session.loadObjects(ofClass: UIImage.self) { [weak self] items in
+            guard let image = items.compactMap({ $0 as? UIImage }).first else { return }
+            self?.placeImage(image, at: point)
+        }
+    }
+}
+
 extension CanvasViewController: UIGestureRecognizerDelegate {
     // A resting palm is not a finger held still: skip only contacts far
     // broader than a fingertip. (A fingertip pressed and held reports a
@@ -2176,7 +2358,7 @@ extension CanvasViewController: UIGestureRecognizerDelegate {
     func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
         guard g is UILongPressGestureRecognizer else { return true }
         // Not while the Pencil draws, nor in move mode (a finger drags there).
-        return canvasView?.isDrawing != true && renderer?.isMoving != true && !moveMode
+        return canvasView?.isDrawing != true && renderer?.isMoving != true && !moveMode && !cutMode && !placing
     }
 }
 
