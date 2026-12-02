@@ -349,3 +349,240 @@ private final class DrawingCell: UICollectionViewCell {
         didSet { card.alpha = isHighlighted ? 0.7 : 1 }
     }
 }
+
+/// New Notebook or New Scrap: a name, a size in pixels (typed, or a
+/// multiple of the screen's, as Canvas > Scale offers), landscape or
+/// portrait, and a preview of the shape (a notebook's with its fold).
+final class NewCanvasViewController: UIViewController {
+    static let presets: [Float] = [1, 1.5, 2, 2.5, 3]
+
+    /// The name, the size in reference pixels and the canvas pixels per
+    /// reference pixel: a preset keeps the screen's size at its scale,
+    /// a typed size is that many pixels at scale 1.
+    var onCreate: ((String, SIMD2<Float>, Float) -> Void)?
+
+    private let notebook: Bool
+    /// The screen's size in pixels, landscape.
+    private let base: SIMD2<Float>
+    private let fits: (Int, Int) -> Bool
+    private let nameField = UITextField()
+    private let widthField = UITextField()
+    private let heightField = UITextField()
+    private let presetControl = UISegmentedControl(items: NewCanvasViewController.presets.map {
+        $0 == $0.rounded() ? "\(Int($0))×" : "\($0)×"
+    })
+    private let orientationControl = UISegmentedControl(items: ["Landscape", "Portrait"])
+    private let preview = CanvasShapePreview()
+    private let noteLabel = UILabel()
+
+    init(notebook: Bool, name: String, base: SIMD2<Float>, fits: @escaping (Int, Int) -> Bool) {
+        self.notebook = notebook
+        self.base = SIMD2<Float>(max(base.x, base.y), min(base.x, base.y))
+        self.fits = fits
+        super.init(nibName: nil, bundle: nil)
+        nameField.text = name
+        title = notebook ? "New Notebook" : "New Scrap"
+        preferredContentSize = CGSize(width: 560, height: 300)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+        navigationItem.leftBarButtonItem = UIBarButtonItem(systemItem: .cancel, primaryAction: UIAction { [weak self] _ in
+            self?.dismiss(animated: true)
+        }, menu: nil)
+        navigationItem.rightBarButtonItem = UIBarButtonItem(title: "Create", image: nil, primaryAction: UIAction { [weak self] _ in
+            self?.create()
+        }, menu: nil)
+        navigationItem.rightBarButtonItem?.style = .done
+
+        nameField.placeholder = "Name"
+        nameField.borderStyle = .roundedRect
+        nameField.clearButtonMode = .whileEditing
+        for f in [widthField, heightField] {
+            f.borderStyle = .roundedRect
+            f.keyboardType = .numberPad
+            f.textAlignment = .right
+            f.font = .monospacedDigitSystemFont(ofSize: 17, weight: .regular)
+            f.addAction(UIAction { [weak self] _ in self?.sizeTyped() }, for: .editingChanged)
+            f.widthAnchor.constraint(equalToConstant: 90).isActive = true
+        }
+        widthField.placeholder = "Width"
+        heightField.placeholder = "Height"
+        let times = UILabel()
+        times.text = "×"
+        let px = UILabel()
+        px.text = "px"
+        px.textColor = .secondaryLabel
+        let sizeRow = UIStackView(arrangedSubviews: [widthField, times, heightField, px])
+        sizeRow.spacing = 8
+        sizeRow.alignment = .center
+
+        presetControl.addAction(UIAction { [weak self] _ in self?.presetPicked() }, for: .valueChanged)
+        orientationControl.addAction(UIAction { [weak self] _ in self?.orientationPicked() }, for: .valueChanged)
+        let presetLabel = UILabel()
+        presetLabel.text = "Screen size"
+        presetLabel.font = .preferredFont(forTextStyle: .footnote)
+        presetLabel.textColor = .secondaryLabel
+        noteLabel.font = .preferredFont(forTextStyle: .footnote)
+        noteLabel.textColor = .secondaryLabel
+        noteLabel.numberOfLines = 2
+
+        let form = UIStackView(arrangedSubviews: [nameField, sizeRow, presetLabel, presetControl, orientationControl, noteLabel])
+        form.axis = .vertical
+        form.spacing = 12
+        form.setCustomSpacing(4, after: presetLabel)
+        form.alignment = .fill
+
+        preview.notebook = notebook
+        let row = UIStackView(arrangedSubviews: [form, preview])
+        row.spacing = 24
+        row.alignment = .center
+        row.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(row)
+        let g = view.safeAreaLayoutGuide
+        NSLayoutConstraint.activate([
+            row.topAnchor.constraint(equalTo: g.topAnchor, constant: 20),
+            row.leadingAnchor.constraint(equalTo: g.leadingAnchor, constant: 20),
+            row.trailingAnchor.constraint(equalTo: g.trailingAnchor, constant: -20),
+            row.bottomAnchor.constraint(lessThanOrEqualTo: g.bottomAnchor, constant: -20),
+            preview.widthAnchor.constraint(equalToConstant: 180),
+            preview.heightAnchor.constraint(equalToConstant: 180),
+        ])
+
+        // A preset the iPad cannot hold is greyed out, as in Canvas > Scale.
+        for (i, s) in Self.presets.enumerated() {
+            let c = StrokeDocument.canvasSize(size: base, scale: s)
+            presetControl.setEnabled(fits(c.width, c.height), forSegmentAt: i)
+        }
+        orientationControl.selectedSegmentIndex = 0
+        presetControl.selectedSegmentIndex = 0
+        presetPicked()
+    }
+
+    private var portrait: Bool { orientationControl.selectedSegmentIndex == 1 }
+
+    /// The screen's size turned the way the canvas is.
+    private var orientedBase: SIMD2<Float> { portrait ? SIMD2<Float>(base.y, base.x) : base }
+
+    private var typedSize: (width: Int, height: Int)? {
+        guard let w = Int(widthField.text ?? ""), let h = Int(heightField.text ?? ""), w >= 16, h >= 16 else {
+            return nil
+        }
+        return (w, h)
+    }
+
+    /// The preset the typed size is, if any.
+    private var matchedPreset: Float? {
+        guard let t = typedSize else { return nil }
+        return Self.presets.first { s in
+            let c = StrokeDocument.canvasSize(size: orientedBase, scale: s)
+            return c.width == t.width && c.height == t.height
+        }
+    }
+
+    private func presetPicked() {
+        let i = presetControl.selectedSegmentIndex
+        guard i >= 0, i < Self.presets.count else { return }
+        let c = StrokeDocument.canvasSize(size: orientedBase, scale: Self.presets[i])
+        widthField.text = "\(c.width)"
+        heightField.text = "\(c.height)"
+        refresh()
+    }
+
+    private func orientationPicked() {
+        let w = widthField.text, h = heightField.text
+        if let t = typedSize, (t.width < t.height) != portrait {
+            widthField.text = h
+            heightField.text = w
+        }
+        refresh()
+    }
+
+    private func sizeTyped() {
+        // A taller-than-wide size is portrait; a square keeps the choice.
+        if let t = typedSize, t.width != t.height {
+            orientationControl.selectedSegmentIndex = t.width < t.height ? 1 : 0
+        }
+        refresh()
+    }
+
+    private func refresh() {
+        presetControl.selectedSegmentIndex = matchedPreset.flatMap { s in
+            Self.presets.firstIndex(of: s)
+        } ?? UISegmentedControl.noSegment
+        guard let t = typedSize else {
+            noteLabel.text = "Width and height are whole numbers of pixels, 16 or more."
+            noteLabel.textColor = .secondaryLabel
+            navigationItem.rightBarButtonItem?.isEnabled = false
+            return
+        }
+        preview.aspect = CGFloat(t.width) / CGFloat(t.height)
+        let ok = fits(t.width, t.height)
+        navigationItem.rightBarButtonItem?.isEnabled = ok
+        if !ok {
+            noteLabel.text = "\(t.width) × \(t.height) does not fit this iPad's memory or GPU limits."
+            noteLabel.textColor = .systemRed
+        } else {
+            let pages = notebook ? "Every page is \(t.width) × \(t.height) px" : "\(t.width) × \(t.height) px"
+            noteLabel.text = pages + (notebook ? ", folding down the middle." : ".")
+            noteLabel.textColor = .secondaryLabel
+        }
+    }
+
+    private func create() {
+        guard let t = typedSize, fits(t.width, t.height) else { return }
+        let name = nameField.text?.trimmingCharacters(in: .whitespaces) ?? ""
+        let size: SIMD2<Float>
+        let scale: Float
+        if let s = matchedPreset {
+            size = orientedBase
+            scale = s
+        } else {
+            size = SIMD2<Float>(Float(t.width), Float(t.height))
+            scale = 1
+        }
+        let done = onCreate
+        dismiss(animated: true) { done?(name, size, scale) }
+    }
+}
+
+/// The shape of a canvas, fitted into the view: a page of paper, with a
+/// notebook's fold down the middle.
+final class CanvasShapePreview: UIView {
+    var aspect: CGFloat = 4.0 / 3.0 { didSet { setNeedsDisplay() } }
+    var notebook = false { didSet { setNeedsDisplay() } }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isOpaque = false
+        contentMode = .redraw
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override func draw(_ rect: CGRect) {
+        let box = bounds.insetBy(dx: 4, dy: 4)
+        guard box.width > 0, box.height > 0, aspect > 0 else { return }
+        var size = CGSize(width: box.width, height: box.width / aspect)
+        if size.height > box.height { size = CGSize(width: box.height * aspect, height: box.height) }
+        let page = CGRect(x: box.midX - size.width / 2, y: box.midY - size.height / 2,
+                          width: size.width, height: size.height)
+        let path = UIBezierPath(roundedRect: page, cornerRadius: 3)
+        UIColor(white: 0.96, alpha: 1).setFill()
+        path.fill()
+        UIColor(white: 0.55, alpha: 1).setStroke()
+        path.lineWidth = 1
+        path.stroke()
+        if notebook {
+            let fold = UIBezierPath()
+            fold.move(to: CGPoint(x: page.midX, y: page.minY + 1))
+            fold.addLine(to: CGPoint(x: page.midX, y: page.maxY - 1))
+            UIColor(white: 0.6, alpha: 1).setStroke()
+            fold.lineWidth = 1
+            fold.stroke()
+        }
+    }
+}

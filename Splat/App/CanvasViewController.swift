@@ -1375,47 +1375,36 @@ final class CanvasViewController: UIViewController {
         renderer.flatMap { library.notebook(ofPage: $0.document.id) }
     }
 
-    /// New Notebook or New Scrap: a name and a size in pixels, the screen's
-    /// by default.
+    /// New Notebook or New Scrap: a name and a size, typed in pixels or a
+    /// multiple of the screen's, with a preview of the shape.
     private func askNew(notebook: Bool) {
         guard let r = renderer, !opening else { return }
         let base = r.baseSize.x > 0 ? r.baseSize : r.document.size
-        let alert = UIAlertController(title: notebook ? "New Notebook" : "New Scrap",
-                                      message: notebook ? "Every page is this many pixels." : "Its size in pixels.",
-                                      preferredStyle: .alert)
-        alert.addTextField { f in
-            f.text = self.library.nextName(notebook ? "Notebook" : "Scrap")
-            f.placeholder = "Name"
-            f.clearButtonMode = .whileEditing
+        let sheet = NewCanvasViewController(notebook: notebook, name: library.nextName(notebook ? "Notebook" : "Scrap"),
+                                            base: base) { [weak self] w, h in
+            self?.canvasFits(width: w, height: h) ?? false
         }
-        alert.addTextField { f in f.text = "\(Int(base.x))"; f.placeholder = "Width"; f.keyboardType = .numberPad }
-        alert.addTextField { f in f.text = "\(Int(base.y))"; f.placeholder = "Height"; f.keyboardType = .numberPad }
-        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
-        alert.addAction(UIAlertAction(title: "Create", style: .default) { [weak self, weak alert] _ in
-            guard let self = self, let fields = alert?.textFields, fields.count == 3 else { return }
-            let name = fields[0].text?.trimmingCharacters(in: .whitespaces) ?? ""
-            guard let w = Int(fields[1].text ?? ""), let h = Int(fields[2].text ?? ""), w >= 16, h >= 16 else {
-                self.showMessage("Size needed", "Width and height are whole numbers of pixels, 16 or more.")
-                return
-            }
-            guard self.canvasFits(width: w, height: h) else {
-                self.showMessage("Too large", "A \(w) × \(h) canvas does not fit this iPad's memory or GPU limits.")
-                return
-            }
-            let size = SIMD2<Float>(Float(w), Float(h))
-            self.hideBrowser()
-            self.autosave(force: true)
-            if notebook {
-                let n = self.library.createNotebook(name: name.isEmpty ? self.library.nextName("Notebook") : name,
-                                                    size: size, scale: 1)
-                self.addPage(to: n)
-            } else {
-                let doc = r.newDocument(scale: 1, name: name.isEmpty ? self.library.nextName() : name, size: size)
-                self.library.save(doc)
-                self.afterLoad()
-            }
-        })
-        present(alert, animated: true)
+        sheet.onCreate = { [weak self] name, size, scale in
+            self?.create(notebook: notebook, name: name, size: size, scale: scale)
+        }
+        let nav = UINavigationController(rootViewController: sheet)
+        nav.modalPresentationStyle = .formSheet
+        present(nav, animated: true)
+    }
+
+    private func create(notebook: Bool, name: String, size: SIMD2<Float>, scale: Float) {
+        guard let r = renderer, !opening else { return }
+        hideBrowser()
+        autosave(force: true)
+        if notebook {
+            let n = library.createNotebook(name: name.isEmpty ? library.nextName("Notebook") : name,
+                                           size: size, scale: scale)
+            addPage(to: n)
+        } else {
+            let doc = r.newDocument(scale: scale, name: name.isEmpty ? library.nextName() : name, size: size)
+            library.save(doc)
+            afterLoad()
+        }
     }
 
     /// A blank page at the end of a notebook, opened.
