@@ -552,8 +552,24 @@ final class CanvasViewController: UIViewController {
     private func buildMixingTray() {
         guard let device = canvasView?.device, let tray = MixingTray(device: device) else { return }
         tray.onCollect = { [weak self] colors in self?.addCollectedColors(colors) }
+        tray.onHold = { [weak self, weak tray] g in
+            guard let self = self, let tray = tray else { return }
+            self.eyedropper(g, on: tray.canvas, renderer: tray.renderer)
+        }
+        // Ink or oil lifted off the tray carries the colour under it.
+        tray.renderer.onMixed = { [weak self] rgb in self?.carryOffTray(rgb) }
         view.addSubview(tray)
         mixingTray = tray
+    }
+
+    /// The colour the brush lifted off the tray with becomes its colour.
+    private func carryOffTray(_ rgb: SIMD3<Float>) {
+        guard !picking, currentTool == .ink || currentTool == .oil, var p = prefs[currentTool] else { return }
+        let c = UIColor(red: CGFloat(rgb.x), green: CGFloat(rgb.y), blue: CGFloat(rgb.z), alpha: 1)
+        p.color = c
+        prefs[currentTool] = p
+        showColor(c)
+        pushTool()
     }
 
     /// The tray takes the middle of the top bar: from the buttons to the
@@ -1759,11 +1775,13 @@ final class CanvasViewController: UIViewController {
         if currentTool == .pencil || t.erase {
             mixingTray?.setTool(nil)
         } else {
+            // 60 px across on the tray's canvas.
             var tray = t
-            tray.radius = 10
+            tray.radius = 30
             tray.load = 0.4
             mixingTray?.setTool(tray)
         }
+        mixingTray?.renderer.mixes = (currentTool == .ink || currentTool == .oil) && !t.erase
         // The tool's picture follows its size and colour.
         refreshToolArt()
     }
@@ -2699,12 +2717,26 @@ final class CanvasViewController: UIViewController {
     // MARK: - Eyedropper
 
     @objc private func longPressed(_ g: UILongPressGestureRecognizer) {
-        guard let cv = canvasView else { return }
+        guard let cv = canvasView, let r = renderer else { return }
+        // Not while the Pencil draws or drags.
+        if g.state == .began, cv.isDrawing || r.isMoving { return }
+        eyedropper(g, on: cv, renderer: r)
+    }
+
+    /// Where the eyedropper reads: the canvas or the mixing tray.
+    private weak var pickView: CanvasView?
+    private weak var pickRenderer: Renderer?
+
+    /// A finger (or, on the tray, the Pencil) held still picks the colour
+    /// under it, shown in the loupe, for the current tool when it lifts.
+    private func eyedropper(_ g: UILongPressGestureRecognizer, on cv: CanvasView, renderer r: Renderer) {
+        if g.state != .began, pickView !== cv { return }
         let p = g.location(in: cv)
         switch g.state {
         case .began:
-            // Not while the Pencil draws or drags.
-            guard canvasView?.isDrawing != true, renderer?.isMoving != true else { return }
+            guard !picking else { return }
+            pickView = cv
+            pickRenderer = r
             picking = true
             pickedColor = nil
             applyPickWhenDone = false
@@ -2741,12 +2773,13 @@ final class CanvasViewController: UIViewController {
             pendingPick = p
             return
         }
-        guard let cv = canvasView, let r = renderer else {
+        guard let cv = pickView, let r = pickRenderer else {
             if applyPickWhenDone { finishPick() }
             return
         }
         pickInFlight = true
-        r.pickColor(atViewPoint: p, scale: cv.contentScaleFactor) { [weak self] c in
+        let read = r === renderer ? r.pickColor : r.pickPaint
+        read(p, cv.contentScaleFactor) { [weak self] c in
             guard let self = self else { return }
             self.pickInFlight = false
             guard self.picking else { return }
@@ -3075,6 +3108,16 @@ final class MixingTray: UIView, UIGestureRecognizerDelegate {
             g.delegate = self
             addGestureRecognizer(g)
         }
+        // A finger or the Pencil held still on the tray is the eyedropper.
+        // It moves less than a drag needs to start, so the two don't meet.
+        let hold = UILongPressGestureRecognizer(target: self, action: #selector(held(_:)))
+        hold.minimumPressDuration = 0.45
+        hold.allowableMovement = 8
+        hold.cancelsTouchesInView = false
+        hold.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue),
+                                  NSNumber(value: UITouch.TouchType.pencil.rawValue)]
+        hold.delegate = self
+        addGestureRecognizer(hold)
         accessibilityLabel = "Mixing tray"
     }
 
@@ -3149,6 +3192,15 @@ final class MixingTray: UIView, UIGestureRecognizerDelegate {
 
     @objc private func tapped(_ g: UITapGestureRecognizer) {
         if pull != 0 { settle(at: 0) }
+    }
+
+    /// The eyedropper on the tray (see CanvasViewController.eyedropper).
+    var onHold: ((UILongPressGestureRecognizer) -> Void)?
+
+    @objc private func held(_ g: UILongPressGestureRecognizer) {
+        // The Pencil's dab where it was held goes; the colour is picked.
+        if g.state == .began { canvas.abandonStroke() }
+        onHold?(g)
     }
 
     func gestureRecognizer(_ g: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {

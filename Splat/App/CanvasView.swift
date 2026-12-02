@@ -232,6 +232,16 @@ final class CanvasView: MTKView {
         activeTouch = nil
     }
 
+    /// The mixing tray's eyedropper takes over the Pencil: the stroke it
+    /// had begun goes, and the rest of the touch is ignored.
+    func abandonStroke() {
+        guard activeTouch != nil, moveStart == nil, lasso == nil else { return }
+        if strokeStarted { renderer?.dropStroke() }
+        heldSamples.removeAll()
+        strokeStarted = false
+        activeTouch = nil
+    }
+
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let t = activeTouch, touches.contains(t) else { return }
         if moveStart != nil {

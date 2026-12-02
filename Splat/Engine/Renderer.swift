@@ -334,6 +334,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         case thumbnail(maxSide: Int, completion: (Data?, Int, Int) -> Void)
         case paperSwatch(width: Int, height: Int, completion: (CGImage?) -> Void)
         case pick(center: SIMD2<Int>, radius: Int, completion: (SIMD3<Float>?) -> Void)
+        case pickPaint(center: SIMD2<Int>, radius: Int, completion: (SIMD3<Float>?, Float) -> Void)
         case moveBegin
         case move(SIMD2<Int>)
         case moveCancel
@@ -647,6 +648,21 @@ final class Renderer: NSObject, MTKViewDelegate {
         let m = displayMapping()
         let r = min(max(Int((Float(scale) / max(m.scale, 1e-3)).rounded()), 1), 24)
         edits.append(.pick(center: SIMD2<Int>(Int(c.x), Int(c.y)), radius: r, completion: completion))
+    }
+
+    /// The eyedropper on the mixing tray: the paint under `p`, or nil where
+    /// there is too little of it to tell (the bare tray).
+    func pickPaint(atViewPoint p: CGPoint, scale: CGFloat, completion: @escaping (SIMD3<Float>?) -> Void) {
+        let c = canvasPoint(fromViewPoint: p, scale: scale)
+        guard canvasWidth > 0, c.x >= 0, c.y >= 0, c.x < Float(canvasWidth), c.y < Float(canvasHeight) else {
+            completion(nil)
+            return
+        }
+        let r = min(max(Int(Float(scale) * 3), 2), 24)
+        edits.append(.pickPaint(center: SIMD2<Int>(Int(c.x), Int(c.y)), radius: r) { colour, amount in
+            completion(amount >= 0.25 ? colour : nil)
+        })
+        needsPresent = true
     }
 
     // MARK: - Move tool
@@ -1338,12 +1354,21 @@ final class Renderer: NSObject, MTKViewDelegate {
         if t.kind == .sponge { lastSpongeSeed = t.seed }
         beginStroke(s, tool: t)
         document.beginStroke(tool: t.recorded, sample: documentSample(s))
+        if mixes && t.kind != .sponge {
+            mixColor = t.color
+            mixPoint = s.position
+            requestMixPick()
+        }
     }
 
     func strokeMoved(_ s: StylusSample) {
         guard replay == nil, strokes.isActive else { return }
         strokes.add(s)
         document.addSample(documentSample(s))
+        if mixColor != nil {
+            mixPoint = s.position
+            requestMixPick()
+        }
     }
 
     func strokeEnded(_ s: StylusSample?) {
@@ -1351,6 +1376,87 @@ final class Renderer: NSObject, MTKViewDelegate {
         if let s = s, strokes.isActive { document.addSample(documentSample(s)) }
         document.endStroke()
         endStroke(s)
+        if let s = s, mixColor != nil { mixPoint = s.position }
+        finishMix()
+    }
+
+    // MARK: Mixing (the mixing tray)
+
+    /// The mixing tray: as the brush (ink or oil) moves through paint it
+    /// takes on the colour there, so it lays the mix it is stirring, and
+    /// when it lifts `onMixed` gets the colour under it (sRGB 0...1) to
+    /// carry off the tray.
+    var mixes = false
+    var onMixed: ((SIMD3<Float>) -> Void)?
+    /// The brush's colour during a stroke (linear), nil when not mixing.
+    private var mixColor: SIMD3<Float>?
+    private var mixPoint: SIMD2<Float>?
+    private var mixPickInFlight = false
+    /// How fast the brush takes on the colour under it, per read (about one
+    /// a frame), where the paint covers all of the spot read.
+    private static let mixRate: Float = 0.12
+
+    private var mixRadius: Int {
+        min(max(Int((tool.radius * document.scale * 0.5).rounded()), 2), 24)
+    }
+
+    /// Reads the paint under the brush (one read at a time) and turns the
+    /// brush's colour towards it.
+    private func requestMixPick() {
+        guard !mixPickInFlight, let p = mixPoint, canvasWidth > 0 else { return }
+        mixPickInFlight = true
+        let c = SIMD2<Int>(min(max(Int(p.x), 0), canvasWidth - 1), min(max(Int(p.y), 0), canvasHeight - 1))
+        // Not enqueue: that would end the stroke.
+        edits.append(.pickPaint(center: c, radius: mixRadius) { [weak self] colour, amount in
+            guard let self = self else { return }
+            self.mixPickInFlight = false
+            guard let m = self.mixColor, let colour = colour else { return }
+            let k = min(max(Renderer.mixRate * amount, 0), 1)
+            self.mixColor = m + (Renderer.linear(colour) - m) * k
+        })
+    }
+
+    /// The tray's eyedropper took over a stroke that had just begun: the
+    /// stroke goes, with what it laid, and the brush carries nothing off.
+    func dropStroke() {
+        guard strokes.isActive else { return }
+        mixColor = nil
+        mixPoint = nil
+        undo()
+    }
+
+    /// The stroke has lifted: one last read where it lifted, and the colour
+    /// it carries off (the paint there where there is enough of it).
+    private func finishMix() {
+        guard let m = mixColor, let p = mixPoint, canvasWidth > 0 else {
+            mixColor = nil
+            return
+        }
+        mixColor = nil
+        mixPoint = nil
+        let c = SIMD2<Int>(min(max(Int(p.x), 0), canvasWidth - 1), min(max(Int(p.y), 0), canvasHeight - 1))
+        edits.append(.pickPaint(center: c, radius: mixRadius) { [weak self] colour, amount in
+            guard let self = self else { return }
+            var out = m
+            if let colour = colour {
+                out = m + (Renderer.linear(colour) - m) * min(max(amount * 1.5, 0), 1)
+            }
+            self.onMixed?(Renderer.encoded(out))
+        })
+        needsPresent = true
+    }
+
+    private static func linear(_ c: SIMD3<Float>) -> SIMD3<Float> {
+        func f(_ v: Float) -> Float { v <= 0.04045 ? v / 12.92 : powf((v + 0.055) / 1.055, 2.4) }
+        return SIMD3<Float>(f(c.x), f(c.y), f(c.z))
+    }
+
+    private static func encoded(_ c: SIMD3<Float>) -> SIMD3<Float> {
+        func f(_ v: Float) -> Float {
+            let v = min(max(v, 0), 1)
+            return v <= 0.0031308 ? v * 12.92 : 1.055 * powf(v, 1 / 2.4) - 0.055
+        }
+        return SIMD3<Float>(f(c.x), f(c.y), f(c.z))
     }
 
     private func documentSample(_ s: StylusSample) -> StylusSample {
@@ -1781,6 +1887,10 @@ final class Renderer: NSObject, MTKViewDelegate {
                 compute?.endEncoding()
                 compute = nil
                 encodePick(cb, center: center, radius: radius, completion: completion)
+            case .pickPaint(let center, let radius, let completion):
+                compute?.endEncoding()
+                compute = nil
+                encodePaintPick(cb, center: center, radius: radius, completion: completion)
             case .moveBegin:
                 compute?.endEncoding()
                 compute = nil
@@ -2114,6 +2224,9 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
 
     private func encodeSegment(_ seg: Segment, enc: MTLComputeCommandEncoder, now: Double) {
+        var seg = seg
+        // The mixing tray: the brush lays the colour it has taken on.
+        if let m = mixColor, seg.tool.kind != .sponge { seg.tool.color = m }
         let t = seg.tool
 
         if seg.begins && t.kind != .pencil && !t.erases {
@@ -2620,6 +2733,56 @@ final class Renderer: NSObject, MTKViewDelegate {
             }
             let colour = n > 0 ? SIMD3<Float>(encoded(sum.x / n), encoded(sum.y / n), encoded(sum.z / n)) : nil
             DispatchQueue.main.async { completion(colour) }
+        }
+    }
+
+    /// The paint at a spot (the mixing tray's marks over white): its
+    /// colour, averaged in linear light with each pixel counting as much as
+    /// there is paint on it (how much it hides the paper, or how far from
+    /// white it is, for ink the paper shows through), and how much paint
+    /// there is, 0...1 (0: bare; the colour is nil).
+    private func encodePaintPick(_ cb: MTLCommandBuffer, center: SIMD2<Int>, radius r: Int,
+                                 completion: @escaping (SIMD3<Float>?, Float) -> Void) {
+        let x0 = max(center.x - r, 0), y0 = max(center.y - r, 0)
+        let x1 = min(center.x + r, canvasWidth - 1), y1 = min(center.y + r, canvasHeight - 1)
+        let w = x1 - x0 + 1, h = y1 - y0 + 1
+        let rowBytes = 256
+        guard w > 0, h > 0, w * 4 <= rowBytes, let image = display,
+              let pixels = device.makeBuffer(length: rowBytes * h, options: .storageModeShared),
+              let blit = cb.makeBlitCommandEncoder() else {
+            DispatchQueue.main.async { completion(nil, 0) }
+            return
+        }
+        blit.copy(from: image, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: x0, y: y0, z: 0),
+                  sourceSize: MTLSize(width: w, height: h, depth: 1), to: pixels, destinationOffset: 0,
+                  destinationBytesPerRow: rowBytes, destinationBytesPerImage: rowBytes * h)
+        blit.endEncoding()
+        cb.addCompletedHandler { _ in
+            func linear(_ v: UInt8) -> Float {
+                let c = Float(v) / 255
+                return c <= 0.04045 ? c / 12.92 : powf((c + 0.055) / 1.055, 2.4)
+            }
+            let px = pixels.contents().assumingMemoryBound(to: UInt8.self)
+            let reach = (Float(r) + 0.5) * (Float(r) + 0.5)
+            var sum = SIMD3<Float>(0, 0, 0)
+            var weight: Float = 0, n: Float = 0
+            for j in 0..<h {
+                for i in 0..<w {
+                    let dx = Float(x0 + i - center.x), dy = Float(y0 + j - center.y)
+                    guard dx * dx + dy * dy <= reach else { continue }
+                    let o = j * rowBytes + i * 4
+                    let lowest = Float(min(px[o], px[o + 1], px[o + 2])) / 255
+                    let paint = max(Float(px[o + 3]) / 255, min((1 - lowest) / 0.15, 1))
+                    n += 1
+                    guard paint > 0.03 else { continue }
+                    sum += SIMD3<Float>(linear(px[o]), linear(px[o + 1]), linear(px[o + 2])) * paint
+                    weight += paint
+                }
+            }
+            let amount = n > 0 ? weight / n : 0
+            let mean: SIMD3<Float>? = weight > 0 ? sum / weight : nil
+            let colour = mean.map { Renderer.encoded($0) }
+            DispatchQueue.main.async { completion(colour, amount) }
         }
     }
 
