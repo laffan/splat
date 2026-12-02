@@ -162,6 +162,19 @@ final class Renderer: NSObject, MTKViewDelegate {
     var isRedrawing: Bool { replay != nil }
     /// A document has been handed to `load` and its canvas not made yet:
     /// `document` and the canvas still show the one before.
+    /// The document last handed to `load` or `open`: `document` once its
+    /// canvas is made, which happens on the next refresh. What the app
+    /// shows around the canvas (its notebook, its paper) goes by this.
+    var latestDocument: StrokeDocument {
+        for e in edits.reversed() {
+            switch e {
+            case .load(let doc), .restore(let doc, _): return doc
+            default: continue
+            }
+        }
+        return document
+    }
+
     var hasPendingLoad: Bool {
         edits.contains {
             switch $0 {
