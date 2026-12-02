@@ -675,14 +675,34 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
 
     private static let undoLayerBytes = 8 * 6 + 2
-    private static let maxSnapshotBytes = 768 << 20
+    /// Largest saved canvas: the GPU's buffer limit, and room left in
+    /// memory for it beside the canvas (it is written out in pieces, so
+    /// it is held once). It was a flat 768 MB, which a well-covered page
+    /// at 2x went over, so such pages were redrawn every time they opened.
+    private var maxSnapshotBytes: Int {
+        var limit = device.maxBufferLength
+        #if os(iOS)
+        limit = min(limit, max(Int(os_proc_available_memory()) - (600 << 20), 0))
+        #endif
+        return limit
+    }
 
     private func canRestore(_ snap: CanvasSnapshot, for doc: StrokeDocument) -> Bool {
         let size = doc.canvasSize
         let cs = Int(SPLAT_INK_COARSE)
         return snap.matches(doc) && snap.blockSize == undoBlockSize && snap.layerBytes == Self.undoLayerBytes &&
             snap.coarseW == (size.width + cs - 1) / cs && snap.coarseH == (size.height + cs - 1) / cs &&
-            snap.payload.count <= device.maxBufferLength
+            snap.payload.count <= device.maxBufferLength && snapshotFitsInMemory(snap.payload.count)
+    }
+
+    /// Room to copy a saved canvas of `bytes` in (it is read into memory
+    /// first, then into a buffer for the GPU).
+    private func snapshotFitsInMemory(_ bytes: Int) -> Bool {
+        #if os(iOS)
+        return bytes <= Int(os_proc_available_memory()) - (400 << 20)
+        #else
+        return true
+        #endif
     }
 
     /// The canvas as it stands, to save beside its document so it opens
@@ -915,6 +935,8 @@ final class Renderer: NSObject, MTKViewDelegate {
             return
         }
         replay = r
+        // The ink is stepped on the redraw's clock from here on.
+        inkTiles.shiftClock(by: r.epoch - now)
         onRedrawProgress?(0)
     }
 
@@ -1000,7 +1022,11 @@ final class Renderer: NSObject, MTKViewDelegate {
         guard let r = replay else { return }
         replay = nil
         r.doc.resetUndoToEnd(levels: undoStack.count)
-        documentEpoch = CACurrentMediaTime() - max(r.clock, r.doc.duration) - 1
+        let now = CACurrentMediaTime()
+        // Ink still wet at the end of the redraw carries on drying on the
+        // live clock, from where the redraw left it.
+        inkTiles.shiftClock(by: now - (r.epoch + r.clock))
+        documentEpoch = now - max(r.clock, r.doc.duration) - 1
         needsFullComposite = true
         needsPresent = true
         onRedrawProgress?(nil)
@@ -2108,7 +2134,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         let coarseRow = CanvasSnapshot.coarseRowBytes(coarseW)
         let coarseBytes = coarseRow * coarseH
         let total = blocks.count * blockBytes + 2 * coarseBytes
-        guard layerBytes == Self.undoLayerBytes, total <= min(Self.maxSnapshotBytes, device.maxBufferLength),
+        guard layerBytes == Self.undoLayerBytes, total <= maxSnapshotBytes,
               let buffer = device.makeBuffer(length: total, options: .storageModeShared),
               let blit = cb.makeBlitCommandEncoder() else { fail(); return }
         for (i, b) in blocks.enumerated() {

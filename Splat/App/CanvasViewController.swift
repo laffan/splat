@@ -120,7 +120,12 @@ final class CanvasViewController: UIViewController {
     // was still wet (then it is saved again once dry).
     private var canvasSavedAt: [UUID: Date] = [:]
     private var canvasSavedWet: Set<UUID> = []
-    private var canvasSaving = false
+    /// Canvases read back from the GPU but not yet handed to the library,
+    /// and what waits for them (opening another drawing waits, so the one
+    /// left is on disk before anything reads it).
+    private var canvasSaving = 0
+    private var canvasRequestedAt: [UUID: Date] = [:]
+    private var afterCanvasSaves: [() -> Void] = []
     private static let canvasSaveDelay: TimeInterval = 3
     private var autosaveTimer: Timer?
     /// The grid of drawings the app opens to (over the canvas).
@@ -1361,10 +1366,17 @@ final class CanvasViewController: UIViewController {
 
     /// Saves the current drawing, then reads the chosen one and redraws it.
     private func openDocument(_ id: UUID) {
-        guard let r = renderer, !opening else { return }
+        guard renderer != nil, !opening else { return }
         autosave(force: true)
         opening = true
         showBusy(0, "Opening")
+        // The drawing left is read back and written before this one is read
+        // (it may be this one, opened again straight away).
+        whenCanvasSaved { [weak self] in self?.readAndOpen(id) }
+    }
+
+    private func readAndOpen(_ id: UUID) {
+        guard let r = renderer else { return }
         library.open(id, progress: { [weak self] p in
             guard let self = self, self.opening, !(self.renderer?.isRedrawing ?? false) else { return }
             self.showBusy(0.1 * p, "Opening")
@@ -1583,7 +1595,7 @@ final class CanvasViewController: UIViewController {
         if !force && canvasView?.isDrawing == true { return }
         let doc = r.document
         let settled = Date().timeIntervalSince(doc.modified) > Self.canvasSaveDelay
-        if force || settled { saveCanvas() }
+        if force || settled { saveCanvas(force: force) }
         guard doc.size.x > 0, doc.modified > (savedAt[doc.id] ?? .distantPast) else { return }
         guard !doc.isEmpty || library.contains(doc.id) else { return }
         savedAt[doc.id] = doc.modified
@@ -1602,25 +1614,47 @@ final class CanvasViewController: UIViewController {
 
     /// Saves the canvas beside the drawing if it changed since it was last
     /// saved, or was saved wet and the ink has dried. `done` runs on the
-    /// main queue once it is written (or nothing needed writing).
-    private func saveCanvas(done: (() -> Void)? = nil) {
-        guard let r = renderer, !canvasSaving, !opening, r.isQuiet, !r.hasPendingLoad,
-              canvasView?.isDrawing != true else { done?(); return }
+    /// main queue once it is written (or nothing needed writing). `force`
+    /// (leaving the drawing) saves even while an earlier save is under way
+    /// or edits are still queued: the snapshot is taken after them, before
+    /// the next drawing replaces the canvas.
+    private func saveCanvas(force: Bool = false, done: (() -> Void)? = nil) {
+        guard let r = renderer, !opening, !r.isRedrawing, !r.hasPendingLoad,
+              force || (canvasSaving == 0 && r.isQuiet && canvasView?.isDrawing != true) else { done?(); return }
         let doc = r.document
         let id = doc.id
-        let changed = doc.modified != canvasSavedAt[id]
-        let dried = canvasSavedWet.contains(id) && !r.isWet
+        // A save of this version already under way counts as saved.
+        let requested = canvasRequestedAt[id]
+        let changed = doc.modified != (requested ?? canvasSavedAt[id])
+        let dried = canvasSavedWet.contains(id) && !r.isWet && requested == nil
         guard !doc.isEmpty, library.contains(id), changed || dried else { done?(); return }
-        canvasSaving = true
+        canvasSaving += 1
+        let version = doc.modified
+        canvasRequestedAt[id] = version
         r.snapshot { [weak self] id, snap in
             guard let self = self else { return }
-            self.canvasSaving = false
+            defer { self.canvasSaveFinished() }
+            if self.canvasRequestedAt[id] == version { self.canvasRequestedAt[id] = nil }
             guard let snap = snap, self.library.contains(id) else { done?(); return }
             self.library.saveCanvas(id, snap)
             self.canvasSavedAt[id] = Date(timeIntervalSince1970: snap.modified)
             if snap.wet { self.canvasSavedWet.insert(id) } else { self.canvasSavedWet.remove(id) }
             if let done = done { self.library.afterCanvasWrites(done) }
         }
+    }
+
+    private func canvasSaveFinished() {
+        canvasSaving = max(canvasSaving - 1, 0)
+        guard canvasSaving == 0, !afterCanvasSaves.isEmpty else { return }
+        let waiting = afterCanvasSaves
+        afterCanvasSaves.removeAll()
+        waiting.forEach { $0() }
+    }
+
+    /// Runs `f` once every canvas being saved has been handed to the
+    /// library (whose reads wait for its writes).
+    private func whenCanvasSaved(_ f: @escaping () -> Void) {
+        if canvasSaving == 0 { f() } else { afterCanvasSaves.append(f) }
     }
 
     @objc private func appWillPause() {
@@ -1633,10 +1667,14 @@ final class CanvasViewController: UIViewController {
             app.endBackgroundTask(task)
             task = .invalid
         }
-        saveCanvas {
+        let end = {
             guard task != .invalid else { return }
             app.endBackgroundTask(task)
             task = .invalid
+        }
+        whenCanvasSaved { [weak self] in
+            guard let self = self else { end(); return }
+            self.library.afterCanvasWrites(end)
         }
     }
 

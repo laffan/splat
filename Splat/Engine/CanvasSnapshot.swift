@@ -50,8 +50,16 @@ struct CanvasSnapshot {
     }
 
     func encoded() -> Data {
+        var d = header()
+        d.append(payload)
+        return d
+    }
+
+    /// Everything before the payload (`encoded` is this and the payload),
+    /// so a large canvas can be written out without being copied whole.
+    func header() -> Data {
         var d = Data()
-        d.reserveCapacity(96 + 4 * (blocks.count + solubleTiles.count + oilTiles.count) + payload.count)
+        d.reserveCapacity(96 + 4 * (blocks.count + solubleTiles.count + oilTiles.count))
         func u32(_ v: UInt32) { withUnsafeBytes(of: v.littleEndian) { d.append(contentsOf: $0) } }
         func i32(_ v: Int) { u32(UInt32(bitPattern: Int32(clamping: v))) }
         func list(_ l: [UInt32]) { u32(UInt32(l.count)); for v in l { u32(v) } }
@@ -60,7 +68,6 @@ struct CanvasSnapshot {
         i32(eventCount); i32(width); i32(height); i32(blockSize); i32(layerBytes)
         i32(coarseW); i32(coarseH); i32(surface); u32(wet ? 1 : 0)
         list(blocks); list(solubleTiles); list(oilTiles)
-        d.append(payload)
         return d
     }
 
@@ -93,7 +100,7 @@ struct CanvasSnapshot {
         let s = CanvasSnapshot(modified: modified, eventCount: events, width: w, height: h, blockSize: bs,
                                layerBytes: lb, coarseW: cw, coarseH: ch, surface: surface, wet: wet != 0,
                                blocks: blocks, solubleTiles: soluble, oilTiles: oil,
-                               payload: data.subdata(in: at..<data.endIndex))
+                               payload: data[at..<data.endIndex])   // shares the bytes, no copy
         return s.payload.count == s.expectedPayload ? s : nil
     }
 }

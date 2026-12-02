@@ -17,6 +17,7 @@
 // canvases through a second one, so compressing them never holds up the
 // strokes.
 
+import Compression
 import UIKit
 
 final class DocumentLibrary {
@@ -233,12 +234,39 @@ final class DocumentLibrary {
     }
 
     /// Saves the canvas as it stands (Renderer.snapshot) beside its strokes.
+    /// The canvas is compressed as it is written, a few megabytes at a
+    /// time, so a large one is never held twice.
     func saveCanvas(_ id: UUID, _ snapshot: CanvasSnapshot) {
         let target = url(id, "canvas")
         canvasQueue.async {
-            let raw = snapshot.encoded() as NSData
-            guard let packed = try? raw.compressed(using: .lzfse) else { return }
-            try? (packed as Data).write(to: target, options: .atomic)
+            let files = FileManager.default
+            let partial = target.deletingPathExtension().appendingPathExtension("canvas-partial")
+            files.createFile(atPath: partial.path, contents: nil)
+            guard let handle = try? FileHandle(forWritingTo: partial) else { return }
+            var written = false
+            do {
+                let filter = try OutputFilter(.compress, using: .lzfse, bufferCapacity: 1 << 20) { chunk in
+                    if let chunk = chunk { try handle.write(contentsOf: chunk) }
+                }
+                try filter.write(snapshot.header())
+                let payload = snapshot.payload
+                let piece = 8 << 20
+                var at = payload.startIndex
+                while at < payload.endIndex {
+                    let next = min(at + piece, payload.endIndex)
+                    try filter.write(payload[at..<next])
+                    at = next
+                }
+                try filter.finalize()
+                written = true
+            } catch {}
+            try? handle.close()
+            guard written else { try? files.removeItem(at: partial); return }
+            if files.fileExists(atPath: target.path) {
+                if (try? files.replaceItemAt(target, withItemAt: partial)) == nil { try? files.removeItem(at: partial) }
+            } else if (try? files.moveItem(at: partial, to: target)) == nil {
+                try? files.removeItem(at: partial)
+            }
         }
     }
 
@@ -249,9 +277,26 @@ final class DocumentLibrary {
 
     /// The saved canvas, if there is one and it can be read (background).
     private func readCanvas(_ id: UUID) -> CanvasSnapshot? {
-        guard let packed = try? Data(contentsOf: url(id, "canvas"), options: .mappedIfSafe),
-              let raw = try? (packed as NSData).decompressed(using: .lzfse) else { return nil }
+        guard let packed = try? Data(contentsOf: url(id, "canvas"), options: .mappedIfSafe) else { return nil }
+        // Decompressed as a stream (as it is written); NSData's one-shot
+        // form is kept for canvases it wrote.
+        if let raw = Self.decompress(packed), let snap = CanvasSnapshot.decode(raw) { return snap }
+        guard let raw = try? (packed as NSData).decompressed(using: .lzfse) else { return nil }
         return CanvasSnapshot.decode(raw as Data)
+    }
+
+    private static func decompress(_ packed: Data) -> Data? {
+        var at = packed.startIndex
+        guard let filter = try? InputFilter(.decompress, using: .lzfse, bufferCapacity: 1 << 20, readingFrom: { length in
+            let end = min(at + length, packed.endIndex)
+            defer { at = end }
+            return end > at ? packed[at..<end] : nil
+        }) else { return nil }
+        var out = Data()
+        do {
+            while let page = try filter.readData(ofLength: 8 << 20) { out.append(page) }
+        } catch { return nil }
+        return out.isEmpty ? nil : out
     }
 
     /// Reads a drawing's strokes, and its saved canvas, in the background.
