@@ -33,10 +33,13 @@ public struct RecordedTool {
     public var shape: Float
     /// Pencil: a water-soluble lead.
     public var soluble: Bool
+    /// The other end of the tool (a double tap on the Pencil's barrel):
+    /// the pencil and ink brush erase, the oil brush carries solvent.
+    public var erase: Bool
 
     public init(kind: ToolKind, radius: Float, load: Float, water: Float, presence: Float,
                 paintDensity: Float = 0.5, color: SIMD3<Float>, seed: Float, shape: Float = 0,
-                soluble: Bool = false) {
+                soluble: Bool = false, erase: Bool = false) {
         self.kind = kind
         self.radius = radius
         self.load = load
@@ -47,6 +50,7 @@ public struct RecordedTool {
         self.seed = seed
         self.shape = shape
         self.soluble = soluble
+        self.erase = erase
     }
 }
 
@@ -385,8 +389,8 @@ public final class StrokeDocument {
 /// undo its last strokes as after a redraw.
 extension StrokeDocument {
     private static let magic: UInt32 = 0x544C_5053   // "SPLT"
-    // 2: move events.
-    private static let fileVersion: UInt32 = 2
+    // 2: move events. 3: eraser and solvent strokes (bit 1 of the tool flags).
+    private static let fileVersion: UInt32 = 3
 
     public enum FileError: Error { case notADocument, newerVersion, damaged }
 
@@ -411,7 +415,7 @@ extension StrokeDocument {
                 w.u8(UInt8(t.kind.rawValue))
                 for v in [t.radius, t.load, t.water, t.presence, t.paintDensity,
                           t.color.x, t.color.y, t.color.z, t.seed, t.shape] { w.f32(v) }
-                w.u8(t.soluble ? 1 : 0)
+                w.u8((t.soluble ? 1 : 0) | (t.erase ? 2 : 0))
                 if let r = s.resume { w.u8(1); w.f32(r.reservoir); w.f32(r.travel) } else { w.u8(0) }
                 w.u32(UInt32(s.samples.count))
                 for p in s.samples {
@@ -458,10 +462,10 @@ extension StrokeDocument {
                 guard let kind = ToolKind(rawValue: Int(try r.u8())) else { throw FileError.damaged }
                 var v: [Float] = []
                 for _ in 0..<10 { v.append(try r.f32()) }
-                let soluble = try r.u8() != 0
+                let flags = try r.u8()
                 let tool = RecordedTool(kind: kind, radius: v[0], load: v[1], water: v[2], presence: v[3],
                                         paintDensity: v[4], color: SIMD3(v[5], v[6], v[7]), seed: v[8],
-                                        shape: v[9], soluble: soluble)
+                                        shape: v[9], soluble: flags & 1 != 0, erase: flags & 2 != 0)
                 var resume: StrokeResume?
                 if try r.u8() != 0 { resume = StrokeResume(reservoir: try r.f32(), travel: try r.f32()) }
                 let n = Int(try r.u32())

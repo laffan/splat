@@ -37,15 +37,19 @@ check:
 $(BUILD)/media_test: media_test.cpp engine.cpp engine.h $(SHADERS)/SplatCore.h $(SHADERS)/SplatCompat.h $(SHADERS)/SplatTypes.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) media_test.cpp engine.cpp -o $@
 
+$(BUILD)/erase_test: erase_test.cpp engine.cpp engine.h $(SHADERS)/SplatCore.h $(SHADERS)/SplatCompat.h $(SHADERS)/SplatTypes.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) erase_test.cpp engine.cpp -o $@
+
 STROKE_TEST_SRC := ../Splat/Engine/StrokeEngine.swift ../Splat/Engine/CanvasTiles.swift \
                    ../Splat/Engine/ImageExport.swift ../Splat/Engine/StrokeDocument.swift
 
 $(BUILD)/stroke_test: stroke_test/main.swift $(STROKE_TEST_SRC) | $(BUILD)
 	$(SWIFTC) -O $(STROKE_TEST_SRC) stroke_test/main.swift -o $@
 
-test: $(BUILD)/media_test $(BUILD)/stroke_test
+test: $(BUILD)/media_test $(BUILD)/erase_test $(BUILD)/stroke_test
 	$(BUILD)/stroke_test
 	OMP_NUM_THREADS=1 $(BUILD)/media_test
+	$(BUILD)/erase_test
 
 run: all
 	@for sc in $(SCENARIOS); do \

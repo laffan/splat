@@ -152,7 +152,9 @@ typedef struct {
     float presence;         // ink: 0 = smooth film .. 1 = strong hair marks
     float paintDensity;     // oil: 0 = soft paint that levels smooth .. 1 = stiff impasto
     float shape;            // sponge: outline, 0 = roughly round, 1 = roughly square, 2 = torn
-} SplatToolParams;          // 48 bytes
+    float erase;            // 1: the pencil and ink take away instead of laying down, the oil brush carries solvent
+    float padT1, padT2, padT3;
+} SplatToolParams;          // 64 bytes
 
 // ---------------------------------------------------------------------------
 // Uniform block passed (setBytes) to every compute kernel.
@@ -177,7 +179,7 @@ typedef struct {
     int   coarseH;
     simd_float2 paperOrigin; // canvas pixel offset of this canvas on the sheet
     simd_float2 pad2;
-} SplatUniforms;            // 272 bytes
+} SplatUniforms;            // 288 bytes
 
 // ---------------------------------------------------------------------------
 // Uniforms for drawing the composited canvas into the view.

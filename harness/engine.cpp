@@ -163,6 +163,12 @@ void Engine::pencil(const std::vector<SplatDab>& dabs)
                 kSum += o.k;
                 bSum += o.burnish;
             }
+            if (U.tool.erase > 0.5f) {
+                // As k_pencil: the eraser end.
+                if (kSum > 0.0f && sf.x > 0.0f)
+                    surf.write(toHalf(f4(pencilErase(sf.x, sf.y, kSum, pa.x), sf.y, sf.z, sf.w)), xx, y);
+                continue;
+            }
             if (kSum <= 0.0f && bSum <= 0.0f) continue;
             float2 gb = pencilAccumulate(sf.x, sf.y, kSum, bSum);
             surf.write(toHalf(f4(gb.x, gb.y, sf.z, sf.w)), xx, y);
@@ -191,6 +197,20 @@ void Engine::inkDeposit(const std::vector<SplatDab>& dabs, double now)
         for (int xx = r.x0; xx < r.x1; ++xx) {
             float2 x = f2(float(xx) + 0.5f, float(y) + 0.5f);
             float4 w4 = ink.read(xx, y);
+            if (U.tool.erase > 0.5f && !sponge) {
+                // As k_inkDeposit: the brush eraser.
+                float keep = 1.0f;
+                for (const SplatDab& d : dabs) {
+                    float2 rel = x - d.pos;
+                    if (dot(rel, rel) > reach * reach) continue;
+                    keep *= inkEraseKeep(x, d, U.tool, U.surface);
+                }
+                if (keep >= 1.0f) continue;
+                float4 st = stain.read(xx, y);
+                if (st.x + st.y + st.z + st.w > 0.0f) stain.write(store16(st * keep, xx, y, 7), xx, y);
+                if (w4.w > 0.0f || w4.x + w4.y + w4.z > 0.0f) ink.write(store16(w4 * keep, xx, y, 0), xx, y);
+                continue;
+            }
             if (sponge) {
                 // As k_inkDeposit: the sponge lifts wet ink out of the
                 // paper into the film, then drinks.
@@ -644,6 +664,32 @@ static float4 sampleBrushInk(const Tex4& brush, float2 uv)
 }
 
 // k_oilBrush followed by k_oilCanvas, then swap brush buffers.
+// k_solvent
+void Engine::solventDab(const SplatDab& dab)
+{
+    U.dab = dab;
+    const float R = U.tool.radius;
+    Rect r = dabRect({dab}, R * 1.42f + 3.0f);
+    #pragma omp parallel for schedule(dynamic, 4)
+    for (int y = r.y0; y < r.y1; ++y) {
+        for (int xx = r.x0; xx < r.x1; ++xx) {
+            float2 x = f2(float(xx) + 0.5f, float(y) + 0.5f);
+            float2 uv = oilLocal(x, dab, R);
+            if (std::abs(uv.x) >= 1.0f || std::abs(uv.y) >= 1.0f) continue;
+            float4 sf = surf.read(xx, y);
+            float4 ol = oil.read(xx, y);
+            float4 bs = base.read(xx, y);
+            if (ol.w <= 0.0f && sf.z <= 0.0f && bs.w >= 1.0f) continue;
+            float w = solventWork(x, uv, dab, U.tool, paper.read(xx, y).x, ol.w + sf.z, U.surface);
+            if (w <= 0.0f) continue;
+            SolventOut o = solventLift(w, bs, ol, sf.z);
+            base.write(toHalf(o.base), xx, y);
+            oil.write(o.oil, xx, y);
+            surf.write(toHalf(f4(sf.x, sf.y, o.dryH, sf.w)), xx, y);
+        }
+    }
+}
+
 void Engine::brushDab(const SplatDab& dab, int mode, double now)
 {
     ++frameSeed;

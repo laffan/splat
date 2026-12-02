@@ -51,6 +51,14 @@ final class CanvasViewController: UIViewController {
     ]
     /// The brush palette's buttons, one per tool.
     private var paletteButtons: [ToolKind: UIButton] = [:]
+    /// The other end of the current tool, picked with a double tap on the
+    /// Pencil's barrel: the pencil and the ink brush erase, the oil brush
+    /// carries solvent. Choosing a tool goes back to its drawing end.
+    private var erasing = false
+    private var lastPencilTap: TimeInterval = 0
+    private static let eraseSymbols: [ToolKind: String] = [.pencil: "eraser", .ink: "eraser.fill", .oil: "drop.fill"]
+    private static let eraseNames: [ToolKind: String] = [.pencil: "Pencil eraser", .ink: "Brush eraser",
+                                                         .oil: "Solvent"]
     private var canvasButton = UIButton()
     private var canvasSettings: CanvasSettingsViewController?
     private let surfaceControl = UISegmentedControl(items: ["Flat", "Graph", "Watercolor", "Dot"])
@@ -193,6 +201,10 @@ final class CanvasViewController: UIViewController {
         cv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         view.addSubview(cv)
         canvasView = cv
+        // A double tap on the Pencil's barrel turns the tool around.
+        let pencilTap = UIPencilInteraction()
+        pencilTap.delegate = self
+        cv.addInteraction(pencilTap)
         r.onRedrawProgress = { [weak self] p in self?.redrawProgress(p) }
 
         // Fingers navigate (the Pencil draws).
@@ -949,6 +961,7 @@ final class CanvasViewController: UIViewController {
 
     private func selectTool(_ kind: ToolKind) {
         currentTool = kind
+        erasing = false
         if kind != .sponge { lastColorTool = kind }
         setMoveMode(false)
         updateToolPalette()
@@ -1007,7 +1020,8 @@ final class CanvasViewController: UIViewController {
         var t = ToolState(kind: currentTool, radius: p.radius, load: p.load, water: p.water,
                           presence: p.presence, paintDensity: p.paintDensity,
                           color: Self.linear(p.color), shape: p.shape,
-                          soluble: currentTool == .pencil && p.soluble)
+                          soluble: currentTool == .pencil && p.soluble,
+                          erase: erasing && Self.eraseSymbols[currentTool] != nil)
         t.keptSeed = currentTool == .sponge ? p.keptSeed : nil
         renderer?.tool = t
     }
@@ -1045,7 +1059,31 @@ final class CanvasViewController: UIViewController {
             config?.baseForegroundColor = on ? UIColor.white : UIColor.label
             b.configuration = config
             b.accessibilityTraits = on ? [.button, .selected] : .button
+            if let kind {
+                // The selected tool's icon shows which end is in use.
+                let reversed = erasing && kind == currentTool
+                let symbol = reversed ? Self.eraseSymbols[kind] : Self.toolSymbols[kind]
+                if let symbol { config?.image = UIImage(systemName: symbol) }
+                b.configuration = config
+                b.accessibilityLabel = reversed ? Self.eraseNames[kind] : Self.toolNames[kind]
+                b.largeContentTitle = b.accessibilityLabel
+            }
         }
+    }
+
+    /// The double tap on the Pencil: switch the current tool between its
+    /// drawing end and its eraser (or solvent). Taps while drawing, in the
+    /// move tool or with a tool that has no other end are ignored, as is
+    /// the double tap when the system setting says to ignore it.
+    fileprivate func pencilDoubleTapped() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastPencilTap > 0.2 else { return }   // one tap, reported twice
+        lastPencilTap = now
+        guard UIPencilInteraction.preferredTapAction != .ignore,
+              !moveMode, Self.eraseSymbols[currentTool] != nil else { return }
+        erasing.toggle()
+        updateToolPalette()
+        pushTool()
     }
 
     @objc private func canvasTapped() {
@@ -1957,6 +1995,17 @@ final class CanvasViewController: UIViewController {
         f.dateFormat = "yyyy-MM-dd HH.mm.ss"
         return f
     }()
+}
+
+extension CanvasViewController: UIPencilInteractionDelegate {
+    @available(iOS 17.5, *)
+    func pencilInteraction(_ interaction: UIPencilInteraction, didReceiveTap tap: UIPencilInteraction.Tap) {
+        pencilDoubleTapped()
+    }
+
+    func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
+        pencilDoubleTapped()
+    }
 }
 
 /// Canvas settings, shown as a popover under the Canvas button: a tab per

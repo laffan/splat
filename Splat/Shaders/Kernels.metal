@@ -169,6 +169,12 @@ kernel void k_pencil(constant SplatUniforms& U               [[buffer(BUF_UNIFOR
         kSum += o.k;
         bSum += o.burnish;
     }
+    if (U.tool.erase > 0.5f) {
+        // The eraser end: takes graphite in the lead's own grain.
+        if (kSum <= 0.0f || sf.x <= 0.0f) return;
+        surf.write(splat::f4(splat::pencilErase(sf.x, sf.y, kSum, pa.x), sf.y, sf.z, sf.w), c);
+        return;
+    }
     if (kSum <= 0.0f && bSum <= 0.0f) return;
     float2 gb = splat::pencilAccumulate(sf.x, sf.y, kSum, bSum);
     surf.write(splat::f4(gb.x, gb.y, sf.z, sf.w), c);
@@ -206,6 +212,18 @@ kernel void k_inkDeposit(constant SplatUniforms& U                [[buffer(BUF_U
     float2 x = splat::toF2(p) + 0.5f;
 
     float4 wet = ink.read(c);
+    if (U.tool.erase > 0.5f) {
+        // The brush eraser: takes dried and wet ink under its nib.
+        float keep = 1.0f;
+        for (uint mask = bin.y; mask != 0; mask &= mask - 1u) {
+            keep *= splat::inkEraseKeep(x, dabs[ctz(mask)], U.tool, U.surface);
+        }
+        if (keep >= 1.0f) return;
+        float4 st = stain.read(c);
+        if (st.x + st.y + st.z + st.w > 0.0f) stain.write(splat::halfDither(st * keep, ditherSeed(p, U) + 7U), c);
+        if (wet.w > 0.0f || wet.x + wet.y + wet.z > 0.0f) ink.write(splat::halfDither(wet * keep, ditherSeed(p, U)), c);
+        return;
+    }
     if (U.tool.kind == SPLAT_TOOL_SPONGE) {
         // The sponge only takes: its walls lift wet ink out of the paper
         // into the film, and it drinks the water and the pigment in it.
@@ -873,6 +891,38 @@ kernel void k_oilCanvas(constant SplatUniforms& U                     [[buffer(B
     surf.write(splat::f4(0.0f, sf.y, sf.z, relief), c);
     stain.write(float4(0.0f), c);
     ink.write(splat::halfDither(wet, seed), c);
+}
+
+// ---------------------------------------------------------------------------
+// The oil brush loaded with solvent: one dab over its rectangle. It lifts
+// wet and dried paint unevenly (splat::solventLift) and trades nothing
+// with the brush.
+// ---------------------------------------------------------------------------
+kernel void k_solvent(constant SplatUniforms& U                [[buffer(BUF_UNIFORMS)]],
+                      texture2d<float, access::read> paper      [[texture(TEX_PAPER)]],
+                      texture2d<float, access::read_write> base [[texture(TEX_BASE)]],
+                      texture2d<float, access::read_write> surf [[texture(TEX_SURF)]],
+                      texture2d<float, access::read_write> oil  [[texture(TEX_OIL)]],
+                      uint2 gid [[thread_position_in_grid]])
+{
+    if (int(gid.x) >= U.rectSize.x || int(gid.y) >= U.rectSize.y) return;
+    int2 p = U.rectOrigin + splat::toI2(gid);
+    if (!insideCanvas(p, U)) return;
+    uint2 c = splat::toU2(p);
+    float2 x = splat::toF2(p) + 0.5f;
+    float2 uv = splat::oilLocal(x, U.dab, U.tool.radius);
+    if (abs(uv.x) >= 1.0f || abs(uv.y) >= 1.0f) return;
+
+    float4 sf = surf.read(c);
+    float4 ol = oil.read(c);
+    float4 bs = base.read(c);
+    if (ol.w <= 0.0f && sf.z <= 0.0f && bs.w >= 1.0f) return;
+    float w = splat::solventWork(x, uv, U.dab, U.tool, paper.read(c).x, ol.w + sf.z, U.surface);
+    if (w <= 0.0f) return;
+    splat::SolventOut o = splat::solventLift(w, bs, ol, sf.z);
+    base.write(o.base, c);
+    oil.write(o.oil, c);
+    surf.write(splat::f4(sf.x, sf.y, o.dryH, sf.w), c);
 }
 
 // ---------------------------------------------------------------------------

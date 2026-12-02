@@ -70,6 +70,7 @@ struct Engine {
     void oilBrushLoad(const SplatDab& first, float load, int mode = SPLAT_EXCHANGE_OIL);
     void brushDab(const SplatDab& d, int mode, double now = 0);    // k_oilBrush + k_oilCanvas (oil, ink or sponge)
     void oilDab(const SplatDab& d, double now = 0) { brushDab(d, SPLAT_EXCHANGE_OIL, now); }
+    void solventDab(const SplatDab& d);                             // k_solvent
     void dryAll();
     void composite(std::vector<uint8_t>& rgb) const;
     // Transparent export: composite on flat white, then white-to-alpha.

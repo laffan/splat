@@ -920,6 +920,29 @@ SPL_INLINE float inkBrushContact(float2 x, SplatDab d, SplatToolParams T, SplatS
     return q >= 1.0f ? 0.0f : sqrt(1.0f - q);
 }
 
+// The ink brush turned into an eraser (a double tap on the barrel): a
+// brush of the same size and the same pressure law (a fine point at a
+// light touch, its full belly pressed down) that takes ink away, dried
+// and wet. Its hairs mark what it leaves as the brush marks what it lays.
+// Returns the share of ink left at x after this dab.
+SPL_CONSTANT float INK_ERASE = 3.0f;      // ink taken per unit of contact and travel
+
+SPL_INLINE float inkEraseKeep(float2 x, SplatDab d, SplatToolParams T, SplatSurfaceParams S)
+{
+    float p = saturate(d.pressure);
+    float r = max(T.radius * (0.07f + 0.93f * p * (0.75f + 0.25f * p)), 0.8f);
+    float2 nib = inkNibCoords(x, d, T, S.resScale, r);
+    float q = nib.x * nib.x + nib.y * nib.y;
+    if (q >= 1.0f) return 1.0f;
+    float prof = sqrt(1.0f - q);
+    float size = r / max(S.resScale, 0.05f);
+    float hairs = inkHairs(clamp(nib.y, -1.0f, 1.0f), d.seed, size, d.travel / max(r, 1.0f));
+    float lines = mix(1.0f, saturate(0.35f + 1.3f * hairs), 0.75f * saturate(T.presence));
+    float travel = 0.62f * min(d.ds / r, 1.0f);
+    float dwell = (2.0f + 6.0f * p) * max(d.dt, 0.0f);
+    return exp(-INK_ERASE * prof * lines * (0.4f + 0.6f * p) * (travel + dwell));
+}
+
 // ---------------------------------------------------------------------------
 // Ink transport on two grids
 // ---------------------------------------------------------------------------
@@ -1684,6 +1707,64 @@ SPL_INLINE float oilContact(float2 uv, SplatDab d, SplatToolParams T, float pape
     return shape * bristle * gate;
 }
 
+// The oil brush loaded with solvent (a double tap on the barrel). It
+// softens the paint it touches and lifts it, but not cleanly: it bites
+// first on the tops of the tooth and along the bristles (oilContact),
+// the solvent pools in blotches, some of them fixed in the paint itself,
+// and the paint it dissolves from the wet layer is left behind as a thin
+// glaze of its colour. Dried paint gives way slower than wet.
+SPL_CONSTANT float SOLVENT_WET   = 4.5f;   // wet paint lifted per unit of work
+SPL_CONSTANT float SOLVENT_DRY   = 0.75f;  // dried paint lifted per unit of work
+SPL_CONSTANT float SOLVENT_GLAZE = 0.35f;  // share of the lifted paint's cover left as a glaze
+
+// Work the solvent does at canvas point x (brush space uv) this dab.
+SPL_INLINE float solventWork(float2 x, float2 uv, SplatDab d, SplatToolParams T, float paperH,
+                             float paint, SplatSurfaceParams S)
+{
+    float k = oilContact(uv, d, T, paperH, paint, 0.7f, S);
+    if (k <= 0.0f) return 0.0f;
+    float p = saturate(d.pressure);
+    float R = max(T.radius, 1.0f);
+    float scale = 1.0f / (18.0f * max(S.resScale, 0.05f));
+    uint s = uint(d.seed * 65535.0f);
+    // Blotches: half of them belong to the paint (the same on every pass),
+    // half to this brushful of solvent.
+    float pool = saturate(0.55f + 1.25f * fbm(x * scale, 3, 4409U) + 0.85f * fbm(x * scale * 1.7f, 2, s + 91U));
+    float travel = min(d.ds / (R * oilFootprint(p)), 1.0f);
+    float dwell = 1.5f * max(d.dt, 0.0f);
+    return k * pool * (0.35f + 0.65f * p) * (travel + dwell);
+}
+
+struct SolventOut {
+    float4 base;
+    float4 oil;
+    float  dryH;
+};
+
+SPL_INLINE SolventOut solventLift(float w, float4 base, float4 oil, float dryH)
+{
+    SolventOut o;
+    o.base = base;
+    o.oil = oil;
+    o.dryH = dryH;
+    if (w <= 0.0f) return o;
+    // Wet paint dissolves and comes away, leaving a glaze of its colour.
+    if (oil.w > 0.0f) {
+        float removed = oil.w * (1.0f - exp(-SOLVENT_WET * w));
+        float g = SOLVENT_GLAZE * oilCoverage(removed);
+        o.base = f4(lerp(base.xyz, oil.xyz, g), base.w * (1.0f - g));
+        o.oil = f4(oil.xyz, oil.w - removed);
+    }
+    // Dried paint (what the base holds over the paper, and its height)
+    // under what wet paint is left.
+    float lift = (1.0f - exp(-SOLVENT_DRY * w)) * (1.0f - oilCoverage(o.oil.w));
+    if (dryH > 0.0f || o.base.w < 1.0f) {
+        o.base = f4(lerp(o.base.xyz, float3(1.0f), lift), o.base.w + (1.0f - o.base.w) * lift);
+        o.dryH = dryH * (1.0f - lift);
+    }
+    return o;
+}
+
 struct OilSide {
     float3 c;
     float  v;
@@ -1965,6 +2046,19 @@ SPL_INLINE float2 pencilAccumulate(float g, float burnish, float kSum, float bSu
     float g2 = GRAPHITE_MAX - max(GRAPHITE_MAX - g, 0.0f) * exp(-kSum);
     float b2 = 1.0f - (1.0f - burnish) * exp(-bSum);
     return f2(max(g, g2), b2);
+}
+
+// The pencil turned into an eraser (a double tap on the barrel): the same
+// contact as laying graphite (pencilDab, whose exponent is kSum), so its
+// mark has the lead's size and grain. It takes from the tops of the tooth
+// first and reaches less into the hollows (paperH), and a burnished
+// (pressed-in) mark resists. The dents stay (surf.y).
+SPL_CONSTANT float PENCIL_ERASE = 1.6f;   // graphite taken per unit of deposit exponent
+
+SPL_INLINE float pencilErase(float g, float burnish, float kSum, float paperH)
+{
+    float reach = 0.30f + 0.70f * smoothstep(0.30f, 0.62f, paperH);
+    return max(g, 0.0f) * exp(-PENCIL_ERASE * max(kSum, 0.0f) * reach * (1.0f - 0.5f * saturate(burnish)));
 }
 
 // Heights for lighting, in canvas pixels: a denser canvas has proportionally

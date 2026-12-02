@@ -34,6 +34,9 @@ struct ToolState {
     var shape: Float = 0
     /// Pencil: a water-soluble lead, whose marks water dissolves.
     var soluble = false
+    /// The other end of the tool (a double tap on the Pencil's barrel): the
+    /// pencil and ink brush erase, the oil brush carries solvent.
+    var erase = false
     /// Sponge: a pattern to keep (the seed of the stroke it came from);
     /// nil gives every press a new one.
     var keptSeed: Float?
@@ -62,27 +65,34 @@ struct ToolState {
         p.presence = kind == .ink ? presence : 0
         p.paintDensity = paintDensity
         p.shape = kind == .sponge ? shape : 0
+        p.erase = erases ? 1 : 0
         return p
     }
 
     /// Liquid the brush holds (ink: stock ink or clear water), which sets
     /// how fast a stroke runs dry.
-    var strokeLoad: Float { kind == .ink ? max(load, water) : load }
+    var strokeLoad: Float {
+        if erases { return 1 }
+        return kind == .ink ? max(load, water) : load
+    }
+
+    /// Erasing (pencil, ink) or lifting with solvent (oil).
+    var erases: Bool { erase && kind != .sponge }
 
     var brushConfig: BrushConfig {
         BrushConfig(kind: kind, radius: canvasRadius, load: strokeLoad, seed: seed, resume: resume,
-                    neverDry: kind == .ink && StrokeEngine.inkNeverDries(load: load))
+                    neverDry: kind == .ink && (erases || StrokeEngine.inkNeverDries(load: load)))
     }
 
     var recorded: RecordedTool {
         RecordedTool(kind: kind, radius: radius, load: load, water: water, presence: presence,
                      paintDensity: paintDensity, color: color, seed: seed, shape: shape,
-                     soluble: kind == .pencil && soluble)
+                     soluble: kind == .pencil && soluble, erase: erases)
     }
 
     init(kind: ToolKind, radius: Float, load: Float, water: Float = 0, presence: Float = 0.5,
          paintDensity: Float = 0.5, color: SIMD3<Float>, resScale: Float = 1, density: Float = 1,
-         seed: Float = 0.5, shape: Float = 0, soluble: Bool = false) {
+         seed: Float = 0.5, shape: Float = 0, soluble: Bool = false, erase: Bool = false) {
         self.kind = kind
         self.radius = radius
         self.load = load
@@ -95,12 +105,13 @@ struct ToolState {
         self.seed = seed
         self.shape = shape
         self.soluble = soluble
+        self.erase = erase
     }
 
     init(_ r: RecordedTool, for doc: StrokeDocument) {
         self.init(kind: r.kind, radius: r.radius, load: r.load, water: r.water, presence: r.presence,
                   paintDensity: r.paintDensity, color: r.color, resScale: doc.scale, density: doc.density, seed: r.seed,
-                  shape: r.shape, soluble: r.soluble)
+                  shape: r.shape, soluble: r.soluble, erase: r.erase)
     }
 }
 
@@ -412,7 +423,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         let names = ["k_paperInit", "k_canvasClear", "k_coarsePaper", "k_coarseClear", "k_pencil", "k_inkDeposit",
                      "k_inkFine", "k_inkCopy", "k_inkCoarse", "k_coarseCopy", "k_oilBrushLoad",
-                     "k_oilBrush", "k_oilCanvas", "k_dryAll", "k_composite", "k_shiftLayer"]
+                     "k_oilBrush", "k_oilCanvas", "k_solvent", "k_dryAll", "k_composite", "k_shiftLayer"]
         for n in names {
             guard let f = lib.makeFunction(name: n) else {
                 throw NSError(domain: "Splat", code: 2,
@@ -1461,7 +1472,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     private func encodeSegment(_ seg: Segment, enc: MTLComputeCommandEncoder, now: Double) {
         let t = seg.tool
 
-        if seg.begins && t.kind != .pencil {
+        if seg.begins && t.kind != .pencil && !t.erases {
             // Fresh brush: oil loaded with the current colour; the ink brush
             // with no paint and its tip full of its own ink (or water); the
             // sponge clean.
@@ -1485,6 +1496,17 @@ final class Renderer: NSObject, MTKViewDelegate {
             if t.kind == .ink { inkTiles.snapshotTracked(into: &inkStrokeOrigin) }
         }
         guard !seg.dabs.isEmpty else { return }
+
+        if t.erases {
+            // The eraser ends trade nothing with a brush: the pencil and ink
+            // kernels take away in place, the solvent lifts paint.
+            if t.kind == .oil {
+                encodeSolvent(seg.dabs, tool: t, enc: enc)
+            } else {
+                encodeDabTiles(seg, enc: enc, now: now)
+            }
+            return
+        }
 
         switch t.kind {
         case .pencil:
@@ -1523,6 +1545,25 @@ final class Renderer: NSObject, MTKViewDelegate {
             // exchange then smears wet ink and paint and smudges pencil.
             encodeDabTiles(seg, enc: enc, now: now)
             encodeBrushExchange(seg.dabs, tool: t, mode: Int32(SPLAT_EXCHANGE_SPONGE), enc: enc, now: now)
+        }
+    }
+
+    // Solvent on the oil brush: each dab lifts paint from what the last left.
+    private func encodeSolvent(_ dabs: [Dab], tool t: ToolState, enc: MTLComputeCommandEncoder) {
+        enc.setTexture(paper, index: Int(TEX_PAPER))
+        enc.setTexture(base, index: Int(TEX_BASE))
+        enc.setTexture(surf, index: Int(TEX_SURF))
+        enc.setTexture(oil, index: Int(TEX_OIL))
+        for d in dabs {
+            let r = grid.contact(d, kind: .oil, radius: t.canvasRadius)
+            if r.isEmpty { continue }
+            var u = uniforms(tool: t)
+            u.dab = toSplat(d)
+            u.rectOrigin = SIMD2<Int32>(Int32(r.x0), Int32(r.y0))
+            u.rectSize = SIMD2<Int32>(Int32(r.width), Int32(r.height))
+            setUniforms(enc, u)
+            dispatchRect(enc, "k_solvent", width: r.width, height: r.height)
+            grid.forEachTile(r, margin: 1) { dirty.insert($0) }
         }
     }
 
@@ -1619,7 +1660,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             dabBins.drain { tile, mask in
                 // Bit 31: the tile was wet when this ink stroke began, so
                 // ink laid here may stir the puddle (k_inkDeposit).
-                let stirs: UInt32 = t.kind == .ink && inkStrokeOrigin.contains(tile) ? 0x8000_0000 : 0
+                let stirs: UInt32 = t.kind == .ink && !t.erases && inkStrokeOrigin.contains(tile) ? 0x8000_0000 : 0
                 bins.append(SIMD2<UInt32>(grid.packed(tile) | stirs, mask))
                 if isInk { inkTiles.markFresh(tile, now: now) }
             }

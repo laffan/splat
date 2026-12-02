@@ -115,6 +115,16 @@ Every stroke starts with a clean brush loaded with the current colour (as Fresco
 
 ![Five strokes each with one fixed brush form (top) and re-formed per stroke (bottom)](docs/harness/brush-forms.jpg)
 
+### The other end: double tap on the Pencil
+
+A double tap on the Apple Pencil's barrel (2nd generation and Pro) turns the current tool around, and a second double tap turns it back. Choosing a tool returns it to its drawing end. The tool's icon in the sidebar shows which end is in use. The sponge and the move tool have no other end, and the double tap does nothing when the Pencil settings say to ignore it. Strokes made with the other end are recorded as such (file version 3), so redraws and undo reproduce them.
+
+- **Pencil → eraser** (`pencilErase()`, in `k_pencil`): the same size and the same contact as laying graphite (`pencilDab()`), so it erases in the lead's own grain. It takes from the tops of the tooth first and reaches less into the hollows, so heavy shading leaves a grey ghost in the paper's texture; pressing harder takes more, and burnished marks resist. Only graphite and coloured lead are taken; the dents stay.
+- **Ink brush → brush eraser** (`inkEraseKeep()`, in `k_inkDeposit`): a brush of the current size with the ink brush's pressure law, a fine point at a light touch and its full belly pressed down, that takes dried and wet ink under it. Its hairs mark the edge of what it clears (with the presence setting). Wet ink around a cleared path flows back into it as the wash runs.
+- **Oil → solvent** (`solventWork()` and `solventLift()`, in `k_solvent`): the brush trades nothing; it softens and lifts paint, but not cleanly. It bites on the tops of the tooth and along the bristles (`oilContact()`), the solvent pools in blotches (half of them fixed in the paint, so a second pass leaves some of the same patches), wet paint comes away fast (`SOLVENT_WET`) leaving a thin glaze of its colour (`SOLVENT_GLAZE`), and dried paint gives way more slowly (`SOLVENT_DRY`), with its relief.
+
+![Before and after: the pencil eraser across shading (left), the brush eraser across dried ink with its pressure rising and across wet ink, then 2 s later (middle), solvent across dried blue and wet red paint (right)](docs/harness/erasers.png)
+
 ### Resolution and redraw
 
 **Reference units.** Brush sizes, the paper's grain and sizing, and the ink's flow rates are defined at 264 ppi (the display). A canvas at scale *s* has *s* canvas pixels per reference pixel: brushes are *s* times wider in pixels, the paper is generated at *s* times the density from the same sheet coordinates, relief heights scale with *s* (so lighting looks the same), and the ink's speeds scale by *s* and its diffusive exchanges (leveling, spill, wicking, dispersion, fibre moisture) by *s*², so a stroke spreads the same physical distance. The per-step stability caps remain, so very deep pools level a little more slowly on a dense canvas.
@@ -230,7 +240,7 @@ Runs the same physics on the CPU on Linux or macOS with clang. `StrokeEngine.swi
 ```sh
 cd harness
 make check                         # mock-compile Kernels.metal
-make test                          # stroke scheduling, physical swatches and conservation
+make test                          # stroke scheduling, physical swatches, conservation and the erasers
 make run SWIFTC=/path/to/swiftc    # render all scenarios × surfaces → build/out/*.png
 SWIFTC=/path/to/swiftc swiftstubs/typecheck.sh
 metal_check/check.sh               # Xcode on a Mac with tier-2 Metal; also runs metal_bench/bench.sh
