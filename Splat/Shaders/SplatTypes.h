@@ -167,7 +167,9 @@ typedef struct {
     float paintDensity;     // oil: 0 = soft paint that levels smooth .. 1 = stiff impasto
     float shape;            // sponge: outline, 0 = roughly round, 1 = roughly square, 2 = torn
     float erase;            // 1: the pencil and ink take away instead of laying down, the oil brush carries solvent
-    float padT1, padT2, padT3;
+    float neat;             // ink: 1 = full strength whatever `water` (the mixing tray), which then
+                            // sets only how much liquid the brush lays, not how dilute it is
+    float padT2, padT3;
 } SplatToolParams;          // 64 bytes
 
 // ---------------------------------------------------------------------------
@@ -224,7 +226,11 @@ typedef struct {
     float wellPad0;
     float wellPad1;
     float wellPad2;
-} SplatDisplayUniforms;      // 112 bytes
+    // The canvas's place in the view at zoom 1 (drawable pixels: x0, y0,
+    // x1, y1). Zoomed in, the canvas is shown only inside it, so its edge
+    // stays where it was. Off when x1 <= x0.
+    simd_float4 frame;
+} SplatDisplayUniforms;      // 128 bytes
 
 // ---------------------------------------------------------------------------
 // A piece being lifted or placed (k_liftPiece, k_pieceFromImage,

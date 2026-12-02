@@ -1352,13 +1352,21 @@ fragment float4 f_display(DisplayVertexOut in                     [[stage_in]],
         float a = 0.5f * saturate(1.75f - dx);
         c = splat::f4(mix(c.xyz, float3(0.45f), a), c.w);
     }
-    if (D.radius > 0.0f) {
-        // Rounded corners: outside them is the gutter (antialiased).
-        float2 halfSize = 0.5f * D.canvasSize * D.scale;
-        float2 centre = D.offset + halfSize;
-        float r = min(D.radius, min(halfSize.x, halfSize.y));
+    // The canvas's edge: where it lies on screen, cut to where it lay at
+    // zoom 1 (so zooming in shows more detail inside the same boundary
+    // rather than spreading under the bars). Outside is the gutter, with
+    // rounded corners when asked (antialiased).
+    float2 lo = D.offset, hi = D.offset + D.canvasSize * D.scale;
+    if (D.frame.z > D.frame.x) {
+        lo = max(lo, D.frame.xy);
+        hi = min(hi, D.frame.zw);
+    }
+    {
+        float2 halfSize = max(0.5f * (hi - lo), float2(0.0f));
+        float2 centre = 0.5f * (lo + hi);
+        float r = min(max(D.radius, 0.0f), min(halfSize.x, halfSize.y));
         float2 q = abs(in.position.xy - centre) - (halfSize - r);
-        float d = length(max(q, float2(0.0f))) - r;
+        float d = length(max(q, float2(0.0f))) + min(max(q.x, q.y), 0.0f) - r;
         c = mix(c, gutter, saturate(d + 0.5f));
     }
     return c;

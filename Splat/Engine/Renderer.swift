@@ -335,6 +335,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         case paperSwatch(width: Int, height: Int, completion: (CGImage?) -> Void)
         case pick(center: SIMD2<Int>, radius: Int, completion: (SIMD3<Float>?) -> Void)
         case pickPaint(center: SIMD2<Int>, radius: Int, completion: (SIMD3<Float>?, Float) -> Void)
+        case region(origin: SIMD2<Int>, side: Int, completion: (CGImage?) -> Void)
         case moveBegin
         case move(SIMD2<Int>)
         case moveCancel
@@ -648,6 +649,70 @@ final class Renderer: NSObject, MTKViewDelegate {
         let m = displayMapping()
         let r = min(max(Int((Float(scale) / max(m.scale, 1e-3)).rounded()), 1), 24)
         edits.append(.pick(center: SIMD2<Int>(Int(c.x), Int(c.y)), radius: r, completion: completion))
+    }
+
+    /// The eyedropper's magnifier: the canvas as shown around view point
+    /// `p`, `zoom` times larger, as a picture `diameter` view points across
+    /// (canvas pixels, at most 160 of them across; grey past the canvas).
+    func magnified(atViewPoint p: CGPoint, scale: CGFloat, diameter: CGFloat, zoom: CGFloat,
+                   completion: @escaping (CGImage?) -> Void) {
+        let c = canvasPoint(fromViewPoint: p, scale: scale)
+        guard canvasWidth > 0, c.x.isFinite, c.y.isFinite else {
+            completion(nil)
+            return
+        }
+        let m = displayMapping()
+        let across = Float(diameter * scale / max(zoom, 1)) / max(m.scale, 1e-3)
+        let side = min(max(Int(across.rounded()), 6), 160)
+        let origin = SIMD2<Int>(Int((c.x - Float(side) / 2).rounded(.down)), Int((c.y - Float(side) / 2).rounded(.down)))
+        edits.append(.region(origin: origin, side: side, completion: completion))
+        needsPresent = true
+    }
+
+    private func encodeRegion(_ cb: MTLCommandBuffer, origin: SIMD2<Int>, side: Int,
+                              completion: @escaping (CGImage?) -> Void) {
+        let x0 = max(origin.x, 0), y0 = max(origin.y, 0)
+        let x1 = min(origin.x + side, canvasWidth), y1 = min(origin.y + side, canvasHeight)
+        let rowBytes = 1024   // 160 pixels at most
+        guard side > 0, side * 4 <= rowBytes, let image = display else {
+            DispatchQueue.main.async { completion(nil) }
+            return
+        }
+        let w = x1 - x0, h = y1 - y0
+        var pixels: MTLBuffer?
+        if w > 0, h > 0, let buffer = device.makeBuffer(length: rowBytes * h, options: .storageModeShared),
+           let blit = cb.makeBlitCommandEncoder() {
+            blit.copy(from: image, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: x0, y: y0, z: 0),
+                      sourceSize: MTLSize(width: w, height: h, depth: 1), to: buffer, destinationOffset: 0,
+                      destinationBytesPerRow: rowBytes, destinationBytesPerImage: rowBytes * h)
+            blit.endEncoding()
+            pixels = buffer
+        }
+        cb.addCompletedHandler { _ in
+            // The gutter's grey past the canvas; the canvas opaque.
+            var out = [UInt8](repeating: 0, count: side * side * 4)
+            for i in stride(from: 0, to: out.count, by: 4) {
+                out[i] = 43; out[i + 1] = 43; out[i + 2] = 46; out[i + 3] = 255
+            }
+            if let px = pixels?.contents().assumingMemoryBound(to: UInt8.self) {
+                for j in 0..<h {
+                    for i in 0..<w {
+                        let o = j * rowBytes + i * 4
+                        let d = ((y0 - origin.y + j) * side + (x0 - origin.x + i)) * 4
+                        out[d] = px[o]; out[d + 1] = px[o + 1]; out[d + 2] = px[o + 2]; out[d + 3] = 255
+                    }
+                }
+            }
+            var picture: CGImage?
+            if let space = CGColorSpace(name: CGColorSpace.sRGB),
+               let provider = CGDataProvider(data: Data(out) as CFData) {
+                picture = CGImage(width: side, height: side, bitsPerComponent: 8, bitsPerPixel: 32,
+                                  bytesPerRow: side * 4, space: space,
+                                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                                  provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+            }
+            DispatchQueue.main.async { completion(picture) }
+        }
     }
 
     /// The eyedropper on the mixing tray: the paint under `p`, or nil where
@@ -1611,6 +1676,27 @@ final class Renderer: NSObject, MTKViewDelegate {
         return (s, off)
     }
 
+    /// Where the canvas sits in the drawable at zoom 1 (x0, y0, x1, y1):
+    /// the boundary it stays inside when zoomed.
+    private func displayFrame() -> SIMD4<Float> {
+        let dw = Float(drawableSize.width), dh = Float(drawableSize.height)
+        guard canvasWidth > 0, canvasHeight > 0, dw > 0, dh > 0 else { return SIMD4<Float>(0, 0, 0, 0) }
+        let area = fitArea()
+        let s = min(area.size.x / Float(canvasWidth), area.size.y / Float(canvasHeight))
+        let size = SIMD2<Float>(Float(canvasWidth), Float(canvasHeight)) * s
+        let lo = area.origin + (area.size - size) * 0.5
+        return SIMD4<Float>(lo.x, lo.y, lo.x + size.x, lo.y + size.y)
+    }
+
+    /// Whether a view point (UIKit points) is inside the canvas's boundary
+    /// at zoom 1, the part of the screen where it is shown.
+    func isInsideFrame(viewPoint p: CGPoint, scale: CGFloat) -> Bool {
+        let f = displayFrame()
+        guard f.z > f.x else { return true }
+        let x = Float(p.x * scale), y = Float(p.y * scale)
+        return x >= f.x && y >= f.y && x <= f.z && y <= f.w
+    }
+
     // MARK: - MTKViewDelegate
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
@@ -1933,6 +2019,10 @@ final class Renderer: NSObject, MTKViewDelegate {
                 compute?.endEncoding()
                 compute = nil
                 encodePick(cb, center: center, radius: radius, completion: completion)
+            case .region(let origin, let side, let completion):
+                compute?.endEncoding()
+                compute = nil
+                encodeRegion(cb, origin: origin, side: side, completion: completion)
             case .pickPaint(let center, let radius, let completion):
                 compute?.endEncoding()
                 compute = nil
@@ -2067,6 +2157,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 du.shift = preview?.0 ?? SIMD2<Float>(0, 0)
                 du.fold = showsFold ? 1 : 0
                 du.radius = cornerRadius
+                if backdrop == nil { du.frame = displayFrame() }
                 if let w = well {
                     du.well = w.box
                     du.wellRadius = max(w.radius, 0.5)
@@ -2182,6 +2273,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         u.surface.resScale = document.density
         u.paperOrigin = document.paperOrigin * document.density
         u.tool = (t ?? tool).params
+        // The mixing tray's ink is neat: full strength, flowing as freely
+        // as its water says.
+        if neverDries && u.tool.kind == Int32(SPLAT_TOOL_INK) && u.tool.erase < 0.5 { u.tool.neat = 1 }
         return u
     }
 

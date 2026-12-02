@@ -158,6 +158,10 @@ final class CanvasView: MTKView {
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard activeTouch == nil, let t = touches.first(where: { accepts($0) }) else { return }
+        // Zoomed in, the canvas is shown only inside its boundary at zoom
+        // 1: a stroke starting outside it would mark paper nobody can see.
+        if !moveMode && !cutMode, let r = renderer,
+           !r.isInsideFrame(viewPoint: t.location(in: self), scale: contentScaleFactor) { return }
         activeTouch = t
         if moveMode {
             // The preview starts once the touch actually moves.

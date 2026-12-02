@@ -566,6 +566,13 @@ SPL_INLINE float inkTerrain(float paperH, float dryH, float oilV, SplatSurfacePa
 // increases that volume while displacing stock ink from the brush belly.
 SPL_INLINE float inkWaterMultiplier(float wash) { return 0.52f + 2.65f * wash; }
 SPL_INLINE float inkPigmentLoad(float wash) { return 0.075f + 0.925f * sq(1.0f - wash); }
+// The pigment a brush carries for its water: as inkPigmentLoad, or for neat
+// ink (the mixing tray) as much more as the water is more, so it is as
+// strong as straight ink however freely it flows.
+SPL_INLINE float inkPigmentFor(float wash, float neat)
+{
+    return neat > 0.5f ? inkWaterMultiplier(wash) / inkWaterMultiplier(0.0f) : inkPigmentLoad(wash);
+}
 
 // Liquid a brush carries (0..1): stock ink or clear water, whichever the
 // sliders ask for more of. Load sets how much of that liquid is ink.
@@ -580,7 +587,7 @@ SPL_INLINE float inkStockShare(SplatToolParams T)
 SPL_INLINE float3 inkLoadConcentration(SplatToolParams T)
 {
     float wash = saturate(T.water);
-    return inkDensity(T.color.xyz) * (inkPigmentLoad(wash) * inkStockShare(T) / inkWaterMultiplier(wash));
+    return inkDensity(T.color.xyz) * (inkPigmentFor(wash, T.neat) * inkStockShare(T) / inkWaterMultiplier(wash));
 }
 
 // Smooth random value along one dimension (0..1), for hair patterns.
@@ -895,7 +902,7 @@ SPL_INLINE InkDeposit inkBrushDeposit(float2 x, SplatDab d, SplatToolParams T,
     // concentrated along the bristle bundles as fresh water runs past it.
     float hollow = S.tooth * (0.5f - paperH);
     float belly = 1.0f + wash * (0.25f * hollow - 0.28f * along) + 0.35f * lines * hair;
-    float pigment = inkPigmentLoad(wash) * inkStockShare(T)
+    float pigment = inkPigmentFor(wash, T.neat) * inkStockShare(T)
                   * (1.0f + wash * (0.64f * (bundle - 0.5f) + 0.24f * along))
                   * max(1.0f + 1.9f * lines * hair, 0.0f);
     out.water = transfer * inkWaterMultiplier(wash) * belly * room;

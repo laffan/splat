@@ -215,6 +215,12 @@ final class CanvasViewController: UIViewController {
     // colour under it (top) against the current one (bottom); lifting the
     // finger takes it.
     private let loupe = EyedropperLoupe()
+    /// Beside the loupe: what is around the eyedropper, magnified.
+    private let magnifier = EyedropperMagnifier()
+    private var magnifyInFlight = false
+    /// Where (in the picking view) the picked colour was read.
+    private var pickedPoint: CGPoint?
+    private var pendingMagnify: CGPoint?
     private var picking = false
     private var pickInFlight = false
     private var pendingPick: CGPoint?
@@ -305,6 +311,8 @@ final class CanvasViewController: UIViewController {
         cv.addInteraction(UIDropInteraction(delegate: self))
         loupe.isHidden = true
         view.addSubview(loupe)
+        magnifier.isHidden = true
+        view.addSubview(magnifier)
 
         buildPanel()
         // The tools as they were last used.
@@ -577,12 +585,15 @@ final class CanvasViewController: UIViewController {
         tray.isHidden = false
         let reserve: CGFloat = pageStrip.isHidden ? 0 : min(180, avail * 0.3)
         let usable = avail - reserve
-        // Square: half the space's width, from room for Clean and Collect
-        // (200 points) to 280.
+        // Its left edge and height as when it was square (half the
+        // space's width, 200 to 280 points), and from there it runs on
+        // to the colour strip.
         let full = min(max(usable, 200), 700, avail)
-        let width = min(max(full / 2, 200), 280, avail).rounded(.down)
-        let height = width
-        let x = max(lo, min(lo + reserve + max(usable - width, 0) / 2, hi - width)).rounded()
+        let side = min(max(full / 2, 200), 280, avail).rounded(.down)
+        let height = side
+        let x = max(lo, min(lo + reserve + max(usable - side, 0) / 2, hi - side)).rounded()
+        let right = colors.convert(colors.bounds, to: view).minX - 8
+        let width = max(right - x, side).rounded(.down)
         tray.place(x: x, y: bar.minY, width: width, height: height, barHeight: bar.height,
                    maxHeight: view.bounds.height * 0.45)
         // The pages that run on under the tray can be scrolled out from it.
@@ -1771,6 +1782,12 @@ final class CanvasViewController: UIViewController {
             var tray = t
             tray.radius = 60
             tray.load = 0.4
+            if currentTool == .ink {
+                // Ink at full load and as liquid as the most water gives,
+                // still full strength there (the tray's ink is neat).
+                tray.load = 1
+                tray.water = 1
+            }
             mixingTray?.setTool(tray)
         }
         mixingTray?.renderer.mixes = (currentTool == .ink || currentTool == .oil) && !t.erase
@@ -2734,14 +2751,17 @@ final class CanvasViewController: UIViewController {
             applyPickWhenDone = false
             let current = prefs[colorTarget]?.color ?? .black
             loupe.show(new: current, old: current)
-            loupe.center = cv.convert(p, to: view)
+            magnifier.clear()
+            placeLoupe(at: cv.convert(p, to: view))
             loupe.isHidden = false
+            magnifier.isHidden = false
             view.bringSubviewToFront(loupe)
+            view.bringSubviewToFront(magnifier)
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             requestPick(at: p)
         case .changed:
             guard picking else { return }
-            loupe.center = cv.convert(p, to: view)
+            placeLoupe(at: cv.convert(p, to: view))
             requestPick(at: p)
         case .ended:
             guard picking else { return }
@@ -2753,11 +2773,47 @@ final class CanvasViewController: UIViewController {
             applyPickWhenDone = false
             pendingPick = nil
             loupe.isHidden = true
+            magnifier.isHidden = true
         }
     }
 
     /// The tool the eyedropper's colour goes to.
     private var colorTarget: ToolKind { currentTool == .sponge ? lastColorTool : currentTool }
+
+    /// The loupe around the point, the magnifier to its left (to its right
+    /// near the screen's left edge).
+    private func placeLoupe(at p: CGPoint) {
+        loupe.center = p
+        let gap = loupe.bounds.width / 2 + magnifier.bounds.width / 2 + 10
+        let left = p.x - gap
+        let x = left - magnifier.bounds.width / 2 < view.safeAreaInsets.left + 4 ? p.x + gap : left
+        let half = magnifier.bounds.height / 2
+        let y = min(max(p.y, view.safeAreaInsets.top + half + 4), view.bounds.height - view.safeAreaInsets.bottom - half - 4)
+        magnifier.center = CGPoint(x: x, y: y)
+        requestMagnify(at: p)
+    }
+
+    /// The magnifier's picture of the canvas (or tray) around `viewPoint`
+    /// (in the controller's view); one read at a time, the newest waiting.
+    private func requestMagnify(at viewPoint: CGPoint) {
+        if magnifyInFlight {
+            pendingMagnify = viewPoint
+            return
+        }
+        guard picking, let cv = pickView, let r = pickRenderer else { return }
+        magnifyInFlight = true
+        let p = view.convert(viewPoint, to: cv)
+        r.magnified(atViewPoint: p, scale: cv.contentScaleFactor, diameter: magnifier.bounds.width,
+                    zoom: EyedropperMagnifier.zoom) { [weak self] image in
+            guard let self = self else { return }
+            self.magnifyInFlight = false
+            if self.picking, let image = image { self.magnifier.show(image) }
+            if let next = self.pendingMagnify {
+                self.pendingMagnify = nil
+                self.requestMagnify(at: next)
+            }
+        }
+    }
 
     /// One read at a time; the newest place waits for the one in flight.
     private func requestPick(at p: CGPoint) {
@@ -2778,6 +2834,7 @@ final class CanvasViewController: UIViewController {
             if let c = c {
                 let colour = UIColor(red: CGFloat(c.x), green: CGFloat(c.y), blue: CGFloat(c.z), alpha: 1)
                 self.pickedColor = colour
+                self.pickedPoint = p
                 self.loupe.show(new: colour, old: self.prefs[self.colorTarget]?.color ?? .black)
             }
             if let next = self.pendingPick {
@@ -2793,8 +2850,11 @@ final class CanvasViewController: UIViewController {
         picking = false
         applyPickWhenDone = false
         loupe.isHidden = true
+        magnifier.isHidden = true
         let target = colorTarget
         guard let c = pickedColor, var p = prefs[target] else { return }
+        // On the tray, a faint ring stays where it was taken from.
+        if let tray = mixingTray, pickView === tray.canvas, let at = pickedPoint { tray.markSample(at: at) }
         p.color = c
         prefs[target] = p
         if target == currentTool { showColor(c) }
@@ -2940,6 +3000,48 @@ final class EyedropperLoupe: UIView {
         current.strokeColor = old.cgColor
         CATransaction.commit()
     }
+}
+
+/// Beside the eyedropper's loupe: the canvas around it, magnified (each
+/// canvas pixel a little square), with the spot read marked in the middle.
+final class EyedropperMagnifier: UIView {
+    /// How much larger than the canvas shows it.
+    static let zoom: CGFloat = 4
+    private let picture = UIImageView()
+    private let mark = CAShapeLayer()
+
+    init(diameter: CGFloat = 112) {
+        super.init(frame: CGRect(x: 0, y: 0, width: diameter, height: diameter))
+        isUserInteractionEnabled = false
+        picture.frame = bounds
+        picture.layer.cornerRadius = diameter / 2
+        picture.layer.masksToBounds = true
+        picture.layer.magnificationFilter = .nearest
+        picture.layer.borderColor = UIColor.white.cgColor
+        picture.layer.borderWidth = 2
+        picture.backgroundColor = UIColor(white: 0.17, alpha: 1)
+        addSubview(picture)
+        // A small ring, white over a dark edge, where the colour is read.
+        let r: CGFloat = 6
+        mark.path = UIBezierPath(ovalIn: CGRect(x: diameter / 2 - r, y: diameter / 2 - r, width: 2 * r, height: 2 * r)).cgPath
+        mark.fillColor = nil
+        mark.strokeColor = UIColor.white.cgColor
+        mark.lineWidth = 1.5
+        mark.shadowColor = UIColor.black.cgColor
+        mark.shadowOpacity = 0.6
+        mark.shadowRadius = 1
+        mark.shadowOffset = .zero
+        layer.addSublayer(mark)
+        layer.shadowColor = UIColor.black.cgColor
+        layer.shadowOpacity = 0.35
+        layer.shadowRadius = 4
+        layer.shadowOffset = .zero
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    func show(_ image: CGImage) { picture.image = UIImage(cgImage: image) }
+    func clear() { picture.image = nil }
 }
 
 private final class CanvasSettingsViewController: UIViewController {
@@ -3094,6 +3196,17 @@ final class MixingTray: UIView, UIGestureRecognizerDelegate {
             addSubview(b)
         }
         addSubview(canvas)
+        sampleRing.isUserInteractionEnabled = false
+        sampleRing.isHidden = true
+        sampleRing.backgroundColor = .clear
+        sampleRing.layer.cornerRadius = 14
+        sampleRing.layer.borderWidth = 1.5
+        sampleRing.layer.borderColor = UIColor(white: 1, alpha: 0.7).cgColor
+        sampleRing.layer.shadowColor = UIColor.black.cgColor
+        sampleRing.layer.shadowOpacity = 0.2
+        sampleRing.layer.shadowRadius = 1
+        sampleRing.layer.shadowOffset = .zero
+        canvas.addSubview(sampleRing)
 
         // A finger pulls the tray down or pushes it up (the Pencil paints).
         let drag = UIPanGestureRecognizer(target: self, action: #selector(dragged(_:)))
@@ -3134,6 +3247,7 @@ final class MixingTray: UIView, UIGestureRecognizerDelegate {
             picture = Self.trayPicture(width: pw, height: ph) ?? []
             renderer.setBackdrop(picture.isEmpty ? nil : picture, width: pw, height: ph)
             _ = renderer.newDocument(scale: 1, name: "Mixing tray", size: SIMD2<Float>(Float(pw), Float(ph)))
+            sampleRing.isHidden = true
             // The well inside the red rim (the rim is about 3.3% of the
             // picture's height thick, its inner corners rounded about 15%;
             // kept a little further in).
@@ -3173,21 +3287,26 @@ final class MixingTray: UIView, UIGestureRecognizerDelegate {
         layoutTray()
     }
 
+    /// The highest a drag may push the tray: up past the bar to show Clean
+    /// and Collect only when the drag starts with the tray in the bar;
+    /// from pulled down, no higher than the bar.
+    private var pushLimit: CGFloat = 0
+
     @objc private func dragged(_ g: UIPanGestureRecognizer) {
         switch g.state {
         case .began:
             pullStart = pull
+            pushLimit = pull > 0.5 ? 0 : -Self.reveal
         case .changed:
             let t = pullStart + g.translation(in: superview).y
             // A little give past either end.
-            let lo = -Self.reveal, hi = maxPull
+            let lo = pushLimit, hi = maxPull
             let p = t < lo ? lo - sqrt(lo - t) : t > hi ? hi + sqrt(t - hi) : t
             setPull(p)
         default:
-            // Settles where it is headed: pushed up, in the bar, or pulled down.
-            let aim = pull + g.velocity(in: superview).y * 0.15
-            let stops: [CGFloat] = [-Self.reveal, 0, maxPull]
-            settle(at: stops.min { abs($0 - aim) < abs($1 - aim) } ?? 0)
+            // Stays where it is let go, back inside the ends after the give.
+            let p = min(max(pull, pushLimit), maxPull)
+            if p != pull { settle(at: p) }
         }
     }
 
@@ -3230,7 +3349,19 @@ final class MixingTray: UIView, UIGestureRecognizerDelegate {
     /// Clean: all the paint goes.
     func clean() {
         renderer.clear()
+        sampleRing.isHidden = true
         settle(at: 0)
+    }
+
+    /// A faint white ring around the spot the eyedropper last took a colour
+    /// from (a point in the tray's canvas view), until another or Clean.
+    private let sampleRing = UIView()
+
+    func markSample(at p: CGPoint) {
+        let d: CGFloat = 28
+        sampleRing.bounds = CGRect(x: 0, y: 0, width: d, height: d)
+        sampleRing.center = p
+        sampleRing.isHidden = false
     }
 
     /// Collect: the tray's main colours (up to five) go to the saved colours.
