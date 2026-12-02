@@ -89,7 +89,27 @@ final class CanvasViewController: UIViewController {
     private let toolOptions = UIStackView()
     /// The tray under the selected tool's icon that holds its settings.
     private let toolTray = UIView()
-    private let toolColumn = UIStackView()
+    /// The sidebar's buttons (Move, Cut and the tools, in the order they
+    /// were put in) with the tray under the selected tool; hold one to put
+    /// them in order.
+    private let toolList = JiggleList(axis: .vertical, inset: .zero)
+    private var toolColumn: UIStackView { toolList.stack }
+    /// Each sidebar button by its name in the saved order.
+    private var sidebarButtons: [String: UIButton] = [:]
+    /// The selected tool's tray was put away by tapping the tool again.
+    private var trayHidden = false
+    /// The current paper, for the pencil and ink presets to lie on.
+    private var paperSwatch: CGImage?
+    private var paperSwatchRequest = 0
+    // The sidebar slides up and down by its handle (beside the presets'
+    // +), clipped below the top bar; nil offset: centred, as it starts.
+    private let sidebarClip = PassThroughView()
+    private let sidebarHandle = UIView()
+    private var sidebarOffset: CGFloat?
+    private var sidebarTop: NSLayoutConstraint?
+    private var sidebarTopMin: NSLayoutConstraint?
+    private var handleDragStart: CGFloat = 0
+    private static let sidebarOffsetKey = "SidebarOffset"
     // Saved colours, under the colour: + saves the current one.
     private var colorPresets: [[Float]] = []
     private let addColorButton = UIButton(type: .system)
@@ -299,6 +319,8 @@ final class CanvasViewController: UIViewController {
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         updateCanvasInsets()
+        // A turn or resize may leave the sidebar's handle out of sight.
+        if let o = sidebarOffset, abs(clampedSidebarOffset(o) - o) > 0.5 { setSidebarOffset(o) }
     }
 
     /// Fits the canvas below the top bar's buttons and right of the
@@ -647,22 +669,20 @@ final class CanvasViewController: UIViewController {
         toolColumn.axis = .vertical
         toolColumn.spacing = 6
         toolColumn.alignment = .center
-        toolColumn.translatesAutoresizingMaskIntoConstraints = false
-        // Move, at the top, set a little apart from the brushes.
+        toolList.translatesAutoresizingMaskIntoConstraints = false
+        // Move and the scissors first, unless they were put elsewhere.
         let moveB = makeSidebarIcon("arrow.up.and.down.and.arrow.left.and.right", label: "Move")
         moveB.accessibilityHint = "Drag with the Pencil or a finger to move the drawing on the paper"
         moveB.addAction(UIAction { [weak self] _ in self?.selectMove() }, for: .touchUpInside)
         moveButton = moveB
         Self.squareOffCorners(moveB)
-        toolColumn.addArrangedSubview(moveB)
-        // The scissors, under Move.
+        sidebarButtons["move"] = moveB
         let cutB = makeSidebarIcon("scissors", label: "Cut")
         cutB.accessibilityHint = "Draw around marks to cut them out, then move, turn or scale them"
         cutB.addAction(UIAction { [weak self] _ in self?.selectCut() }, for: .touchUpInside)
         cutButton = cutB
         Self.squareOffCorners(cutB)
-        toolColumn.addArrangedSubview(cutB)
-        toolColumn.setCustomSpacing(14, after: cutB)
+        sidebarButtons["cut"] = cutB
         // Icons only; the name is the button's accessibility label.
         for kind in Self.toolOrder {
             var config = UIButton.Configuration.plain()
@@ -674,11 +694,36 @@ final class CanvasViewController: UIViewController {
             b.accessibilityLabel = Self.toolNames[kind]
             b.largeContentTitle = Self.toolNames[kind]
             b.showsLargeContentViewer = true
-            b.addAction(UIAction { [weak self] _ in self?.selectTool(kind) }, for: .touchUpInside)
+            b.accessibilityHint = "Tap again to show or hide its settings; hold to put the tools in order."
+            b.addAction(UIAction { [weak self] _ in self?.toolButtonTapped(kind) }, for: .touchUpInside)
             b.widthAnchor.constraint(equalToConstant: Self.toolButtonWidth).isActive = true
             b.heightAnchor.constraint(equalToConstant: 50).isActive = true
-            toolColumn.addArrangedSubview(b)
             paletteButtons[kind] = b
+            sidebarButtons[Self.sidebarID(kind)] = b
+        }
+        // In the saved order; any button it doesn't name goes at the end.
+        var order = ToolSettings.load()?.order ?? []
+        order = order.filter { sidebarButtons[$0] != nil }
+        let defaults = ["move", "cut"] + Self.toolOrder.map { Self.sidebarID($0) }
+        for id in defaults where !order.contains(id) { order.append(id) }
+        for id in Array(NSOrderedSet(array: order)) as? [String] ?? defaults {
+            if let b = sidebarButtons[id] { toolColumn.addArrangedSubview(b) }
+        }
+        // Hold any of them to put them in order (no delete badges); the
+        // tray is put away meanwhile and can't be picked up.
+        toolList.deletable = false
+        toolList.isMovable = { [weak self] v in v !== self?.toolTray }
+        toolList.willBeginEditing = { [weak self] in
+            self?.toolTray.removeFromSuperview()
+        }
+        toolList.onMove = { [weak self] _, _ in self?.saveToolSettings() }
+        toolList.onEditingChanged = { [weak self] on in
+            guard let self = self else { return }
+            self.reorderChanged(self.toolList, editing: on)
+            if !on {
+                self.placeTray()
+                self.updateToolPalette()
+            }
         }
 
         // The selected tool's settings: hold one and slide up or down.
@@ -739,6 +784,29 @@ final class CanvasViewController: UIViewController {
         add.accessibilityLabel = "Save preset"
         add.addAction(UIAction { [weak self] _ in self?.savePreset() }, for: .touchUpInside)
         add.heightAnchor.constraint(equalToConstant: 36).isActive = true
+        // Beside it, a grey handle: drag it to slide the whole sidebar up or
+        // down (tools can go out of sight above; the handle always shows).
+        // A double tap centres the sidebar again.
+        let grip = UIImageView(image: UIImage(systemName: "line.3.horizontal",
+                                              withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .medium)))
+        grip.tintColor = UIColor(white: 0.5, alpha: 1)
+        grip.translatesAutoresizingMaskIntoConstraints = false
+        sidebarHandle.addSubview(grip)
+        sidebarHandle.isAccessibilityElement = true
+        sidebarHandle.accessibilityLabel = "Sidebar handle"
+        sidebarHandle.accessibilityHint = "Drag up or down to slide the sidebar. Double tap to centre it."
+        sidebarHandle.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(sidebarHandleDragged(_:))))
+        let recentre = UITapGestureRecognizer(target: self, action: #selector(sidebarHandleDoubleTapped))
+        recentre.numberOfTapsRequired = 2
+        sidebarHandle.addGestureRecognizer(recentre)
+        NSLayoutConstraint.activate([
+            sidebarHandle.widthAnchor.constraint(equalToConstant: 26),
+            grip.centerXAnchor.constraint(equalTo: sidebarHandle.centerXAnchor),
+            grip.centerYAnchor.constraint(equalTo: sidebarHandle.centerYAnchor),
+        ])
+        let addRow = UIStackView(arrangedSubviews: [sidebarHandle, add])
+        addRow.axis = .horizontal
+        addRow.alignment = .fill
         let scroll = UIScrollView()
         scroll.translatesAutoresizingMaskIntoConstraints = false
         scroll.showsVerticalScrollIndicator = false
@@ -762,12 +830,12 @@ final class CanvasViewController: UIViewController {
             self.reorderChanged(self.presetList, editing: on)
         }
         scroll.addSubview(presetList)
-        let presetStack = UIStackView(arrangedSubviews: [add, scroll])
+        let presetStack = UIStackView(arrangedSubviews: [addRow, scroll])
         presetStack.axis = .vertical
         presetStack.spacing = 2
         presetStack.translatesAutoresizingMaskIntoConstraints = false
         presetsPanel.contentView.addSubview(presetStack)
-        palette.contentView.addSubview(toolColumn)
+        palette.contentView.addSubview(toolList)
 
         // The sections, one above the other, centred top to bottom in the
         // space between the top bar and the bottom of the screen. When they
@@ -777,7 +845,11 @@ final class CanvasViewController: UIViewController {
         sidebar.spacing = 8
         sidebar.alignment = .leading
         sidebar.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(sidebar)
+        // Clipped below the top bar, so what slides up goes out of sight.
+        sidebarClip.clipsToBounds = true
+        sidebarClip.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(sidebarClip)
+        sidebarClip.addSubview(sidebar)
         sidebarView = sidebar
         let area = UILayoutGuide()
         view.addLayoutGuide(area)
@@ -785,20 +857,34 @@ final class CanvasViewController: UIViewController {
         // The scroll view is as tall as its presets, up to the space left.
         let fit = scroll.heightAnchor.constraint(equalTo: presetList.heightAnchor)
         fit.priority = .defaultHigh
+        // Centred until the handle moves it; then its top sits at the
+        // offset (see setSidebarOffset).
+        let centred = sidebar.centerYAnchor.constraint(equalTo: sidebarClip.centerYAnchor)
+        centred.priority = UILayoutPriority(700)
+        let topMin = sidebar.topAnchor.constraint(greaterThanOrEqualTo: sidebarClip.topAnchor)
+        sidebarTopMin = topMin
+        let top = sidebar.topAnchor.constraint(equalTo: sidebarClip.topAnchor)
+        top.priority = UILayoutPriority(999)
+        sidebarTop = top
         let g = view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
             area.topAnchor.constraint(equalTo: panel.bottomAnchor, constant: 12),
             area.bottomAnchor.constraint(equalTo: g.bottomAnchor, constant: -12),
-            sidebar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            sidebar.topAnchor.constraint(greaterThanOrEqualTo: area.topAnchor),
-            sidebar.bottomAnchor.constraint(lessThanOrEqualTo: area.bottomAnchor),
-            sidebar.centerYAnchor.constraint(equalTo: area.centerYAnchor),
+            sidebarClip.topAnchor.constraint(equalTo: area.topAnchor),
+            sidebarClip.bottomAnchor.constraint(equalTo: area.bottomAnchor),
+            sidebarClip.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            // Room for a tool picked up to grow a little.
+            sidebarClip.trailingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: 12),
+            sidebar.leadingAnchor.constraint(equalTo: sidebarClip.leadingAnchor),
+            sidebar.bottomAnchor.constraint(lessThanOrEqualTo: sidebarClip.bottomAnchor),
+            centred,
+            topMin,
 
-            toolColumn.topAnchor.constraint(equalTo: palette.contentView.topAnchor, constant: 8),
-            toolColumn.bottomAnchor.constraint(equalTo: palette.contentView.bottomAnchor, constant: -8),
-            toolColumn.leadingAnchor.constraint(equalTo: palette.contentView.leadingAnchor, constant: 4),
-            toolColumn.trailingAnchor.constraint(equalTo: palette.contentView.trailingAnchor, constant: -4),
-            toolColumn.widthAnchor.constraint(equalToConstant: 72),
+            toolList.topAnchor.constraint(equalTo: palette.contentView.topAnchor, constant: 8),
+            toolList.bottomAnchor.constraint(equalTo: palette.contentView.bottomAnchor, constant: -8),
+            toolList.leadingAnchor.constraint(equalTo: palette.contentView.leadingAnchor, constant: 4),
+            toolList.trailingAnchor.constraint(equalTo: palette.contentView.trailingAnchor, constant: -4),
+            toolList.widthAnchor.constraint(equalToConstant: 72),
 
             presetsPanel.widthAnchor.constraint(equalTo: palette.widthAnchor),
             presetStack.topAnchor.constraint(equalTo: presetsPanel.contentView.topAnchor, constant: 4),
@@ -814,6 +900,65 @@ final class CanvasViewController: UIViewController {
         ])
         presets = ToolPreset.load()
         rebuildPresets()
+        if let saved = UserDefaults.standard.object(forKey: Self.sidebarOffsetKey) as? Double {
+            setSidebarOffset(CGFloat(saved))
+        }
+    }
+
+    private static func sidebarID(_ kind: ToolKind) -> String { "tool.\(kind.rawValue)" }
+
+    /// The sidebar's buttons top to bottom, by name.
+    private var sidebarOrder: [String] {
+        toolColumn.arrangedSubviews.compactMap { v in sidebarButtons.first(where: { $0.value === v })?.key }
+    }
+
+    // MARK: - Sliding the sidebar
+
+    /// Puts the sidebar's top `offset` points below the top of its space
+    /// (nil: centred), kept so the handle stays in sight.
+    private func setSidebarOffset(_ offset: CGFloat?) {
+        sidebarOffset = offset.map { clampedSidebarOffset($0) }
+        if let o = sidebarOffset {
+            sidebarTopMin?.isActive = false
+            sidebarTop?.constant = o
+            sidebarTop?.isActive = true
+        } else {
+            sidebarTop?.isActive = false
+            sidebarTopMin?.isActive = true
+        }
+    }
+
+    /// The handle stays inside the sidebar's space: tools may go above
+    /// it, out of sight, and the presets below may shrink to nothing.
+    private func clampedSidebarOffset(_ offset: CGFloat) -> CGFloat {
+        guard let sidebar = sidebarView, sidebarClip.bounds.height > 0 else { return offset }
+        let handle = sidebarHandle.convert(sidebarHandle.bounds, to: sidebar)
+        let lo = -handle.minY
+        let hi = sidebarClip.bounds.height - handle.maxY - 10
+        return min(max(offset, lo), max(hi, lo))
+    }
+
+    @objc private func sidebarHandleDragged(_ g: UIPanGestureRecognizer) {
+        guard let sidebar = sidebarView else { return }
+        switch g.state {
+        case .began:
+            handleDragStart = sidebarOffset ?? sidebar.frame.minY
+            endReorder()
+        case .changed:
+            setSidebarOffset(handleDragStart + g.translation(in: sidebarClip).y)
+        case .ended, .cancelled:
+            if let o = sidebarOffset { UserDefaults.standard.set(Double(o), forKey: Self.sidebarOffsetKey) }
+        default:
+            break
+        }
+    }
+
+    @objc private func sidebarHandleDoubleTapped() {
+        UserDefaults.standard.removeObject(forKey: Self.sidebarOffsetKey)
+        UIView.animate(withDuration: 0.25) {
+            self.setSidebarOffset(nil)
+            self.view.layoutIfNeeded()
+        }
     }
 
     /// A tool button's width; the settings tray under it is as wide.
@@ -835,7 +980,7 @@ final class CanvasViewController: UIViewController {
     /// the screen catches it.
     private func reorderChanged(_ list: JiggleList, editing: Bool) {
         if editing {
-            for other in [presetList, colorPresetList] where other !== list { other.setEditing(false) }
+            for other in [presetList, colorPresetList, toolList] where other !== list { other.setEditing(false) }
             var top: UIView = list
             while let s = top.superview, s !== view { top = s }
             guard top.superview === view else { return }
@@ -848,7 +993,7 @@ final class CanvasViewController: UIViewController {
             reorderCatcher = catcher
             catcher.frame = view.bounds
             view.insertSubview(catcher, belowSubview: top)
-        } else if !presetList.isEditing && !colorPresetList.isEditing {
+        } else if !presetList.isEditing && !colorPresetList.isEditing && !toolList.isEditing {
             reorderCatcher?.removeFromSuperview()
         }
     }
@@ -856,6 +1001,7 @@ final class CanvasViewController: UIViewController {
     private func endReorder() {
         presetList.setEditing(false)
         colorPresetList.setEditing(false)
+        toolList.setEditing(false)
     }
 
     /// One section of the left sidebar (no tray: its icons sit on the gutter).
@@ -1011,7 +1157,8 @@ final class CanvasViewController: UIViewController {
 
     private func saveToolSettings() {
         let settings = ToolSettings(current: currentTool.rawValue,
-                                    tools: Self.toolOrder.compactMap { preset(of: $0) })
+                                    tools: Self.toolOrder.compactMap { preset(of: $0) },
+                                    order: sidebarOrder)
         guard settings != savedToolSettings else { return }
         settings.save()
         savedToolSettings = settings
@@ -1029,7 +1176,8 @@ final class CanvasViewController: UIViewController {
         let reach: CGFloat = 72
         let rows: [UIView] = presets.map { preset in
             var config = UIButton.Configuration.plain()
-            config.image = preset.icon(displayScale: screenScale, reach: reach).withRenderingMode(.alwaysOriginal)
+            config.image = preset.icon(displayScale: screenScale, reach: reach, paper: paperSwatch)
+                .withRenderingMode(.alwaysOriginal)
             config.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 4)
             let b = UIButton(configuration: config)
             b.accessibilityLabel = "\(Self.toolNames[preset.kind] ?? "Tool") preset, size \(Int((preset.radius * 2).rounded())) px"
@@ -1141,16 +1289,9 @@ final class CanvasViewController: UIViewController {
         erasing = false
         if kind != .sponge { lastColorTool = kind }
         setMode(move: false, cut: false)
+        placeTray()
         updateToolPalette()
         guard let p = prefs[kind] else { return }
-        // The settings sit in a tray joined to the selected tool's icon.
-        // (Take the options out first: they may sit above this tool's icon.)
-        toolTray.removeFromSuperview()
-        for b in paletteButtons.values { toolColumn.setCustomSpacing(UIStackView.spacingUseDefault, after: b) }
-        if let b = paletteButtons[kind], let at = toolColumn.arrangedSubviews.firstIndex(of: b) {
-            toolColumn.insertArrangedSubview(toolTray, at: at + 1)
-            toolColumn.setCustomSpacing(0, after: b)
-        }
         let range = p.sizeRange
         sizeScrub.format = { [weak self] v in
             let r = self?.radius(forSlider: v, range: range) ?? 0
@@ -1187,17 +1328,40 @@ final class CanvasViewController: UIViewController {
     /// put away until a brush is chosen again.
     private func selectMove() {
         setMode(move: true, cut: false)
-        toolTray.removeFromSuperview()
-        for b in paletteButtons.values { toolColumn.setCustomSpacing(UIStackView.spacingUseDefault, after: b) }
+        placeTray()
         updateToolPalette()
     }
 
     /// The scissors: as Move, the brush stays selected underneath.
     private func selectCut() {
         setMode(move: false, cut: true)
-        toolTray.removeFromSuperview()
-        for b in paletteButtons.values { toolColumn.setCustomSpacing(UIStackView.spacingUseDefault, after: b) }
+        placeTray()
         updateToolPalette()
+    }
+
+    /// A tool's button: another tool is selected with its tray showing; the
+    /// selected one shows or hides its tray.
+    private func toolButtonTapped(_ kind: ToolKind) {
+        if kind == currentTool && !moveMode && !cutMode {
+            trayHidden.toggle()
+            placeTray()
+            updateToolPalette()
+            return
+        }
+        trayHidden = false
+        selectTool(kind)
+    }
+
+    /// The settings sit in a tray joined to the selected tool's icon, unless
+    /// Move or Cut is in use, the tray was put away, or the tools are being
+    /// put in order. (The tray comes out first: it may sit above the icon.)
+    private func placeTray() {
+        toolTray.removeFromSuperview()
+        for b in sidebarButtons.values { toolColumn.setCustomSpacing(UIStackView.spacingUseDefault, after: b) }
+        guard !moveMode, !cutMode, !trayHidden, !toolList.isEditing,
+              let b = paletteButtons[currentTool], let at = toolColumn.arrangedSubviews.firstIndex(of: b) else { return }
+        toolColumn.insertArrangedSubview(toolTray, at: at + 1)
+        toolColumn.setCustomSpacing(0, after: b)
     }
 
     /// A piece still floating is placed before the tool changes.
@@ -1377,12 +1541,17 @@ final class CanvasViewController: UIViewController {
             let on = b === moveButton ? moveMode : b === cutButton ? cutMode
                 : (!moveMode && !cutMode && kind == currentTool)
             var config = b.configuration
-            config?.background.backgroundColor = on ? UIColor.tintColor : UIColor.clear
+            // The fill is the button's own layer, rounded exactly as the
+            // tray's layer is, so the two corners match.
+            config?.background.backgroundColor = .clear
             config?.baseForegroundColor = on ? UIColor.white : UIColor.label
             b.configuration = config
+            b.backgroundColor = on ? UIColor.tintColor : UIColor.clear
+            b.layer.cornerRadius = Self.toolCorner
+            b.layer.cornerCurve = .continuous
             b.accessibilityTraits = on ? [.button, .selected] : .button
             // The selected brush's bottom corners meet its settings tray.
-            b.layer.maskedCorners = on && kind != nil
+            b.layer.maskedCorners = on && kind != nil && toolTray.superview != nil
                 ? [.layerMinXMinYCorner, .layerMaxXMinYCorner]
                 : [.layerMinXMinYCorner, .layerMaxXMinYCorner, .layerMinXMaxYCorner, .layerMaxXMaxYCorner]
             if let kind {
@@ -1430,6 +1599,21 @@ final class CanvasViewController: UIViewController {
         currentSurface = next
         renderer?.setSurface(next)
         updateDryTimeControl()
+        refreshPaperSwatch()
+    }
+
+    /// Fetches the current paper for the pencil and ink presets to lie on
+    /// (enough for the widest icon at about a canvas pixel to a screen
+    /// pixel), then redraws them.
+    private func refreshPaperSwatch() {
+        guard let r = renderer else { return }
+        paperSwatchRequest += 1
+        let request = paperSwatchRequest
+        r.paperSwatch(width: 1024, height: 384) { [weak self] image in
+            guard let self = self, request == self.paperSwatchRequest, let image = image else { return }
+            self.paperSwatch = image
+            self.rebuildPresets()
+        }
     }
 
     @objc private func sizeChanged() {
@@ -1596,6 +1780,7 @@ final class CanvasViewController: UIViewController {
         renderer?.showsFold = currentNotebook != nil
         updateCanvasInsets()
         refreshPageStrip()
+        refreshPaperSwatch()
     }
 
     /// Redraw progress from the renderer. While a drawing opens, reading
@@ -2529,6 +2714,15 @@ private final class CanvasSettingsViewController: UIViewController {
 
     private func showSelectedTab() {
         for (i, page) in pages.enumerated() { page.isHidden = i != tabControl.selectedSegmentIndex }
+    }
+}
+
+/// A view that takes no touches itself, only its subviews do (the space
+/// the sidebar slides in, over the canvas).
+final class PassThroughView: UIView {
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        let hit = super.hitTest(point, with: event)
+        return hit === self ? nil : hit
     }
 }
 

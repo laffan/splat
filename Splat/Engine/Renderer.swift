@@ -332,6 +332,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         case restore(StrokeDocument, CanvasSnapshot)
         case export(transparent: Bool, completion: (Data?) -> Void)
         case thumbnail(maxSide: Int, completion: (Data?, Int, Int) -> Void)
+        case paperSwatch(width: Int, height: Int, completion: (CGImage?) -> Void)
         case pick(center: SIMD2<Int>, radius: Int, completion: (SIMD3<Float>?) -> Void)
         case moveBegin
         case move(SIMD2<Int>)
@@ -582,6 +583,15 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// main queue.
     func thumbnail(maxSide: Int, completion: @escaping (Data?, Int, Int) -> Void) {
         edits.append(.thumbnail(maxSide: maxSide, completion: completion))
+    }
+
+    /// A piece of the current paper alone (no marks), as it shows on the
+    /// canvas: `width` x `height` canvas pixels from its top left corner,
+    /// less where the canvas is smaller. `completion` runs on the main
+    /// queue (nil before there is a canvas).
+    func paperSwatch(width: Int, height: Int, completion: @escaping (CGImage?) -> Void) {
+        edits.append(.paperSwatch(width: width, height: height, completion: completion))
+        needsPresent = true
     }
 
     /// How long a typical ink stroke stays wet, in seconds (nil: the
@@ -1582,6 +1592,10 @@ final class Renderer: NSObject, MTKViewDelegate {
                 compute?.endEncoding()
                 compute = nil
                 encodeThumbnail(cb, maxSide: maxSide, completion: completion)
+            case .paperSwatch(let width, let height, let completion):
+                compute?.endEncoding()
+                compute = nil
+                encodePaperSwatch(cb, width: width, height: height, completion: completion)
             case .pick(let center, let radius, let completion):
                 compute?.endEncoding()
                 compute = nil
@@ -2298,6 +2312,73 @@ final class Renderer: NSObject, MTKViewDelegate {
         cb.addCompletedHandler { _ in
             let data = Data(bytes: pixels.contents(), count: rowBytes * th)
             DispatchQueue.main.async { completion(data, tw, th) }
+        }
+    }
+
+    // MARK: - Paper swatch
+
+    /// The paper alone (as the move preview), composited over the tiles at
+    /// the canvas's top left into a texture just that big, and read back.
+    private func encodePaperSwatch(_ cb: MTLCommandBuffer, width: Int, height: Int,
+                                   completion: @escaping (CGImage?) -> Void) {
+        let w = min(width, canvasWidth), h = min(height, canvasHeight)
+        guard w > 0, h > 0, paper != nil, !wetFlagBuffers.isEmpty else {
+            DispatchQueue.main.async { completion(nil) }
+            return
+        }
+        var tiles: [UInt32] = []
+        grid.forEachTile(PixelRect(x0: 0, y0: 0, x1: w, y1: h)) { tiles.append(grid.packed($0)) }
+        // Whole tiles from the corner, so every pixel written is inside.
+        let side = grid.side
+        let tw = min((w + side - 1) / side * side, canvasWidth)
+        let th = min((h + side - 1) / side * side, canvasHeight)
+        let rowBytes = tw * 4
+        guard !tiles.isEmpty,
+              let list = device.makeBuffer(length: tiles.count * 8, options: .storageModeShared),
+              let pixels = device.makeBuffer(length: rowBytes * th, options: .storageModeShared),
+              let enc = cb.makeComputeCommandEncoder() else {
+            DispatchQueue.main.async { completion(nil) }
+            return
+        }
+        let target = makeTexture(.rgba8Unorm, tw, th)
+        let entries = list.contents().assumingMemoryBound(to: SIMD2<UInt32>.self)
+        for (i, t) in tiles.enumerated() { entries[i] = SIMD2<UInt32>(t, 0) }
+        var u = uniforms()
+        u.tileCount = Int32(tiles.count)
+        u.flags = Int32(SPLAT_COMPOSITE_PAPER)
+        setUniforms(enc, u)
+        enc.setBuffer(list, offset: 0, index: Int(BUF_TILES))
+        enc.setBuffer(wetFlagBuffers[0], offset: 0, index: Int(BUF_WET_FLAGS))
+        enc.setTexture(paper, index: Int(TEX_PAPER))
+        enc.setTexture(base, index: Int(TEX_BASE))
+        enc.setTexture(surf, index: Int(TEX_SURF))
+        enc.setTexture(oil, index: Int(TEX_OIL))
+        enc.setTexture(ink, index: Int(TEX_INK))
+        enc.setTexture(cField, index: Int(TEX_CFIELD))
+        enc.setTexture(stain, index: Int(TEX_STAIN))
+        enc.setTexture(lead, index: Int(TEX_LEAD))
+        enc.setTexture(target, index: Int(TEX_DISPLAY))
+        dispatchTiles(enc, "k_composite", count: tiles.count)
+        enc.endEncoding()
+        let blit = cb.makeBlitCommandEncoder()!
+        blit.copy(from: target, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                  sourceSize: MTLSize(width: tw, height: th, depth: 1), to: pixels, destinationOffset: 0,
+                  destinationBytesPerRow: rowBytes, destinationBytesPerImage: rowBytes * th)
+        blit.endEncoding()
+        cb.addCompletedHandler { _ in
+            // sRGB RGBA bytes, opaque; the part asked for.
+            let data = Data(bytes: pixels.contents(), count: rowBytes * th)
+            var image: CGImage?
+            if let provider = CGDataProvider(data: data as CFData),
+               let space = CGColorSpace(name: CGColorSpace.sRGB),
+               let full = CGImage(width: tw, height: th, bitsPerComponent: 8, bitsPerPixel: 32,
+                                  bytesPerRow: rowBytes, space: space,
+                                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                                  provider: provider, decode: nil, shouldInterpolate: false,
+                                  intent: .defaultIntent) {
+                image = full.cropping(to: CGRect(x: 0, y: 0, width: w, height: h))
+            }
+            DispatchQueue.main.async { completion(image) }
         }
     }
 

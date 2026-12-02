@@ -124,6 +124,9 @@ final class ScrubControl: UIControl {
 struct ToolSettings: Codable, Equatable {
     var current: Int           // ToolKind.rawValue
     var tools: [ToolPreset]
+    /// The sidebar's buttons top to bottom ("move", "cut", "tool.<raw>");
+    /// nil in settings saved before the tools could be put in order.
+    var order: [String]? = nil
 
     static func load() -> ToolSettings? {
         guard let url = ToolPreset.settingsFile("ToolSettings.json"), let data = try? Data(contentsOf: url) else {
@@ -223,13 +226,15 @@ struct ToolPreset: Codable, Equatable {
     /// on an unzoomed canvas). The icon is laid out against the sidebar's
     /// right edge and is long enough that every stroke starts past the left
     /// edge of the screen: `reach` is how far that edge is from the icon's
-    /// right edge, in points.
+    /// right edge, in points. A pencil or ink stroke lies on a strip of
+    /// `paper` (the current paper, at about one canvas pixel to a screen
+    /// pixel) when it is given.
     /// Each stroke looks like its medium (see `mediumStroke`): pencil grain,
     /// a dried ink stroke, oil's bristle ridges. The sponge, which has no
     /// colour, is a grey band with holes, fine for a soft kitchen sponge and
     /// coarse and lumpy for a hard sea sponge, its ends round, square or
     /// torn like the sponge, with a pin when it keeps its pattern.
-    func icon(displayScale: CGFloat, reach: CGFloat = 0) -> UIImage {
+    func icon(displayScale: CGFloat, reach: CGFloat = 0, paper: CGImage? = nil) -> UIImage {
         let width = max(CGFloat(radius) * 2 / max(displayScale, 1), 0.5)
         // The stroke runs from width/2 + 3 in from the left; its cap (as
         // wide again) and 8 points more go off the screen.
@@ -242,8 +247,25 @@ struct ToolPreset: Codable, Equatable {
             let mid = size.height / 2
             let bend = min(3, size.height * 0.1)
             if kind != .sponge {
+                let onPaper = paper != nil && (kind == .pencil || kind == .ink)
+                if onPaper, let paper = paper {
+                    // The strip, square at the screen's edge, rounded at
+                    // its right end; the paper's pixels tile it.
+                    let strip = CGRect(x: 0, y: 1, width: size.width, height: size.height - 2)
+                    let px = 1 / max(format.scale, 1)
+                    let tile = CGRect(x: 0, y: 0, width: CGFloat(paper.width) * px, height: CGFloat(paper.height) * px)
+                    g.saveGState()
+                    UIBezierPath(roundedRect: strip, byRoundingCorners: [.topRight, .bottomRight],
+                                 cornerRadii: CGSize(width: 4, height: 4)).addClip()
+                    // Upright: this context runs top down, Core Graphics
+                    // images bottom up (the paper's light comes from above).
+                    g.translateBy(x: 0, y: size.height)
+                    g.scaleBy(x: 1, y: -1)
+                    g.draw(paper, in: tile, byTiling: true)
+                    g.restoreGState()
+                }
                 if let stroke = mediumStroke(size: size, scale: max(format.scale, 1), width: width, inset: inset,
-                                             mid: mid, bend: bend) {
+                                             mid: mid, bend: bend, band: !onPaper) {
                     stroke.draw(in: CGRect(origin: .zero, size: size))
                 }
                 if kind == .pencil, soluble == true, let drop = UIImage(systemName: "drop.fill")?
@@ -287,7 +309,7 @@ struct ToolPreset: Codable, Equatable {
     /// - Oil: bristle ridges along the stroke, lit on their crests, ragged
     ///   edges, and paint that runs thin toward the end with less paint.
     private func mediumStroke(size: CGSize, scale: CGFloat, width: CGFloat, inset: CGFloat, mid: CGFloat,
-                              bend: CGFloat) -> UIImage? {
+                              bend: CGFloat, band: Bool = true) -> UIImage? {
         let pw = Int(ceil(size.width * scale)), ph = Int(ceil(size.height * scale))
         guard pw > 0, ph > 0 else { return nil }
         typealias N = SidebarIcons
@@ -354,7 +376,8 @@ struct ToolPreset: Codable, Equatable {
                     break
                 }
                 a = min(max(a, 0), 1)
-                let under = N.smooth(edge + 2 * aa, edge, s) * 0.09
+                // No band on paper: the paper shows round the stroke.
+                let under = band ? N.smooth(edge + 2 * aa, edge, s) * 0.09 : 0
                 // Premultiplied: the stroke over a pale band.
                 let alpha = a + under * (1 - a)
                 let out = rgb * a + SIMD3<Float>(repeating: under * (1 - a))
@@ -565,6 +588,13 @@ final class JiggleList: UIView {
     var onEditingChanged: ((Bool) -> Void)?
     /// The view whose upper left corner holds an item's badge.
     var badgeAnchor: (UIView) -> UIView = { $0 }
+    /// Items have a delete badge while they jiggle (not the tools).
+    var deletable = true
+    /// A hold on an item this rejects doesn't start putting them in order
+    /// (the tools' settings tray, which sits among them).
+    var isMovable: (UIView) -> Bool = { _ in true }
+    /// Runs as the list starts to jiggle, before its items do.
+    var willBeginEditing: (() -> Void)?
     private(set) var isEditing = false
 
     private var badges: [ObjectIdentifier: UIButton] = [:]
@@ -614,6 +644,7 @@ final class JiggleList: UIView {
     func setEditing(_ on: Bool) {
         guard on != isEditing, !(on && items.isEmpty) else { return }
         if !on { endDrag() }
+        if on { willBeginEditing?() }
         isEditing = on
         // While it jiggles, a short hold picks an item up.
         press.minimumPressDuration = on ? 0.15 : 0.5
@@ -625,13 +656,28 @@ final class JiggleList: UIView {
         onEditingChanged?(on)
     }
 
+    override func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
+        guard g === press else { return super.gestureRecognizerShouldBegin(g) }
+        let p = g.location(in: stack)
+        guard let v = items.first(where: { $0.frame.contains(p) }) else { return false }
+        return isMovable(v)
+    }
+
     @objc private func pressed(_ g: UILongPressGestureRecognizer) {
         let p = g.location(in: stack)
         switch g.state {
         case .began:
             guard let v = items.first(where: { $0.frame.contains(p) }) else { return }
-            if !isEditing { setEditing(true) }
-            beginDrag(v, at: p)
+            var at = p
+            if !isEditing {
+                // Starting may move the item (the tools' tray goes away);
+                // keep the touch the same distance from its centre.
+                let before = v.center
+                setEditing(true)
+                at.x += v.center.x - before.x
+                at.y += v.center.y - before.y
+            }
+            beginDrag(v, at: at)
         case .changed:
             dragMoved(to: p)
         case .ended, .cancelled, .failed:
@@ -646,7 +692,7 @@ final class JiggleList: UIView {
     private func startJiggle(_ v: UIView) {
         v.isUserInteractionEnabled = false
         let key = ObjectIdentifier(v)
-        if badges[key] == nil {
+        if deletable && badges[key] == nil {
             let b = Badge(type: .custom)
             var config = UIButton.Configuration.filled()
             config.image = UIImage(systemName: "xmark",
