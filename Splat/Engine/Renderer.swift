@@ -316,6 +316,32 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// Draws a notebook page's fold, a faint line down the middle of the
     /// view (never into the canvas). Main thread.
     var showsFold = false { didSet { if showsFold != oldValue { needsPresent = true } } }
+    /// Rounding at the canvas corners, in drawable pixels (0: square). Main thread.
+    var cornerRadius: Float = 0 { didSet { if cornerRadius != oldValue { needsPresent = true } } }
+    /// Drawable pixels kept clear around the canvas (top, left, bottom,
+    /// right) when it is fitted to the view: the gutter the bars sit in.
+    private var displayInsets = SIMD4<Float>(0, 0, 0, 0)
+
+    /// Fits the canvas inside the view less these insets (UIKit points),
+    /// so the top bar and sidebar sit beside it instead of over it.
+    func setDisplayInsets(top: CGFloat, left: CGFloat, bottom: CGFloat, right: CGFloat, scale: CGFloat) {
+        let i = SIMD4<Float>(Float(top), Float(left), Float(bottom), Float(right)) * Float(scale)
+        guard i != displayInsets else { return }
+        displayInsets = i
+        if viewCenter != nil { viewCenter = clampCenter(viewCenter!) }
+        needsPresent = true
+    }
+
+    /// The part of the drawable the canvas is fitted into: origin and size.
+    private func fitArea() -> (origin: SIMD2<Float>, size: SIMD2<Float>) {
+        let dw = Float(drawableSize.width), dh = Float(drawableSize.height)
+        let i = displayInsets
+        var w = dw - i.y - i.w, h = dh - i.x - i.z
+        // Too little room left (a tiny window): ignore the insets.
+        if w < dw * 0.3 || h < dh * 0.3 { return (SIMD2<Float>(0, 0), SIMD2<Float>(dw, dh)) }
+        w = max(w, 1); h = max(h, 1)
+        return (SIMD2<Float>(i.y, i.x), SIMD2<Float>(w, h))
+    }
     private var drawableSize = CGSize.zero
 
     // MARK: Undo
@@ -793,9 +819,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
 
     private func clampCenter(_ c: SIMD2<Float>) -> SIMD2<Float> {
-        let dw = Float(drawableSize.width), dh = Float(drawableSize.height)
         let m = displayMapping()
-        let half = SIMD2<Float>(dw, dh) * 0.5 / m.scale
+        let half = fitArea().size * 0.5 / m.scale
         let size = SIMD2<Float>(Float(canvasWidth), Float(canvasHeight))
         var out = c
         for i in 0..<2 {
@@ -804,14 +829,15 @@ final class Renderer: NSObject, MTKViewDelegate {
         return out
     }
 
-    /// Canvas -> drawable mapping: aspect fit times the zoom, centred on
-    /// the view centre.
+    /// Canvas -> drawable mapping: aspect fit into the area inside the
+    /// insets, times the zoom, centred on that area's centre.
     private func displayMapping() -> (scale: Float, offset: SIMD2<Float>) {
         let dw = Float(drawableSize.width), dh = Float(drawableSize.height)
         guard canvasWidth > 0, dw > 0, dh > 0 else { return (1, SIMD2<Float>(0, 0)) }
-        let s = min(dw / Float(canvasWidth), dh / Float(canvasHeight)) * viewZoom
+        let area = fitArea()
+        let s = min(area.size.x / Float(canvasWidth), area.size.y / Float(canvasHeight)) * viewZoom
         let centre = viewCenter ?? SIMD2<Float>(Float(canvasWidth), Float(canvasHeight)) * 0.5
-        let off = SIMD2<Float>(dw, dh) * 0.5 - centre * s
+        let off = area.origin + area.size * 0.5 - centre * s
         return (s, off)
     }
 
@@ -1215,7 +1241,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                                               offset: m.offset, scale: m.scale,
                                               moving: preview == nil ? 0 : 1,
                                               shift: preview?.0 ?? SIMD2<Float>(0, 0),
-                                              fold: showsFold ? 1 : 0)
+                                              fold: showsFold ? 1 : 0, radius: cornerRadius)
                 re.setRenderPipelineState(pipe)
                 re.setFragmentBytes(&du, length: MemoryLayout<SplatDisplayUniforms>.stride, index: 0)
                 re.setFragmentTexture(display, index: 0)
@@ -1738,7 +1764,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         // Exactly the canvas: pixel centres map inside it at this scale.
         var du = SplatDisplayUniforms(canvasSize: SIMD2<Float>(Float(w), Float(h)), offset: SIMD2<Float>(0, 0),
-                                      scale: Float(tw) / Float(w), moving: 0, shift: SIMD2<Float>(0, 0), fold: 0)
+                                      scale: Float(tw) / Float(w), moving: 0, shift: SIMD2<Float>(0, 0), fold: 0,
+                                      radius: 0)
         re.setRenderPipelineState(pipe)
         re.setFragmentBytes(&du, length: MemoryLayout<SplatDisplayUniforms>.stride, index: 0)
         re.setFragmentTexture(display, index: 0)

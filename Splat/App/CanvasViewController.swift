@@ -99,6 +99,13 @@ final class CanvasViewController: UIViewController {
     // A notebook's pages, in the top bar while one of them is open: a
     // thumbnail per page and a + for a new one.
     private let pageStrip = UIScrollView()
+    // The top bar and sidebar: the canvas is fitted beside them, not under.
+    private weak var topPanel: UIView?
+    private weak var sidebarView: UIView?
+    /// Space between the canvas and the bars, and the screen's edges.
+    private static let canvasMargin: CGFloat = 15
+    /// Rounding at a notebook page's corners, in points.
+    private static let pageCornerRadius: CGFloat = 12
     private let pageStack = UIStackView()
     private var pageThumbs: [UUID: UIImage] = [:]
     // Saved drawings. Each is saved a moment after it changes; `savedAt`
@@ -225,6 +232,22 @@ final class CanvasViewController: UIViewController {
         for name in [UIApplication.willResignActiveNotification, UIApplication.didEnterBackgroundNotification] {
             center.addObserver(self, selector: #selector(appWillPause), name: name, object: nil)
         }
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        updateCanvasInsets()
+    }
+
+    /// Fits the canvas below the top bar and right of the sidebar, with a
+    /// margin to the bottom and right edges, so all four of its edges show.
+    private func updateCanvasInsets() {
+        guard let r = renderer, let cv = canvasView, let panel = topPanel, let sidebar = sidebarView else { return }
+        let m = Self.canvasMargin
+        let top = panel.convert(panel.bounds, to: cv).maxY + m
+        let left = sidebar.convert(sidebar.bounds, to: cv).maxX + m
+        r.setDisplayInsets(top: max(top, m), left: max(left, m), bottom: m, right: m, scale: cv.contentScaleFactor)
+        r.cornerRadius = currentNotebook != nil ? Float(Self.pageCornerRadius * cv.contentScaleFactor) : 0
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -381,6 +404,7 @@ final class CanvasViewController: UIViewController {
             errorLabel.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, multiplier: 0.8),
         ])
 
+        topPanel = panel
         buildToolPalette(below: panel)
         updateDryTimeControl()
     }
@@ -528,6 +552,7 @@ final class CanvasViewController: UIViewController {
         sidebar.alignment = .leading
         sidebar.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(sidebar)
+        sidebarView = sidebar
         let area = UILayoutGuide()
         view.addLayoutGuide(area)
 
@@ -1148,6 +1173,7 @@ final class CanvasViewController: UIViewController {
         updateCanvasControls()
         updateDryTimeControl()
         renderer?.showsFold = currentNotebook != nil
+        updateCanvasInsets()
         refreshPageStrip()
     }
 
