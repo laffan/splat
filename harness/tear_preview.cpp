@@ -1,16 +1,20 @@
 // The torn edge (splat::tearLeft, as k_tear runs it), on a sheet torn
 // along two pulls: writes tear.ppm (what is left, over a dark ground) and
-// a crop at 3x to the directory given as the first argument.
+// a crop at 4x to the directory given as the first argument; the tear
+// scale is the second (1 when left out).
 #include "engine.h"
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
 int main(int argc, char** argv)
 {
     std::string dir = argc > 1 ? argv[1] : ".";
+    const float scale = argc > 2 ? std::fmax(std::atof(argv[2]), 0.05f) : 1.0f;
+    const float inv = 1.0f / scale;
     const int W = 700, H = 460;
     std::vector<float> left(W * H, 1.0f);
     std::vector<std::vector<float3>> pulls(2);
@@ -28,14 +32,14 @@ int main(int argc, char** argv)
     for (auto& pull : pulls) {
         for (size_t k = 0; k + 1 < pull.size(); ++k) {
             float3 a = pull[k], b = pull[k + 1];
-            float reach = std::fmax(a.z, b.z) * 2.1f + 14.0f;
+            float reach = std::fmax(a.z, b.z) * 2.3f + 9.0f * scale + 2.0f;
             int x0 = std::max(0, int(std::floor(std::fmin(a.x, b.x) - reach)));
             int x1 = std::min(W, int(std::ceil(std::fmax(a.x, b.x) + reach)) + 1);
             int y0 = std::max(0, int(std::floor(std::fmin(a.y, b.y) - reach)));
             int y1 = std::min(H, int(std::ceil(std::fmax(a.y, b.y) + reach)) + 1);
             for (int y = y0; y < y1; ++y)
                 for (int x = x0; x < x1; ++x) {
-                    float l = splat::tearLeft(float2{x + 0.5f, y + 0.5f}, a, b);
+                    float l = splat::tearLeft(float2{(x + 0.5f) * inv, (y + 0.5f) * inv}, a * inv, b * inv);
                     ++evals;
                     float& o = left[y * W + x];
                     if (l < o) o = l;

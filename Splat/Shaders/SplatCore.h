@@ -903,7 +903,8 @@ SPL_INLINE InkDeposit inkBrushDeposit(float2 x, SplatDab d, SplatToolParams T,
     // concentrated pigment directly into that water without raising the bead.
     float laid = transfer * pigment * mix(0.65f, 1.0f, room);
     // Hairs touching the paper (not riding on a deep pool) stain it directly.
-    float pressed = lines * (0.30f + 0.25f * p) * smoothstep(-0.15f, 0.25f, hair) * room;
+    // On the mixing tray all of it goes into the water, to stay workable.
+    float pressed = lines * (0.30f + 0.25f * p) * smoothstep(-0.15f, 0.25f, hair) * room * (1.0f - S.tray);
     out.stain = laid * pressed;
     out.pigment = laid - out.stain;
     return out;
@@ -2019,8 +2020,13 @@ SPL_INLINE LeadPair spongeLeadWork(float k, float4 canvasLead, float4 brushLead)
 // Pigment that settled into still-damp fibres is loosened again by a
 // cleaner, wetter brush, back into the water there, so the brush can push
 // it on; once the paper has dried it stays put.
-SPL_INLINE float inkLiftShare(float k, float moisture, float water, SplatToolParams T)
+SPL_CONSTANT float INK_TRAY_LIFT = 0.3f;   // lodged pigment any ink brush loosens per dab on the mixing tray
+
+SPL_INLINE float inkLiftShare(float k, float moisture, float water, SplatToolParams T, SplatSurfaceParams S)
 {
+    // The mixing tray: ink never sets there; the brush works it back into
+    // its water wherever it passes, so old ink mixes with new.
+    if (S.tray > 0.5f) return saturate(k * INK_TRAY_LIFT);
     if (water <= INK_HWET) return 0.0f;
     float clean = (1.0f - inkStockShare(T)) * saturate(T.water);
     return saturate(k * clean * INK_LIFT * saturate(moisture));
@@ -2376,6 +2382,16 @@ SPL_INLINE float tearLeft(float2 q, float3 a, float3 b)
     float split = 1.0f - smoothstep(0.0f, band, e);
     float thin = 1.0f - split * 0.5f * (1.0f - fibre);
     return clamp(max(body * thin, hairs), 0.0f, 1.0f);
+}
+
+// Signed distance (pixels) from p to the rounded rectangle `box`
+// (x0, y0, x1, y1) with corner radius r: below zero inside.
+SPL_INLINE float roundedBoxDistance(float2 p, float4 box, float r)
+{
+    float2 c = (box.xy + box.zw) * 0.5f;
+    float2 half = (box.zw - box.xy) * 0.5f;
+    float2 q = abs(p - c) - half + r;
+    return length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f) - r;
 }
 
 } // namespace splat

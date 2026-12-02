@@ -851,7 +851,7 @@ kernel void k_oilCanvas(constant SplatUniforms& U                     [[buffer(B
                 soluble.write(float4(so.share), c);
             }
         }
-        float share = splat::inkLiftShare(k, coarseAt(field, p, U).z, wet.w, U.tool);
+        float share = splat::inkLiftShare(k, coarseAt(field, p, U).z, wet.w, U.tool, U.surface);
         float3 lifted = max(st.xyz, float3(0.0f)) * share;
         bool lift = share > 0.0f && lifted.x + lifted.y + lifted.z + st.w > 0.0f;
         if (lift) {
@@ -1059,8 +1059,11 @@ kernel void k_tear(constant SplatTearUniforms& T                    [[buffer(BUF
     uint2 c = splat::toU2(splat::i2(x, y));
     float was = tear.read(c).x;
     if (was <= 0.0f) return;
+    // The tear scale: the whole edge drawn at a larger or smaller size,
+    // along the same path at the same width.
+    float k = 1.0f / max(T.scale, 0.05f);
     float2 q = (splat::f2(float(x), float(y)) + 0.5f + T.origin) / T.unit;
-    float left = splat::tearLeft(q, T.a.xyz, T.b.xyz);
+    float left = splat::tearLeft(q * k, T.a.xyz * k, T.b.xyz * k);
     if (left < was) tear.write(float4(left), c);
 }
 
@@ -1290,6 +1293,11 @@ fragment float4 f_display(DisplayVertexOut in                     [[stage_in]],
         constexpr sampler s(filter::linear, address::clamp_to_edge);
         float4 m = image.sample(s, cp / D.canvasSize);
         float4 t = under.sample(s, cp / D.canvasSize);
+        if (D.wellRadius > 0.0f) {
+            // Nothing shows on the rim, only in the well.
+            float inside = 1.0f - smoothstep(-1.0f, 1.0f, splat::roundedBoxDistance(cp, D.well, D.wellRadius));
+            m = splat::lerp(splat::f4(1.0f, 1.0f, 1.0f, 0.0f), m, inside);
+        }
         float3 rgb = splat::lerp(t.xyz * m.xyz, m.xyz, saturate(m.w));
         return splat::f4(rgb * t.w, t.w);
     }

@@ -556,20 +556,8 @@ final class CanvasViewController: UIViewController {
             guard let self = self, let tray = tray else { return }
             self.eyedropper(g, on: tray.canvas, renderer: tray.renderer)
         }
-        // Ink or oil lifted off the tray carries the colour under it.
-        tray.renderer.onMixed = { [weak self] rgb in self?.carryOffTray(rgb) }
         view.addSubview(tray)
         mixingTray = tray
-    }
-
-    /// The colour the brush lifted off the tray with becomes its colour.
-    private func carryOffTray(_ rgb: SIMD3<Float>) {
-        guard !picking, currentTool == .ink || currentTool == .oil, var p = prefs[currentTool] else { return }
-        let c = UIColor(red: CGFloat(rgb.x), green: CGFloat(rgb.y), blue: CGFloat(rgb.z), alpha: 1)
-        p.color = c
-        prefs[currentTool] = p
-        showColor(c)
-        pushTool()
     }
 
     /// The tray takes the middle of the top bar: from the buttons to the
@@ -589,9 +577,13 @@ final class CanvasViewController: UIViewController {
         tray.isHidden = false
         let reserve: CGFloat = pageStrip.isHidden ? 0 : min(180, avail * 0.3)
         let usable = avail - reserve
-        let width = min(max(usable, 200), 700, avail).rounded(.down)
+        // Half the width it once took (at least room for Clean and
+        // Collect), as tall as it was then.
+        let full = min(max(usable, 200), 700, avail)
+        let width = min(max(full / 2, 200), avail).rounded(.down)
+        let height = min(max(full / 2, 150), 280).rounded()
         let x = max(lo, min(lo + reserve + max(usable - width, 0) / 2, hi - width)).rounded()
-        tray.place(x: x, y: bar.minY, width: width, barHeight: bar.height,
+        tray.place(x: x, y: bar.minY, width: width, height: height, barHeight: bar.height,
                    maxHeight: view.bounds.height * 0.45)
         // The pages that run on under the tray can be scrolled out from it.
         let strip = pageStrip.convert(pageStrip.bounds, to: view)
@@ -1775,9 +1767,9 @@ final class CanvasViewController: UIViewController {
         if currentTool == .pencil || t.erase {
             mixingTray?.setTool(nil)
         } else {
-            // 60 px across on the tray's canvas.
+            // 120 px across on the tray's canvas.
             var tray = t
-            tray.radius = 30
+            tray.radius = 60
             tray.load = 0.4
             mixingTray?.setTool(tray)
         }
@@ -3071,6 +3063,9 @@ final class MixingTray: UIView, UIGestureRecognizerDelegate {
     /// The ends of the tray (its rounded corners), as a share of its
     /// height: kept as they are when it is narrowed or widened.
     private static let capFraction: CGFloat = 0.22
+    /// The well's edge, in from the picture's edge, as a share of its
+    /// height: past the red rim (measured on the picture: 21 of 638 pixels).
+    private static let rimFraction: Float = 0.045
 
     init?(device: MTLDevice) {
         guard let r = Renderer(device: device) else { return nil }
@@ -3128,9 +3123,9 @@ final class MixingTray: UIView, UIGestureRecognizerDelegate {
     /// Lays the tray out across `width` points from (`x`, `y`), over a
     /// bar `barHeight` tall: its bottom shows in the bar. A new width
     /// gives it a new canvas (the paint on it goes).
-    func place(x: CGFloat, y: CGFloat, width: CGFloat, barHeight: CGFloat, maxHeight: CGFloat) {
+    func place(x: CGFloat, y: CGFloat, width: CGFloat, height: CGFloat, barHeight: CGFloat, maxHeight: CGFloat) {
         self.barHeight = barHeight
-        let h = min(max(width / 2, 150), 280, max(maxHeight, barHeight + 20)).rounded()
+        let h = min(height, max(maxHeight, barHeight + 20)).rounded()
         let scale = traitCollection.displayScale > 0 ? traitCollection.displayScale : 2
         let pw = Int((width * scale).rounded()), ph = Int((h * scale).rounded())
         if (pw, ph) != (pictureSize.width, pictureSize.height), pw > 0, ph > 0 {
@@ -3139,6 +3134,12 @@ final class MixingTray: UIView, UIGestureRecognizerDelegate {
             picture = Self.trayPicture(width: pw, height: ph) ?? []
             renderer.setBackdrop(picture.isEmpty ? nil : picture, width: pw, height: ph)
             _ = renderer.newDocument(scale: 1, name: "Mixing tray", size: SIMD2<Float>(Float(pw), Float(ph)))
+            // The well inside the red rim (the rim is about 3.3% of the
+            // picture's height thick, its inner corners rounded about 15%;
+            // kept a little further in).
+            let H = Float(ph)
+            let inset = H * Self.rimFraction
+            renderer.well = (SIMD4<Float>(inset, inset, Float(pw) - inset, H - inset), H * 0.14)
         }
         pull = min(max(pull, -Self.reveal), maxPull)
         frame = CGRect(x: x, y: y, width: width, height: barHeight + max(pull, 0))
@@ -3310,6 +3311,9 @@ final class MixingTray: UIView, UIGestureRecognizerDelegate {
                     let tx = min(x * traySize.width / iw, traySize.width - 1)
                     let ty = min(y * traySize.height / ih, traySize.height - 1)
                     if tray[(ty * traySize.width + tx) * 4 + 3] < 128 { continue }
+                    // Nor on the rim (the well is all the brush reaches).
+                    let rim = Int(Float(traySize.height) * rimFraction)
+                    if tx < rim || ty < rim || tx >= traySize.width - rim || ty >= traySize.height - rim { continue }
                 }
                 // The colour the marks have on white; how much paint is
                 // there: how much it hides (opaque paint) or how far it is

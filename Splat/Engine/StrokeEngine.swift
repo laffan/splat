@@ -68,7 +68,8 @@ public struct BrushConfig {
     public var resume: StrokeResume?
     /// Ink: the brush never runs dry (stock ink load over 50%). Defaults to
     /// that test on `load`; the app passes the stock ink load's own setting,
-    /// as `load` is then the larger of ink and water.
+    /// as `load` is then the larger of ink and water. Oil only when it is
+    /// set after (the mixing tray's endless paint).
     public var neverDry: Bool
 
     public init(kind: ToolKind, radius: Float, load: Float, seed: Float? = nil, resume: StrokeResume? = nil,
@@ -496,8 +497,10 @@ public final class StrokeEngine {
                 reservoir = max(0, reservoir - use)
             }
         case .oil:
-            let use = 0.0105 * ds / R * pf / max(config.load, 0.05)
-            reservoir = max(0, reservoir - use)
+            if !config.neverDry {
+                let use = 0.0105 * ds / R * pf / max(config.load, 0.05)
+                reservoir = max(0, reservoir - use)
+            }
         case .pencil, .sponge:
             break
         }

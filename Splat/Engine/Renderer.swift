@@ -343,7 +343,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         case pieceImage(Piece, image: MTLTexture)
         case place(Piece, at: PiecePose, torn: Bool)
         case pieceAbort(Piece)
-        case tear(Piece, from: SIMD3<Float>, to: SIMD3<Float>)
+        case tear(Piece, from: SIMD3<Float>, to: SIMD3<Float>, scale: Float)
     }
     private var edits: [Edit] = [.surface(.flat), .clear]
     private var needsFullComposite = true
@@ -943,12 +943,21 @@ final class Renderer: NSObject, MTKViewDelegate {
         var pull: [SIMD3<Float>] = []
         var last: (point: CGPoint, time: TimeInterval)?
         var radius: Float = 0
+        /// The tear scale this pull keeps from start to end.
+        var scale: Float = 1
     }
     private var tearing: TearSession?
 
     /// The tear tool is on: the Pencil (or a finger) tears the floating
     /// piece where it passes, until `endTearing`.
     var isTearing: Bool { tearing != nil }
+
+    /// How wide the tear tool tears at a medium press, in view points (the
+    /// Size slider over Finish Tearing).
+    var tearSize: Float = 12
+    /// How large the torn edge's wander and fibres are, against the usual
+    /// (the Tear scale slider); read as each pull starts.
+    var tearScale: Float = 1
 
     /// Turns the tear tool on for the floating piece.
     func beginTearing() {
@@ -980,15 +989,16 @@ final class Renderer: NSObject, MTKViewDelegate {
             speed = Float(hypot(v.x - last.point.x, v.y - last.point.y) / CGFloat(time - last.time))
         }
         t.last = (v, time)
-        // 12 points across at a medium press, in view points, then in tear units.
-        let points = 12 * (0.4 + 1.2 * min(max(force, 0), 1)) / (1 + speed / 1800)
+        // tearSize points across at a medium press, in view points, then in tear units.
+        if t.pull.isEmpty { t.scale = min(max(tearScale, 0.1), 10) }
+        let points = tearSize * (0.4 + 1.2 * min(max(force, 0), 1)) / (1 + speed / 1800)
         let r = points * Float(scale) / max(displayMapping().scale, 1e-4) / k / p.tearUnit
         guard r.isFinite, q.x.isFinite, q.y.isFinite else { return }
         t.radius = t.pull.isEmpty ? r : t.radius * 0.75 + r * 0.25
         let point = SIMD3<Float>(q.x, q.y, t.radius)
         if let prev = t.pull.last {
             guard simd_distance(SIMD2<Float>(prev.x, prev.y), q) >= max(0.25 * t.radius, 0.75) else { return }
-            tear(p, from: prev, to: point)
+            tear(p, from: prev, to: point, scale: t.scale)
         }
         t.pull.append(point)
     }
@@ -996,8 +1006,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// The tool lifts: a touch that did not move tears where it was.
     func tearEnded() {
         guard let p = piece, let t = tearing, !t.pull.isEmpty else { return }
-        if t.pull.count == 1 { tear(p, from: t.pull[0], to: t.pull[0]) }
-        p.tears.append(TearStroke(points: t.pull))
+        if t.pull.count == 1 { tear(p, from: t.pull[0], to: t.pull[0], scale: t.scale) }
+        p.tears.append(TearStroke(points: t.pull, scale: t.scale))
         t.pull = []
         t.last = nil
     }
@@ -1010,8 +1020,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         p.tears = tears
         for pull in tears {
             guard let first = pull.points.first else { continue }
-            if pull.points.count == 1 { tear(p, from: first, to: first) }
-            for (a, b) in zip(pull.points, pull.points.dropFirst()) { tear(p, from: a, to: b) }
+            if pull.points.count == 1 { tear(p, from: first, to: first, scale: pull.scale) }
+            for (a, b) in zip(pull.points, pull.points.dropFirst()) { tear(p, from: a, to: b, scale: pull.scale) }
         }
     }
 
@@ -1026,8 +1036,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
 
     /// One stretch of a pull, torn on the GPU with the next frame.
-    private func tear(_ p: Piece, from a: SIMD3<Float>, to b: SIMD3<Float>) {
-        enqueue(.tear(p, from: a, to: b))
+    private func tear(_ p: Piece, from a: SIMD3<Float>, to b: SIMD3<Float>, scale: Float) {
+        enqueue(.tear(p, from: a, to: b, scale: scale))
     }
 
     /// Tears the stretch of a pull from `a` to `b` (tear units: x, y and
@@ -1036,14 +1046,16 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// can come in any order and tear the same (splat::tearLeft has the
     /// look). Over the piece pixels within its reach only.
     private func encodeTear(_ enc: MTLComputeCommandEncoder, piece p: Piece, from a: SIMD3<Float>,
-                            to b: SIMD3<Float>) {
+                            to b: SIMD3<Float>, scale: Float) {
         guard let tex = p.tear, let r = Renderer.tearRect(width: tex.width, height: tex.height, unit: p.tearUnit,
-                                                         origin: p.tearOrigin, from: a, to: b) else { return }
+                                                         origin: p.tearOrigin, from: a, to: b,
+                                                         scale: scale) else { return }
         var T = SplatTearUniforms()
         T.a = SIMD4<Float>(a.x, a.y, a.z, 0)
         T.b = SIMD4<Float>(b.x, b.y, b.z, 0)
         T.origin = p.tearOrigin
         T.unit = p.tearUnit
+        T.scale = scale
         T.rect = SIMD4<Int32>(Int32(r.x0), Int32(r.y0), Int32(r.x1), Int32(r.y1))
         enc.setBytes(&T, length: MemoryLayout<SplatTearUniforms>.stride, index: Int(BUF_TEAR))
         enc.setTexture(tex, index: Int(TEX_PIECE_TEAR))
@@ -1054,10 +1066,13 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// The piece pixels a stretch of a pull can change (x1, y1 past the
     /// end), nil when none: as far as splat::tearLeft reaches.
     static func tearRect(width w: Int, height h: Int, unit k: Float, origin: SIMD2<Float>,
-                         from a: SIMD3<Float>, to b: SIMD3<Float>) -> (x0: Int, y0: Int, x1: Int, y1: Int)? {
+                         from a: SIMD3<Float>, to b: SIMD3<Float>,
+                         scale: Float = 1) -> (x0: Int, y0: Int, x1: Int, y1: Int)? {
         let rmax = max(a.z, b.z)
         guard k > 0, rmax > 0, rmax.isFinite, a.x.isFinite, a.y.isFinite, b.x.isFinite, b.y.isFinite else { return nil }
-        let reach = rmax * 1.9 + (3 + 0.4 * rmax) + 6
+        // tearLeft's reach (r * 1.9 + 3 + 0.4 r, 6 to spare), its fixed
+        // parts drawn at the tear scale as k_tear draws them.
+        let reach = rmax * 2.3 + 9 * max(scale, 0.05)
         let lo = (pointwiseMin(SIMD2<Float>(a.x, a.y), SIMD2<Float>(b.x, b.y)) - reach) * k - origin
         let hi = (pointwiseMax(SIMD2<Float>(a.x, a.y), SIMD2<Float>(b.x, b.y)) + reach) * k - origin
         guard lo.x.isFinite, lo.y.isFinite, hi.x.isFinite, hi.y.isFinite else { return nil }
@@ -1342,6 +1357,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     func strokeBegan(_ s: StylusSample) {
         guard replay == nil, piece == nil else { return }
         if strokes.isActive { strokeEnded(nil) }
+        wellReach = tool.radius / document.magnification * document.scale * 1.1 + 2
+        let s = keptInWell(s)
         // The size slider is in screen pixels on the paper: on a magnified
         // (cropped) document the stroke is recorded correspondingly smaller.
         var t = tool
@@ -1363,6 +1380,7 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     func strokeMoved(_ s: StylusSample) {
         guard replay == nil, strokes.isActive else { return }
+        let s = keptInWell(s)
         strokes.add(s)
         document.addSample(documentSample(s))
         if mixColor != nil {
@@ -1373,21 +1391,61 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     func strokeEnded(_ s: StylusSample?) {
         guard replay == nil else { return }
+        let s = s.map(keptInWell)
         if let s = s, strokes.isActive { document.addSample(documentSample(s)) }
         document.endStroke()
         endStroke(s)
-        if let s = s, mixColor != nil { mixPoint = s.position }
         finishMix()
     }
 
     // MARK: Mixing (the mixing tray)
 
+    /// The mixing tray's well (canvas pixels: x0, y0, x1, y1, and its
+    /// corner radius): the brush is kept inside it, off the rim, and marks
+    /// outside it are not shown.
+    var well: (box: SIMD4<Float>, radius: Float)? {
+        didSet { needsPresent = true }
+    }
+    /// How far the brush's centre stays from the well's edge this stroke.
+    private var wellReach: Float = 0
+
+    /// `s` moved to the nearest point where the whole brush is in the well.
+    private func keptInWell(_ s: StylusSample) -> StylusSample {
+        guard let w = well else { return s }
+        var out = s
+        out.position = Renderer.nearestInRoundedBox(s.position, box: w.box, radius: w.radius, inset: wellReach)
+        return out
+    }
+
+    /// The nearest point to `p` in the rounded rectangle `box` (corner
+    /// `radius`) shrunk by `inset` on every side (its middle when the
+    /// inset leaves nothing).
+    static func nearestInRoundedBox(_ p: SIMD2<Float>, box: SIMD4<Float>, radius: Float,
+                                    inset: Float) -> SIMD2<Float> {
+        let lo = SIMD2<Float>(box.x, box.y), hi = SIMD2<Float>(box.z, box.w)
+        let mid = (lo + hi) * 0.5
+        let half = pointwiseMax((hi - lo) * 0.5 - inset, SIMD2<Float>(0, 0))
+        let r = min(max(radius - inset, 0), half.x, half.y)
+        let d = p - mid
+        var q = pointwiseMin(pointwiseMax(d, -half), half)
+        // In a corner: onto its arc.
+        let core = half - r
+        let a = SIMD2<Float>(abs(q.x), abs(q.y))
+        if r > 0, a.x > core.x, a.y > core.y {
+            let sign = SIMD2<Float>(q.x < 0 ? -1 : 1, q.y < 0 ? -1 : 1)
+            let c = core * sign
+            let v = q - c
+            let len = simd_length(v)
+            if len > r { q = c + v / len * r }
+        }
+        return mid + q
+    }
+
     /// The mixing tray: as the brush (ink or oil) moves through paint it
-    /// takes on the colour there, so it lays the mix it is stirring, and
-    /// when it lifts `onMixed` gets the colour under it (sRGB 0...1) to
-    /// carry off the tray.
+    /// takes on the colour there, so it lays the mix it is stirring. Each
+    /// stroke starts from the tool's own colour, which the tray never
+    /// changes.
     var mixes = false
-    var onMixed: ((SIMD3<Float>) -> Void)?
     /// The brush's colour during a stroke (linear), nil when not mixing.
     private var mixColor: SIMD3<Float>?
     private var mixPoint: SIMD2<Float>?
@@ -1425,25 +1483,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         undo()
     }
 
-    /// The stroke has lifted: one last read where it lifted, and the colour
-    /// it carries off (the paint there where there is enough of it).
+    /// The stroke has lifted: the brush goes back to the tool's own colour.
     private func finishMix() {
-        guard let m = mixColor, let p = mixPoint, canvasWidth > 0 else {
-            mixColor = nil
-            return
-        }
         mixColor = nil
         mixPoint = nil
-        let c = SIMD2<Int>(min(max(Int(p.x), 0), canvasWidth - 1), min(max(Int(p.y), 0), canvasHeight - 1))
-        edits.append(.pickPaint(center: c, radius: mixRadius) { [weak self] colour, amount in
-            guard let self = self else { return }
-            var out = m
-            if let colour = colour {
-                out = m + (Renderer.linear(colour) - m) * min(max(amount * 1.5, 0), 1)
-            }
-            self.onMixed?(Renderer.encoded(out))
-        })
-        needsPresent = true
     }
 
     private static func linear(_ c: SIMD3<Float>) -> SIMD3<Float> {
@@ -1470,7 +1513,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         if strokes.isActive { endStroke(nil) }
         strokeTool = t
         touchdown = s.timestamp
-        strokes.begin(s, config: t.brushConfig)
+        var config = t.brushConfig
+        // The mixing tray's ink and oil never run out.
+        if mixes && (t.kind == .ink || t.kind == .oil) && !t.erases { config.neverDry = true }
+        strokes.begin(s, config: config)
     }
 
     private func endStroke(_ s: StylusSample?) {
@@ -1909,8 +1955,8 @@ final class Renderer: NSObject, MTKViewDelegate {
                 encodeLift(cb, compute: &compute, piece: p, completion: completion)
             case .pieceImage(let p, let image):
                 encodePieceImage(encoder(), piece: p, image: image)
-            case .tear(let p, let a, let b):
-                encodeTear(encoder(), piece: p, from: a, to: b)
+            case .tear(let p, let a, let b, let scale):
+                encodeTear(encoder(), piece: p, from: a, to: b, scale: scale)
             case .place(let p, let pose, let torn):
                 metrics?.touchdowns.removeAll()
                 encodePlace(cb, compute: &compute, piece: p, at: pose, torn: torn)
@@ -2021,6 +2067,10 @@ final class Renderer: NSObject, MTKViewDelegate {
                 du.shift = preview?.0 ?? SIMD2<Float>(0, 0)
                 du.fold = showsFold ? 1 : 0
                 du.radius = cornerRadius
+                if let w = well {
+                    du.well = w.box
+                    du.wellRadius = max(w.radius, 0.5)
+                }
                 let floating = piece.flatMap { p in emptyPiece.map { (p, $0) } }
                 if let f = floating {
                     let P = pieceUniforms(f.0)
@@ -2127,6 +2177,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         // stays wet and can be worked again at any time.
         if neverDries { k = 0 }
         if k != 1 { u.surface = SplatSurfaceDrying(u.surface, k) }
+        // And what does lodge there, the brush works loose again.
+        if neverDries { u.surface.tray = 1 }
         u.surface.resScale = document.density
         u.paperOrigin = document.paperOrigin * document.density
         u.tool = (t ?? tool).params

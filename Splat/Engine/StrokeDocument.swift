@@ -115,9 +115,13 @@ public struct PlacedImage {
 /// Renderer.tear). The same strokes always tear the same way.
 public struct TearStroke: Equatable {
     public var points: [SIMD3<Float>]
+    /// How large the torn edge's wander and fibres are, against the
+    /// usual (1): the Tear scale slider.
+    public var scale: Float
 
-    public init(points: [SIMD3<Float>]) {
+    public init(points: [SIMD3<Float>], scale: Float = 1) {
         self.points = points
+        self.scale = scale
     }
 }
 
@@ -421,7 +425,8 @@ public final class StrokeDocument {
                 to.center -= origin
                 // A lift's tears are in the outline's units, so they move with it.
                 let moved = tears.map { t in
-                    TearStroke(points: t.points.map { SIMD3<Float>($0.x - origin.x, $0.y - origin.y, $0.z) })
+                    TearStroke(points: t.points.map { SIMD3<Float>($0.x - origin.x, $0.y - origin.y, $0.z) },
+                               scale: t.scale)
                 }
                 doc.append(.lift(outline: outline.map { $0 - origin }, to: to, mode: mode, tears: moved,
                                  time: time), undoable: false)
@@ -492,9 +497,10 @@ extension StrokeDocument {
     // 4: placed images and the scissors. 5: the scissors' Copy and Remove
     // (event 7: a lift with its mode; a plain move is still event 6).
     // 6: torn pieces (events 8 and 9: an image or a lift with its tears).
+    // 7: each pull's tear scale (an f32 after its point count).
     // A document with no tears is still written as version 5, so the
     // versions before tearing still open it.
-    private static let fileVersion: UInt32 = 6
+    private static let fileVersion: UInt32 = 7
 
     public enum FileError: Error { case notADocument, newerVersion, damaged }
 
@@ -567,7 +573,8 @@ extension StrokeDocument {
     public static func decode(_ data: Data) throws -> StrokeDocument {
         var r = ByteReader(data)
         guard try r.u32() == magic else { throw FileError.notADocument }
-        guard try r.u32() <= fileVersion else { throw FileError.newerVersion }
+        let version = try r.u32()
+        guard version <= fileVersion else { throw FileError.newerVersion }
         let idBytes = try r.bytes(16)
         let uuid: uuid_t = idBytes.withUnsafeBytes { $0.loadUnaligned(as: uuid_t.self) }
         let modified = Date(timeIntervalSince1970: try r.f64())
@@ -628,7 +635,7 @@ extension StrokeDocument {
                 let n = Int(try r.u32())
                 guard width > 0, height > 0, n <= r.remaining else { throw FileError.damaged }
                 let image = PlacedImage(data: try r.bytes(n), width: width, height: height)
-                let tears = tag == 8 ? try readTears(&r) : []
+                let tears = tag == 8 ? try readTears(&r, scaled: version >= 7) : []
                 doc.append(.image(image, at: at, tears: tears, time: try r.f64()), undoable: false)
             case 6, 7, 9:
                 var mode = LiftMode.move
@@ -646,7 +653,7 @@ extension StrokeDocument {
                     guard p.x.isFinite, p.y.isFinite else { throw FileError.damaged }
                     outline.append(p)
                 }
-                let tears = tag == 9 ? try readTears(&r) : []
+                let tears = tag == 9 ? try readTears(&r, scaled: version >= 7) : []
                 doc.append(.lift(outline: outline, to: to, mode: mode, tears: tears, time: try r.f64()),
                            undoable: false)
             default:
@@ -668,17 +675,20 @@ extension StrokeDocument {
         w.u32(UInt32(tears.count))
         for t in tears {
             w.u32(UInt32(t.points.count))
+            w.f32(t.scale)
             for p in t.points { w.f32(p.x); w.f32(p.y); w.f32(p.z) }
         }
     }
 
-    fileprivate static func readTears(_ r: inout ByteReader) throws -> [TearStroke] {
+    fileprivate static func readTears(_ r: inout ByteReader, scaled: Bool) throws -> [TearStroke] {
         let count = Int(try r.u32())
         guard count <= r.remaining / 4 else { throw FileError.damaged }
         var tears: [TearStroke] = []
         for _ in 0..<count {
             let n = Int(try r.u32())
             guard n >= 1, n <= r.remaining / 12 else { throw FileError.damaged }
+            let scale = scaled ? try r.f32() : 1
+            guard scale.isFinite, scale > 0 else { throw FileError.damaged }
             var points: [SIMD3<Float>] = []
             points.reserveCapacity(n)
             for _ in 0..<n {
@@ -686,7 +696,7 @@ extension StrokeDocument {
                 guard p.x.isFinite, p.y.isFinite, p.z.isFinite, p.z >= 0 else { throw FileError.damaged }
                 points.append(p)
             }
-            tears.append(TearStroke(points: points))
+            tears.append(TearStroke(points: points, scale: scale))
         }
         return tears
     }

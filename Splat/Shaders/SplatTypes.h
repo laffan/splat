@@ -148,7 +148,9 @@ typedef struct {
     float swirl;            // eddies in a puddle that stir ink dropped in, px / s
     float frontRate;        // how fast a wet front advances onto dry paper (dry time), 1 = natural
     float feather;          // how strongly the fibres steer wet fronts and ink in water (branching)
-    float padS1, padS2;
+    float tray;             // 1: the mixing tray (ink stays in the water, and a brush lifts any
+                            // that lodged back into it, so it can always be mixed)
+    float padS2;
 } SplatSurfaceParams;       // 80 bytes
 
 // ---------------------------------------------------------------------------
@@ -214,7 +216,15 @@ typedef struct {
     simd_float2 pieceAxisX;
     simd_float2 pieceAxisY;
     simd_float2 pieceSize;
-} SplatDisplayUniforms;      // 80 bytes
+    // The mixing tray's well (canvas pixels: x0, y0, x1, y1) with its
+    // corner radius; marks outside it (on the rim) are not shown. Off
+    // when wellRadius is 0.
+    simd_float4 well;
+    float wellRadius;
+    float wellPad0;
+    float wellPad1;
+    float wellPad2;
+} SplatDisplayUniforms;      // 112 bytes
 
 // ---------------------------------------------------------------------------
 // A piece being lifted or placed (k_liftPiece, k_pieceFromImage,
@@ -241,7 +251,7 @@ typedef struct {
     simd_float4 b;
     simd_float2 origin;
     float unit;
-    float pad;
+    float scale;      // size of the edge's wander and fibres (1: as usual)
     simd_int4 rect;
 } SplatTearUniforms;          // 64 bytes
 
@@ -312,7 +322,7 @@ static inline SplatSurfaceParams SplatDefaultSurface(int kind)
     p.swirl = 25.0f;
     p.frontRate = 1.0f;
     p.feather = 1.0f;
-    p.padS1 = p.padS2 = 0.0f;
+    p.tray = p.padS2 = 0.0f;
     return p;
 }
 

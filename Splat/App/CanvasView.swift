@@ -280,6 +280,12 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
     private let copyButton: UIButton
     private let tearButton: UIButton
     private let removeButton: UIButton
+    /// Over Finish Tearing while tearing: the tear's Size and Scale.
+    private let tearPanel = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterial))
+    private let sizeSlider = UISlider()
+    private let scaleSlider = UISlider()
+    private let sizeValue = UILabel()
+    private let scaleValue = UILabel()
     /// The tear tool is on: touches tear the piece instead of moving it.
     private(set) var tearing = false
     private var tearTouch: UITouch?
@@ -363,6 +369,72 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
             bar.centerXAnchor.constraint(equalTo: centerXAnchor),
             bar.bottomAnchor.constraint(equalTo: safeAreaLayoutGuide.bottomAnchor, constant: -24),
         ])
+        buildTearPanel(over: bar)
+    }
+
+    /// Size: how wide the tear is at a medium press (4 to 60 points).
+    /// Scale: how large its wander and fibres are (a quarter to four times
+    /// the usual, evenly by ratio). Each pull keeps the scale it began with.
+    private func buildTearPanel(over bar: UIView) {
+        tearPanel.layer.cornerRadius = 14
+        tearPanel.clipsToBounds = true
+        tearPanel.isHidden = true
+        tearPanel.translatesAutoresizingMaskIntoConstraints = false
+        sizeSlider.minimumValue = 4
+        sizeSlider.maximumValue = 60
+        sizeSlider.value = renderer?.tearSize ?? 12
+        scaleSlider.minimumValue = -2
+        scaleSlider.maximumValue = 2
+        scaleSlider.value = log2(renderer?.tearScale ?? 1)
+        sizeSlider.accessibilityLabel = "Tear size"
+        scaleSlider.accessibilityLabel = "Tear scale"
+        sizeSlider.addAction(UIAction { [weak self] _ in self?.tearSlid() }, for: .valueChanged)
+        scaleSlider.addAction(UIAction { [weak self] _ in self?.tearSlid() }, for: .valueChanged)
+        var rows: [UIView] = []
+        for (name, slider, value) in [("Size", sizeSlider, sizeValue), ("Scale", scaleSlider, scaleValue)] {
+            let label = UILabel()
+            label.text = name
+            label.font = .preferredFont(forTextStyle: .subheadline)
+            label.widthAnchor.constraint(equalToConstant: 44).isActive = true
+            value.font = .monospacedDigitSystemFont(ofSize: 15, weight: .regular)
+            value.textAlignment = .right
+            value.widthAnchor.constraint(equalToConstant: 52).isActive = true
+            let row = UIStackView(arrangedSubviews: [label, slider, value])
+            row.spacing = 10
+            row.alignment = .center
+            rows.append(row)
+        }
+        let column = UIStackView(arrangedSubviews: rows)
+        column.axis = .vertical
+        column.spacing = 6
+        column.translatesAutoresizingMaskIntoConstraints = false
+        tearPanel.contentView.addSubview(column)
+        addSubview(tearPanel)
+        let middle = tearPanel.centerXAnchor.constraint(equalTo: tearButton.centerXAnchor)
+        middle.priority = .defaultHigh
+        NSLayoutConstraint.activate([
+            column.leadingAnchor.constraint(equalTo: tearPanel.contentView.leadingAnchor, constant: 14),
+            column.trailingAnchor.constraint(equalTo: tearPanel.contentView.trailingAnchor, constant: -14),
+            column.topAnchor.constraint(equalTo: tearPanel.contentView.topAnchor, constant: 10),
+            column.bottomAnchor.constraint(equalTo: tearPanel.contentView.bottomAnchor, constant: -10),
+            tearPanel.widthAnchor.constraint(equalToConstant: 300),
+            tearPanel.bottomAnchor.constraint(equalTo: bar.topAnchor, constant: -12),
+            middle,
+            tearPanel.leadingAnchor.constraint(greaterThanOrEqualTo: safeAreaLayoutGuide.leadingAnchor, constant: 12),
+            tearPanel.trailingAnchor.constraint(lessThanOrEqualTo: safeAreaLayoutGuide.trailingAnchor, constant: -12),
+        ])
+        showTearValues()
+    }
+
+    private func tearSlid() {
+        renderer?.tearSize = sizeSlider.value.rounded()
+        renderer?.tearScale = exp2(scaleSlider.value)
+        showTearValues()
+    }
+
+    private func showTearValues() {
+        sizeValue.text = "\(Int(sizeSlider.value.rounded())) pt"
+        scaleValue.text = String(format: "%.2g×", Double(exp2(scaleSlider.value)))
     }
 
     required init?(coder: NSCoder) {
@@ -388,6 +460,13 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
             self.tearing = tearing
             if !tearing { endTear() }
             for g in gestures { g.isEnabled = !tearing }
+            if tearing {
+                // The renderer's values (kept while the app runs).
+                sizeSlider.value = renderer?.tearSize ?? sizeSlider.value
+                scaleSlider.value = log2(renderer?.tearScale ?? 1)
+                showTearValues()
+            }
+            tearPanel.isHidden = !tearing
             refresh()
         }
     }
@@ -395,7 +474,9 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
     // Touches stop here: none reach the canvas view to draw or cut. While
     // tearing, one touch at a time (the Pencil or a finger) tears.
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard tearing, tearTouch == nil, let t = touches.first(where: { !($0.view is UIControl) }) else { return }
+        guard tearing, tearTouch == nil, let t = touches.first(where: { t in
+            !(t.view is UIControl) && t.view?.isDescendant(of: tearPanel) != true
+        }) else { return }
         tearTouch = t
         tear(t, event: event)
     }

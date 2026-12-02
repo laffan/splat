@@ -844,7 +844,7 @@ void Engine::brushDab(const SplatDab& dab, int mode, double now)
                         soluble.write(toHalf(float4(so.share)), xx, y);
                     }
                 }
-                float share = inkLiftShare(k, moistureAt(xx, y), wet.w, U.tool);
+                float share = inkLiftShare(k, moistureAt(xx, y), wet.w, U.tool, U.surface);
                 float3 lifted = max(st.xyz, float3(0.0f)) * share;
                 bool lift = share > 0.0f && lifted.x + lifted.y + lifted.z + st.w > 0.0f;
                 if (lift) {
