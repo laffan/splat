@@ -1,13 +1,16 @@
 // CanvasViewController.swift
 //
-// Full-screen canvas with a control panel on top:
-//   Documents ▾ (saved drawings), Export, open/redraw progress  ·  undo,
-//   clear (centre)  ·  Canvas ▾ (tabs: background, scale), Replay ▾
-//   (resize, crop)
-// and a sidebar on the left edge: one icon per tool, the selected tool's
-// settings under it (hold one and slide up or down to change it; the ink
-// brush's include the dry time and Dry), the colour, and below it the
-// saved presets (+ saves the current tool).
+// Full-screen canvas with a bar on top:
+//   ‹ (the drawings) | canvas settings | ☰ (Export, Clear, Replay), the
+//   open/redraw progress and a notebook's pages on the left; the colour on
+//   the right (a dot that opens the wheel, a strip of hue and lightness,
+//   the saturation), with the saved colours under it, tucked under the
+//   page's top edge
+// and a sidebar on the left edge: Move, one icon per tool with the
+// selected tool's settings in a tray joined under it (hold one and slide
+// up or down to change it; the ink brush's include the dry time and Dry),
+// and below them the saved presets (+ saves the current tool). Hold a
+// preset or a saved colour to put them in order or delete them.
 // Two fingers zoom and pan the view; a two-finger tap undoes.
 // Drawings save themselves a moment after each change (DocumentLibrary).
 
@@ -78,8 +81,11 @@ final class CanvasViewController: UIViewController {
     private let dryTimeScrub = ScrubControl(title: "Dry time")
     private let dryButton = UIButton(type: .system)
     private static let dryTimeRange: ClosedRange<Float> = 1...120
-    // The colour, between the tools and the presets.
+    // The colour, at the right of the top bar: the dot (it opens the
+    // wheel), a strip of hue and lightness, and the saturation.
     private let colorWell = ColorSwatchButton()
+    private let colorStrip = HueLightnessStrip()
+    private let saturationScrub = ScrubControl(title: "Sat")
     private let toolOptions = UIStackView()
     /// The tray under the selected tool's icon that holds its settings.
     private let toolTray = UIView()
@@ -87,12 +93,14 @@ final class CanvasViewController: UIViewController {
     // Saved colours, under the colour: + saves the current one.
     private var colorPresets: [[Float]] = []
     private let addColorButton = UIButton(type: .system)
-    private let colorGrid = UIStackView()
+    private let colorPresetScroll = UIScrollView()
+    private let colorPresetList = JiggleList(axis: .horizontal, inset: UIEdgeInsets(top: 6, left: 4, bottom: 0, right: 0))
     private static let maxColorPresets = 16
     // Presets: saved tools, below the tools.
     private var presets: [ToolPreset] = []
-    private let presetColumn = UIStackView()
-    private var exportButton = UIButton()
+    private let presetList = JiggleList(axis: .vertical, inset: UIEdgeInsets(top: 4, left: 0, bottom: 4, right: 0))
+    /// Catches a touch outside a list of presets being put in order.
+    private var reorderCatcher: UIControl?
     private let errorLabel = UILabel()
 
     // Canvas resolution and documents.
@@ -102,8 +110,10 @@ final class CanvasViewController: UIViewController {
     private let progressLabel = UILabel()
     private let progressBar = UIProgressView(progressViewStyle: .default)
     private var editButtons: [UIButton] = []
-    private var undoButton: UIButton?
-    private var replayButton = UIButton()
+    /// Off while a drawing opens or a crop is being chosen: no undo then.
+    private var editsEnabled = true
+    /// The top bar's menu: Export, Clear, Replay.
+    private var menuButton = UIButton()
     private var docsButton = UIButton()
     private var replayCropOverlay: ReplayCropOverlayView?
     // A notebook's pages, in the top bar while one of them is open: a
@@ -262,15 +272,17 @@ final class CanvasViewController: UIViewController {
     /// Fits the canvas below the top bar's buttons and right of the
     /// sidebar's icons, as far from them as they are from the screen's
     /// top and left edges, and a margin from the bottom and right edges,
-    /// so all four of its edges show.
+    /// so all four of its edges show. The top edge also meets the bottom
+    /// of the saved colours' row, which cuts them off: they tuck under it.
     private func updateCanvasInsets() {
         guard let r = renderer, let cv = canvasView, let row = topRowView, toolColumn.window != nil else { return }
         let m = Self.canvasMargin
         let buttons = row.convert(row.bounds, to: cv)
         let icons = toolColumn.convert(toolColumn.bounds, to: cv)
+        let chips = colorPresetScroll.convert(colorPresetScroll.bounds, to: cv)
         // The icons are centred in their column, so twice the column's
         // centre puts the paper as far from them as the edge is.
-        let top = buttons.maxY + buttons.minY
+        let top = max(buttons.maxY + buttons.minY, chips.maxY)
         let left = 2 * icons.midX
         r.setDisplayInsets(top: max(top, m), left: max(left, m), bottom: m, right: m, scale: cv.contentScaleFactor)
         r.cornerRadius = currentNotebook != nil ? Float(Self.pageCornerRadius * cv.contentScaleFactor) : 0
@@ -308,20 +320,28 @@ final class CanvasViewController: UIViewController {
         scalePage.axis = .vertical
         scalePage.spacing = 8
         canvasSettings = CanvasSettingsViewController(tabs: [("Background", backgroundPage), ("Scale", scalePage)])
-        canvasButton = makeDropdown("Canvas")
-        canvasButton.addTarget(self, action: #selector(canvasTapped), for: .touchUpInside)
 
-        // Replay: redraw the recorded strokes at a new size or as a crop.
-        replayButton = makeDropdown("Replay")
-        replayButton.showsMenuAsPrimaryAction = true
-        replayButton.menu = UIMenu(title: "Replay", children: [
-            UIAction(title: "Resize", image: UIImage(systemName: "arrow.up.left.and.arrow.down.right")) { [weak self] _ in
-                self?.replayResizeTapped()
-            },
-            UIAction(title: "Crop", image: UIImage(systemName: "crop")) { [weak self] _ in
-                self?.replayCropTapped()
-            },
+        // Back to the drawings, the canvas settings and a menu of Export,
+        // Clear and Replay, joined in one piece.
+        docsButton = makeSegment("chevron.backward", label: "Drawings")
+        docsButton.addTarget(self, action: #selector(documentsTapped), for: .touchUpInside)
+        canvasButton = makeSegment("photo.artframe", label: "Canvas")
+        canvasButton.addTarget(self, action: #selector(canvasTapped), for: .touchUpInside)
+        menuButton = makeSegment("line.3.horizontal", label: "Menu")
+        menuButton.showsMenuAsPrimaryAction = true
+        // Built as it opens, so Replay shows whether it can be used now.
+        menuButton.menu = UIMenu(children: [
+            UIDeferredMenuElement.uncached { [weak self] done in done(self?.menuItems() ?? []) },
         ])
+        let nav = UIStackView(arrangedSubviews: [docsButton, canvasButton, menuButton])
+        nav.axis = .horizontal
+        nav.spacing = 1
+        // The hairlines between the pieces are the gutter showing through.
+        nav.backgroundColor = UIColor(white: 0.17, alpha: 1)
+        nav.layer.cornerRadius = 10
+        nav.layer.cornerCurve = .continuous
+        nav.clipsToBounds = true
+
         progressLabel.font = .monospacedDigitSystemFont(ofSize: 15, weight: .regular)
         // Opening a drawing (reading it, then redrawing its strokes).
         progressBar.isHidden = true
@@ -330,29 +350,39 @@ final class CanvasViewController: UIViewController {
         progress.axis = .vertical
         progress.spacing = 3
         progress.alignment = .leading
-
-        // Documents: the saved drawings, a new one.
-        docsButton = makeButton("Drawings", nil)
-        docsButton.addTarget(self, action: #selector(documentsTapped), for: .touchUpInside)
-        exportButton = makeButton("Export", #selector(exportTapped))
-        let leftGroup = UIStackView(arrangedSubviews: [docsButton, exportButton, progress])
+        let leftGroup = UIStackView(arrangedSubviews: [nav, progress])
         leftGroup.axis = .horizontal
-        leftGroup.spacing = 8
+        leftGroup.spacing = 16
         leftGroup.alignment = .center
-        leftGroup.setCustomSpacing(16, after: exportButton)
 
-        let rightGroup = UIStackView(arrangedSubviews: [canvasButton, replayButton])
-        rightGroup.axis = .horizontal
-        rightGroup.spacing = 8
-        rightGroup.alignment = .center
+        // The colour, on the right: the dot (which opens the wheel), a strip
+        // of hues across and lightness down, and the saturation (hold it
+        // and slide up or down, like a tool's settings).
+        colorWell.accessibilityLabel = "Colour"
+        colorWell.addTarget(self, action: #selector(colorChanged), for: .valueChanged)
+        colorStrip.addTarget(self, action: #selector(stripChanged), for: .valueChanged)
+        colorStrip.heightAnchor.constraint(equalToConstant: 32).isActive = true
+        preferWidth(colorStrip, 200, minimum: 110)
+        saturationScrub.format = { String(format: "%.0f%%", $0 * 100) }
+        saturationScrub.value = 1
+        saturationScrub.addTarget(self, action: #selector(saturationChanged), for: .valueChanged)
+        saturationScrub.widthAnchor.constraint(equalToConstant: 52).isActive = true
+        let colorRow = UIStackView(arrangedSubviews: [colorWell, colorStrip, saturationScrub])
+        colorRow.axis = .horizontal
+        colorRow.spacing = 6
+        colorRow.alignment = .center
+        colorRow.backgroundColor = BarView.fill
+        colorRow.layer.cornerRadius = 22
+        colorRow.layer.cornerCurve = .continuous
+        colorRow.isLayoutMarginsRelativeArrangement = true
+        colorRow.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 2, leading: 2, bottom: 2, trailing: 6)
 
-        // One row: the left group, a notebook's pages and the right group
-        // (Undo, Clear and Move are in the left sidebar).
+        // One row: the left group, a notebook's pages after it, and the
+        // colour on the right.
         let topRow = UIView(frame: .zero)
         topRowView = topRow
         var rowConstraints: [NSLayoutConstraint] = []
-        // Between them, a notebook's pages: centred while they fit, scrolled
-        // when they don't.
+        // The pages from the left; they scroll when they don't fit.
         pageStack.axis = .horizontal
         pageStack.spacing = 6
         pageStack.alignment = .center
@@ -371,7 +401,7 @@ final class CanvasViewController: UIViewController {
             pageStrip.heightAnchor.constraint(equalToConstant: Self.pageThumbHeight + 4),
             pageStrip.topAnchor.constraint(greaterThanOrEqualTo: topRow.topAnchor),
             pageStrip.leadingAnchor.constraint(equalTo: leftGroup.trailingAnchor, constant: 16),
-            pageStrip.trailingAnchor.constraint(equalTo: rightGroup.leadingAnchor, constant: -16),
+            pageStrip.trailingAnchor.constraint(equalTo: colorRow.leadingAnchor, constant: -16),
             pageContent.topAnchor.constraint(equalTo: pageStrip.contentLayoutGuide.topAnchor),
             pageContent.bottomAnchor.constraint(equalTo: pageStrip.contentLayoutGuide.bottomAnchor),
             pageContent.leadingAnchor.constraint(equalTo: pageStrip.contentLayoutGuide.leadingAnchor),
@@ -379,11 +409,10 @@ final class CanvasViewController: UIViewController {
             pageContent.heightAnchor.constraint(equalTo: pageStrip.frameLayoutGuide.heightAnchor),
             pageContent.widthAnchor.constraint(greaterThanOrEqualTo: pageStrip.frameLayoutGuide.widthAnchor),
             snugPages,
-            pageStack.centerXAnchor.constraint(equalTo: pageContent.centerXAnchor),
-            pageStack.leadingAnchor.constraint(greaterThanOrEqualTo: pageContent.leadingAnchor),
+            pageStack.leadingAnchor.constraint(equalTo: pageContent.leadingAnchor),
             pageStack.centerYAnchor.constraint(equalTo: pageContent.centerYAnchor),
         ]
-        for v in [leftGroup, rightGroup] as [UIView] {
+        for v in [leftGroup, colorRow] as [UIView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             topRow.addSubview(v)
             rowConstraints += [
@@ -396,13 +425,12 @@ final class CanvasViewController: UIViewController {
         snug.priority = UILayoutPriority(1)
         rowConstraints += [
             leftGroup.leadingAnchor.constraint(equalTo: topRow.leadingAnchor),
-            rightGroup.leadingAnchor.constraint(greaterThanOrEqualTo: leftGroup.trailingAnchor, constant: 32),
-            rightGroup.trailingAnchor.constraint(equalTo: topRow.trailingAnchor),
+            colorRow.leadingAnchor.constraint(greaterThanOrEqualTo: leftGroup.trailingAnchor, constant: 32),
+            colorRow.trailingAnchor.constraint(equalTo: topRow.trailingAnchor),
             snug,
         ]
         NSLayoutConstraint.activate(rowConstraints)
-        // Undo and Clear join these in buildToolPalette.
-        editButtons = [dryButton, replayButton, docsButton, exportButton]
+        editButtons = [dryButton, docsButton, menuButton]
 
         let stack = UIStackView(arrangedSubviews: [topRow])
         stack.axis = .vertical
@@ -433,12 +461,140 @@ final class CanvasViewController: UIViewController {
 
         topPanel = panel
         buildToolPalette(below: panel)
+        // Over the sidebar, so a touch on the sidebar ends putting the
+        // colours in order.
+        buildColorPresets(under: colorRow)
         updateDryTimeControl()
     }
 
-    /// Sidebar on the left edge, centred below the panel: a column of tool
-    /// icons with the selected tool's settings under its icon; Move, Undo
-    /// and Clear; the colour and saved colours; and the presets.
+    /// The saved colours, in a row under the colour, tucked a little under
+    /// the page's top edge: the row is cut off where the page starts. +
+    /// saves the colour; tap a saved colour to use it, hold one to put them
+    /// in order or delete them.
+    private func buildColorPresets(under colorRow: UIView) {
+        var addConfig = UIButton.Configuration.filled()
+        addConfig.image = UIImage(systemName: "plus",
+                                  withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .bold))
+        addConfig.baseBackgroundColor = BarView.fill
+        addConfig.baseForegroundColor = .white
+        addConfig.cornerStyle = .capsule
+        addConfig.contentInsets = .zero
+        addColorButton.configuration = addConfig
+        addColorButton.accessibilityLabel = "Save colour"
+        addColorButton.addAction(UIAction { [weak self] _ in self?.saveColorPreset() }, for: .touchUpInside)
+        addColorButton.widthAnchor.constraint(equalToConstant: Self.colorChip).isActive = true
+        addColorButton.heightAnchor.constraint(equalToConstant: Self.colorChip).isActive = true
+        colorPresetList.stack.spacing = 8
+        colorPresetList.stack.alignment = .bottom
+        colorPresetList.onMove = { [weak self] from, to in
+            guard let self = self, from < self.colorPresets.count, to < self.colorPresets.count else { return }
+            self.colorPresets.insert(self.colorPresets.remove(at: from), at: to)
+            ColorPresets.save(self.colorPresets)
+        }
+        colorPresetList.onDelete = { [weak self] i in
+            guard let self = self, i < self.colorPresets.count else { return }
+            self.colorPresets.remove(at: i)
+            ColorPresets.save(self.colorPresets)
+        }
+        colorPresetList.onEditingChanged = { [weak self] on in
+            guard let self = self else { return }
+            self.reorderChanged(self.colorPresetList, editing: on)
+        }
+        let row = UIStackView(arrangedSubviews: [colorPresetList, addColorButton])
+        row.axis = .horizontal
+        row.spacing = 8
+        row.alignment = .bottom
+        row.translatesAutoresizingMaskIntoConstraints = false
+        let scroll = colorPresetScroll
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.showsHorizontalScrollIndicator = false
+        scroll.showsVerticalScrollIndicator = false
+        scroll.alwaysBounceVertical = false
+        scroll.addSubview(row)
+        view.addSubview(scroll)
+        // The chips' tops show; the rest is cut off where the page starts.
+        let shows = Self.colorChip - Self.colorTuck
+        let hug = scroll.widthAnchor.constraint(equalTo: row.widthAnchor)
+        hug.priority = .defaultHigh
+        NSLayoutConstraint.activate([
+            scroll.topAnchor.constraint(equalTo: colorRow.bottomAnchor, constant: 2),
+            scroll.heightAnchor.constraint(equalToConstant: Self.colorBadgeRoom + shows),
+            scroll.trailingAnchor.constraint(equalTo: colorRow.trailingAnchor, constant: -14),
+            scroll.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 120),
+            scroll.widthAnchor.constraint(lessThanOrEqualToConstant: 440),
+            hug,
+            row.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
+            row.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
+            row.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor),
+            row.heightAnchor.constraint(equalToConstant: Self.colorBadgeRoom + Self.colorChip),
+            scroll.contentLayoutGuide.heightAnchor.constraint(equalTo: scroll.frameLayoutGuide.heightAnchor),
+        ])
+        colorPresets = ColorPresets.load()
+        rebuildColorPresets()
+    }
+
+    /// A saved colour's chip, how much of it the page's edge hides, and
+    /// the room above the chips for their delete badges.
+    private static let colorChip: CGFloat = 24
+    private static let colorTuck: CGFloat = 8
+    private static let colorBadgeRoom: CGFloat = 6
+
+    /// The menu: Export, Clear (which asks first: it can't be undone) and
+    /// Replay (not for a notebook's pages, nor while a drawing opens).
+    private func menuItems() -> [UIMenuElement] {
+        let exportMenu = UIMenu(title: "Export", image: UIImage(systemName: "square.and.arrow.up"), children: [
+            UIAction(title: "JPEG with paper") { [weak self] _ in
+                guard let self = self else { return }
+                self.export(transparent: false, from: self.menuButton)
+            },
+            UIAction(title: "PNG, transparent") { [weak self] _ in
+                guard let self = self else { return }
+                self.export(transparent: true, from: self.menuButton)
+            },
+        ])
+        let clearDrawing = UIAction(title: "Clear Drawing", image: UIImage(systemName: "trash"),
+                                    attributes: .destructive) { [weak self] _ in self?.clearTapped() }
+        clearDrawing.subtitle = "This can't be undone."
+        let clear = UIMenu(title: "Clear", image: UIImage(systemName: "trash"), children: [clearDrawing])
+        let replayOff: UIMenuElement.Attributes = replayAllowed ? [] : .disabled
+        let replay = UIMenu(title: "Replay", image: UIImage(systemName: "play.circle"), children: [
+            UIAction(title: "Resize", image: UIImage(systemName: "arrow.up.left.and.arrow.down.right"),
+                     attributes: replayOff) { [weak self] _ in self?.replayResizeTapped() },
+            UIAction(title: "Crop", image: UIImage(systemName: "crop"), attributes: replayOff) { [weak self] _ in
+                self?.replayCropTapped()
+            },
+        ])
+        return [exportMenu, clear, replay]
+    }
+
+    /// Replay redraws the strokes at a new size or as a crop: not for a
+    /// notebook's pages (they keep the notebook's size), nor while busy.
+    private var replayAllowed: Bool {
+        progressBar.isHidden && currentNotebook == nil && replayCropOverlay == nil
+    }
+
+    /// One piece of the joined buttons at the top left: an icon.
+    private func makeSegment(_ symbol: String, label: String) -> UIButton {
+        var config = UIButton.Configuration.gray()
+        config.image = UIImage(systemName: symbol) ?? UIImage(systemName: "square")
+        config.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 17, weight: .medium)
+        config.baseBackgroundColor = UIColor(white: 0.3, alpha: 1)
+        config.baseForegroundColor = .white
+        config.cornerStyle = .fixed
+        config.background.cornerRadius = 0
+        config.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 10, bottom: 8, trailing: 10)
+        let b = UIButton(configuration: config)
+        b.accessibilityLabel = label
+        b.largeContentTitle = label
+        b.showsLargeContentViewer = true
+        b.widthAnchor.constraint(equalToConstant: 50).isActive = true
+        b.heightAnchor.constraint(equalToConstant: 40).isActive = true
+        return b
+    }
+
+    /// Sidebar on the left edge, centred below the panel: Move, then a
+    /// column of tool icons with the selected tool's settings in a tray
+    /// joined to the bottom of its icon, and the presets.
     private func buildToolPalette(below panel: UIView) {
         let palette = makeSidebarPanel()
 
@@ -446,19 +602,27 @@ final class CanvasViewController: UIViewController {
         toolColumn.spacing = 6
         toolColumn.alignment = .center
         toolColumn.translatesAutoresizingMaskIntoConstraints = false
+        // Move, at the top, set a little apart from the brushes.
+        let moveB = makeSidebarIcon("arrow.up.and.down.and.arrow.left.and.right", label: "Move")
+        moveB.accessibilityHint = "Drag with the Pencil or a finger to move the drawing on the paper"
+        moveB.addAction(UIAction { [weak self] _ in self?.selectMove() }, for: .touchUpInside)
+        moveButton = moveB
+        Self.squareOffCorners(moveB)
+        toolColumn.addArrangedSubview(moveB)
+        toolColumn.setCustomSpacing(14, after: moveB)
         // Icons only; the name is the button's accessibility label.
         for kind in Self.toolOrder {
             var config = UIButton.Configuration.plain()
             config.image = kind == .sponge ? SidebarIcons.sponge() : UIImage(systemName: Self.toolSymbols[kind] ?? "circle")
             config.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 22, weight: .regular)
-            config.cornerStyle = .medium
             config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 2, bottom: 6, trailing: 2)
             let b = UIButton(configuration: config)
+            Self.squareOffCorners(b)
             b.accessibilityLabel = Self.toolNames[kind]
             b.largeContentTitle = Self.toolNames[kind]
             b.showsLargeContentViewer = true
             b.addAction(UIAction { [weak self] _ in self?.selectTool(kind) }, for: .touchUpInside)
-            b.widthAnchor.constraint(equalToConstant: 56).isActive = true
+            b.widthAnchor.constraint(equalToConstant: Self.toolButtonWidth).isActive = true
             b.heightAnchor.constraint(equalToConstant: 50).isActive = true
             toolColumn.addArrangedSubview(b)
             paletteButtons[kind] = b
@@ -485,9 +649,10 @@ final class CanvasViewController: UIViewController {
         solubleButton.accessibilityLabel = "Water soluble"
         solubleButton.accessibilityHint = "Water dissolves the pencil's marks, like a watercolour pencil."
         solubleButton.addAction(UIAction { [weak self] _ in self?.toggleSoluble() }, for: .touchUpInside)
+        // The tray is as wide as the tool's button, less a sliver each side.
         for v in [sizeScrub, loadScrub, waterScrub, presenceScrub, densityScrub, shapeButton, keepPatternButton,
                   solubleButton, dryTimeScrub, dryButton] as [UIView] {
-            v.widthAnchor.constraint(equalToConstant: 68).isActive = true
+            v.widthAnchor.constraint(equalToConstant: Self.toolButtonWidth - 4).isActive = true
             toolOptions.addArrangedSubview(v)
         }
         toolOptions.axis = .vertical
@@ -497,67 +662,22 @@ final class CanvasViewController: UIViewController {
         toolOptions.isLayoutMarginsRelativeArrangement = true
         toolOptions.translatesAutoresizingMaskIntoConstraints = false
         toolTray.backgroundColor = BarView.fill
-        toolTray.layer.cornerRadius = 12
+        // Joined to the button above it: square at the top, round below.
+        toolTray.layer.cornerRadius = Self.toolCorner
+        toolTray.layer.cornerCurve = .continuous
+        toolTray.layer.maskedCorners = [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
         toolTray.overrideUserInterfaceStyle = .dark
         toolTray.addSubview(toolOptions)
         NSLayoutConstraint.activate([
+            toolTray.widthAnchor.constraint(equalToConstant: Self.toolButtonWidth),
             toolOptions.topAnchor.constraint(equalTo: toolTray.topAnchor),
             toolOptions.bottomAnchor.constraint(equalTo: toolTray.bottomAnchor),
             toolOptions.leadingAnchor.constraint(equalTo: toolTray.leadingAnchor, constant: 2),
             toolOptions.trailingAnchor.constraint(equalTo: toolTray.trailingAnchor, constant: -2),
         ])
 
-        // Move, Undo and Clear: a section of their own, under the brushes.
-        let moveB = makeSidebarIcon("arrow.up.and.down.and.arrow.left.and.right", label: "Move")
-        moveB.accessibilityHint = "Drag with the Pencil or a finger to move the drawing on the paper"
-        moveB.addAction(UIAction { [weak self] _ in self?.selectMove() }, for: .touchUpInside)
-        moveButton = moveB
-        let undoB = makeSidebarIcon("arrow.uturn.backward", label: "Undo")
-        undoB.addTarget(self, action: #selector(undoTapped), for: .touchUpInside)
-        undoButton = undoB
-        // Clear can't be undone: it asks first.
-        let clearB = makeSidebarIcon("trash", label: "Clear")
-        clearB.menu = UIMenu(title: "Clear the drawing? This can't be undone.", children: [
-            UIAction(title: "Clear Drawing", image: UIImage(systemName: "trash"), attributes: .destructive) { [weak self] _ in
-                self?.clearTapped()
-            },
-        ])
-        clearB.showsMenuAsPrimaryAction = true
-        editButtons += [undoB, clearB]
-        let actionColumn = UIStackView(arrangedSubviews: [moveB, undoB, clearB])
-        actionColumn.axis = .vertical
-        actionColumn.spacing = 6
-        actionColumn.alignment = .center
-        actionColumn.translatesAutoresizingMaskIntoConstraints = false
-        let actionsPanel = makeSidebarPanel()
-        actionsPanel.contentView.addSubview(actionColumn)
-
-        // The colour, for every tool but the sponge: a swatch that opens a
-        // wheel (hue ring, saturation and brightness square). Under it, +
-        // saves the colour; tap a saved colour to use it, hold it to delete it.
-        colorWell.accessibilityLabel = "Colour"
-        colorWell.addTarget(self, action: #selector(colorChanged), for: .valueChanged)
-        colorWell.translatesAutoresizingMaskIntoConstraints = false
-        var addColorConfig = UIButton.Configuration.plain()
-        addColorConfig.image = UIImage(systemName: "plus")
-        addColorConfig.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 17, weight: .semibold)
-        addColorButton.configuration = addColorConfig
-        addColorButton.accessibilityLabel = "Save colour"
-        addColorButton.addAction(UIAction { [weak self] _ in self?.saveColorPreset() }, for: .touchUpInside)
-        addColorButton.heightAnchor.constraint(equalToConstant: 32).isActive = true
-        colorGrid.axis = .vertical
-        colorGrid.spacing = 6
-        colorGrid.alignment = .center
-        let colorStack = UIStackView(arrangedSubviews: [colorWell, addColorButton, colorGrid])
-        colorStack.axis = .vertical
-        colorStack.spacing = 4
-        colorStack.alignment = .center
-        colorStack.translatesAutoresizingMaskIntoConstraints = false
-        let colorPanel = makeSidebarPanel()
-        colorPanel.contentView.addSubview(colorStack)
-
         // Presets: + saves the current tool and its settings; tap one to use
-        // it, hold it to delete it.
+        // it, hold one to put them in order or delete them.
         let presetsPanel = makeSidebarPanel()
         var addConfig = UIButton.Configuration.plain()
         addConfig.image = UIImage(systemName: "plus")
@@ -569,11 +689,26 @@ final class CanvasViewController: UIViewController {
         let scroll = UIScrollView()
         scroll.translatesAutoresizingMaskIntoConstraints = false
         scroll.showsVerticalScrollIndicator = false
-        presetColumn.axis = .vertical
-        presetColumn.spacing = 2
-        presetColumn.alignment = .fill
-        presetColumn.translatesAutoresizingMaskIntoConstraints = false
-        scroll.addSubview(presetColumn)
+        presetList.stack.spacing = 2
+        presetList.stack.alignment = .fill
+        presetList.translatesAutoresizingMaskIntoConstraints = false
+        // A preset's badge goes on its stroke, not the screen's edge.
+        presetList.badgeAnchor = { $0.subviews.first ?? $0 }
+        presetList.onMove = { [weak self] from, to in
+            guard let self = self, from < self.presets.count, to < self.presets.count else { return }
+            self.presets.insert(self.presets.remove(at: from), at: to)
+            ToolPreset.save(self.presets)
+        }
+        presetList.onDelete = { [weak self] i in
+            guard let self = self, i < self.presets.count else { return }
+            self.presets.remove(at: i)
+            ToolPreset.save(self.presets)
+        }
+        presetList.onEditingChanged = { [weak self] on in
+            guard let self = self else { return }
+            self.reorderChanged(self.presetList, editing: on)
+        }
+        scroll.addSubview(presetList)
         let presetStack = UIStackView(arrangedSubviews: [add, scroll])
         presetStack.axis = .vertical
         presetStack.spacing = 2
@@ -584,7 +719,7 @@ final class CanvasViewController: UIViewController {
         // The sections, one above the other, centred top to bottom in the
         // space between the top bar and the bottom of the screen. When they
         // are taller than that space, the presets scroll.
-        let sidebar = UIStackView(arrangedSubviews: [palette, actionsPanel, colorPanel, presetsPanel])
+        let sidebar = UIStackView(arrangedSubviews: [palette, presetsPanel])
         sidebar.axis = .vertical
         sidebar.spacing = 8
         sidebar.alignment = .leading
@@ -595,10 +730,10 @@ final class CanvasViewController: UIViewController {
         view.addLayoutGuide(area)
 
         // The scroll view is as tall as its presets, up to the space left.
-        let fit = scroll.heightAnchor.constraint(equalTo: presetColumn.heightAnchor)
+        let fit = scroll.heightAnchor.constraint(equalTo: presetList.heightAnchor)
         fit.priority = .defaultHigh
         let g = view.safeAreaLayoutGuide
-        var constraints: [NSLayoutConstraint] = [
+        NSLayoutConstraint.activate([
             area.topAnchor.constraint(equalTo: panel.bottomAnchor, constant: 12),
             area.bottomAnchor.constraint(equalTo: g.bottomAnchor, constant: -12),
             sidebar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -612,33 +747,62 @@ final class CanvasViewController: UIViewController {
             toolColumn.trailingAnchor.constraint(equalTo: palette.contentView.trailingAnchor, constant: -4),
             toolColumn.widthAnchor.constraint(equalToConstant: 72),
 
-            actionColumn.topAnchor.constraint(equalTo: actionsPanel.contentView.topAnchor, constant: 8),
-            actionColumn.bottomAnchor.constraint(equalTo: actionsPanel.contentView.bottomAnchor, constant: -8),
-            actionColumn.centerXAnchor.constraint(equalTo: actionsPanel.contentView.centerXAnchor),
-
-            colorStack.topAnchor.constraint(equalTo: colorPanel.contentView.topAnchor, constant: 8),
-            colorStack.bottomAnchor.constraint(equalTo: colorPanel.contentView.bottomAnchor, constant: -8),
-            colorStack.centerXAnchor.constraint(equalTo: colorPanel.contentView.centerXAnchor),
-
+            presetsPanel.widthAnchor.constraint(equalTo: palette.widthAnchor),
             presetStack.topAnchor.constraint(equalTo: presetsPanel.contentView.topAnchor, constant: 4),
             presetStack.bottomAnchor.constraint(equalTo: presetsPanel.contentView.bottomAnchor, constant: -4),
             // Flush with the screen's edge: a wide preset runs off it.
             presetStack.leadingAnchor.constraint(equalTo: presetsPanel.contentView.leadingAnchor),
             presetStack.trailingAnchor.constraint(equalTo: presetsPanel.contentView.trailingAnchor, constant: -4),
-            presetColumn.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
-            presetColumn.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
-            presetColumn.leadingAnchor.constraint(equalTo: scroll.frameLayoutGuide.leadingAnchor),
-            presetColumn.trailingAnchor.constraint(equalTo: scroll.frameLayoutGuide.trailingAnchor),
+            presetList.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
+            presetList.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
+            presetList.leadingAnchor.constraint(equalTo: scroll.frameLayoutGuide.leadingAnchor),
+            presetList.trailingAnchor.constraint(equalTo: scroll.frameLayoutGuide.trailingAnchor),
             fit,
-        ]
-        for section in [actionsPanel, colorPanel, presetsPanel] {
-            constraints.append(section.widthAnchor.constraint(equalTo: palette.widthAnchor))
-        }
-        NSLayoutConstraint.activate(constraints)
+        ])
         presets = ToolPreset.load()
         rebuildPresets()
-        colorPresets = ColorPresets.load()
-        rebuildColorPresets()
+    }
+
+    /// A tool button's width; the settings tray under it is as wide.
+    private static let toolButtonWidth: CGFloat = 56
+    private static let toolCorner: CGFloat = 10
+
+    /// Rounds a sidebar button with its own layer, so the corners that meet
+    /// the settings tray can be squared off (see updateToolPalette).
+    private static func squareOffCorners(_ b: UIButton) {
+        b.configuration?.cornerStyle = .fixed
+        b.configuration?.background.cornerRadius = 0
+        b.layer.cornerRadius = toolCorner
+        b.layer.cornerCurve = .continuous
+        b.clipsToBounds = true
+    }
+
+    /// While one list of presets is being put in order, a touch anywhere
+    /// outside it ends that: a clear layer just under the list's part of
+    /// the screen catches it.
+    private func reorderChanged(_ list: JiggleList, editing: Bool) {
+        if editing {
+            for other in [presetList, colorPresetList] where other !== list { other.setEditing(false) }
+            var top: UIView = list
+            while let s = top.superview, s !== view { top = s }
+            guard top.superview === view else { return }
+            let catcher = reorderCatcher ?? {
+                let c = UIControl()
+                c.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                c.addAction(UIAction { [weak self] _ in self?.endReorder() }, for: .touchDown)
+                return c
+            }()
+            reorderCatcher = catcher
+            catcher.frame = view.bounds
+            view.insertSubview(catcher, belowSubview: top)
+        } else if !presetList.isEditing && !colorPresetList.isEditing {
+            reorderCatcher?.removeFromSuperview()
+        }
+    }
+
+    private func endReorder() {
+        presetList.setEditing(false)
+        colorPresetList.setEditing(false)
     }
 
     /// One section of the left sidebar (no tray: its icons sit on the gutter).
@@ -805,24 +969,15 @@ final class CanvasViewController: UIViewController {
     /// thick one is as tall as the brush. The column scrolls when they
     /// don't fit.
     private func rebuildPresets() {
-        presetColumn.arrangedSubviews.forEach { $0.removeFromSuperview() }
         let screenScale = view.traitCollection.displayScale > 0 ? view.traitCollection.displayScale : 2
-        for (i, preset) in presets.enumerated() {
+        let rows: [UIView] = presets.map { preset in
             var config = UIButton.Configuration.plain()
             config.image = preset.icon(displayScale: screenScale).withRenderingMode(.alwaysOriginal)
             config.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 4)
             let b = UIButton(configuration: config)
             b.accessibilityLabel = "\(Self.toolNames[preset.kind] ?? "Tool") preset, size \(Int((preset.radius * 2).rounded())) px"
+            b.accessibilityHint = "Hold to put the presets in order or delete them."
             b.addAction(UIAction { [weak self] _ in self?.applyPreset(preset) }, for: .touchUpInside)
-            // Holding a preset offers to delete it.
-            b.menu = UIMenu(children: [
-                UIAction(title: "Delete Preset", image: UIImage(systemName: "trash"), attributes: .destructive) { [weak self] _ in
-                    guard let self = self, i < self.presets.count, self.presets[i] == preset else { return }
-                    self.presets.remove(at: i)
-                    ToolPreset.save(self.presets)
-                    self.rebuildPresets()
-                },
-            ])
             // The row is the column's width; the button keeps its own width,
             // pinned to the right, and may stick out to the left.
             let row = UIView()
@@ -834,8 +989,9 @@ final class CanvasViewController: UIViewController {
                 b.trailingAnchor.constraint(equalTo: row.trailingAnchor),
                 b.heightAnchor.constraint(greaterThanOrEqualToConstant: 34),
             ])
-            presetColumn.addArrangedSubview(row)
+            return row
         }
+        presetList.setItems(rows)
     }
 
     // MARK: - Saved colours
@@ -862,43 +1018,26 @@ final class CanvasViewController: UIViewController {
         let c = ColorPresets.uiColor(rgb)
         p.color = c
         prefs[target] = p
-        if target == currentTool { colorWell.selectedColor = c }
+        if target == currentTool { showColor(c) }
         pushTool()
     }
 
-    /// Two swatches to a row, oldest first.
+    /// A chip per saved colour, oldest first.
     private func rebuildColorPresets() {
-        colorGrid.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        colorGrid.isHidden = colorPresets.isEmpty
-        var row: UIStackView?
-        for (i, rgb) in colorPresets.enumerated() {
-            if i % 2 == 0 {
-                let r = UIStackView()
-                r.axis = .horizontal
-                r.spacing = 8
-                colorGrid.addArrangedSubview(r)
-                row = r
-            }
+        let chips: [UIView] = colorPresets.enumerated().map { i, rgb in
             let b = UIButton(type: .custom)
             b.backgroundColor = ColorPresets.uiColor(rgb)
-            b.layer.cornerRadius = 13
+            b.layer.cornerRadius = Self.colorChip / 2
             b.layer.borderWidth = 1
             b.layer.borderColor = UIColor(white: 1, alpha: 0.35).cgColor
             b.accessibilityLabel = "Saved colour \(i + 1)"
+            b.accessibilityHint = "Hold to put the colours in order or delete them."
             b.addAction(UIAction { [weak self] _ in self?.applyColorPreset(rgb) }, for: .touchUpInside)
-            // Holding a saved colour offers to delete it.
-            b.menu = UIMenu(children: [
-                UIAction(title: "Delete Colour", image: UIImage(systemName: "trash"), attributes: .destructive) { [weak self] _ in
-                    guard let self = self, i < self.colorPresets.count, self.colorPresets[i] == rgb else { return }
-                    self.colorPresets.remove(at: i)
-                    ColorPresets.save(self.colorPresets)
-                    self.rebuildColorPresets()
-                },
-            ])
-            b.widthAnchor.constraint(equalToConstant: 26).isActive = true
-            b.heightAnchor.constraint(equalToConstant: 26).isActive = true
-            row?.addArrangedSubview(b)
+            b.widthAnchor.constraint(equalToConstant: Self.colorChip).isActive = true
+            b.heightAnchor.constraint(equalToConstant: Self.colorChip).isActive = true
+            return b
         }
+        colorPresetList.setItems(chips)
     }
 
     /// Preferred width that may shrink (to `minimum`) when the panel is
@@ -927,25 +1066,6 @@ final class CanvasViewController: UIViewController {
         m.isActive = true
     }
 
-    private func makeButton(_ title: String, _ action: Selector?) -> UIButton {
-        var config = UIButton.Configuration.gray()
-        config.title = title
-        let b = UIButton(configuration: config)
-        if let action = action { b.addTarget(self, action: action, for: .touchUpInside) }
-        return b
-    }
-
-    /// A button that opens a menu or popover, marked with a chevron.
-    private func makeDropdown(_ title: String) -> UIButton {
-        var config = UIButton.Configuration.gray()
-        config.title = title
-        config.image = UIImage(systemName: "chevron.down")
-        config.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(scale: .small)
-        config.imagePlacement = .trailing
-        config.imagePadding = 6
-        return UIButton(configuration: config)
-    }
-
     private func showError(_ message: String) {
         if errorLabel.superview == nil {
             errorLabel.frame = view.bounds.insetBy(dx: 40, dy: 40)
@@ -966,11 +1086,13 @@ final class CanvasViewController: UIViewController {
         setMoveMode(false)
         updateToolPalette()
         guard let p = prefs[kind] else { return }
-        // The settings sit under the selected tool's icon.
+        // The settings sit in a tray joined to the selected tool's icon.
         // (Take the options out first: they may sit above this tool's icon.)
         toolTray.removeFromSuperview()
+        for b in paletteButtons.values { toolColumn.setCustomSpacing(UIStackView.spacingUseDefault, after: b) }
         if let b = paletteButtons[kind], let at = toolColumn.arrangedSubviews.firstIndex(of: b) {
             toolColumn.insertArrangedSubview(toolTray, at: at + 1)
+            toolColumn.setCustomSpacing(0, after: b)
         }
         let range = p.sizeRange
         sizeScrub.format = { [weak self] v in
@@ -983,7 +1105,7 @@ final class CanvasViewController: UIViewController {
         waterScrub.value = p.water
         presenceScrub.value = p.presence
         densityScrub.value = p.paintDensity
-        colorWell.selectedColor = p.color
+        showColor(p.color)
         loadScrub.isHidden = kind == .pencil
         waterScrub.isHidden = kind != .ink
         presenceScrub.isHidden = kind != .ink
@@ -996,9 +1118,11 @@ final class CanvasViewController: UIViewController {
         updateSolubleOption()
         dryTimeScrub.isHidden = kind != .ink
         dryButton.isHidden = kind != .ink
-        // The sponge has no colour; the well stays in place, dimmed.
-        colorWell.isEnabled = kind != .sponge
-        colorWell.alpha = kind == .sponge ? 0.35 : 1
+        // The sponge has no colour; the colour stays in place, dimmed.
+        for c in [colorWell, colorStrip, saturationScrub] as [UIControl] {
+            c.isEnabled = kind != .sponge
+            c.alpha = kind == .sponge ? 0.35 : 1
+        }
         pushTool()
     }
 
@@ -1007,6 +1131,7 @@ final class CanvasViewController: UIViewController {
     private func selectMove() {
         setMoveMode(true)
         toolTray.removeFromSuperview()
+        for b in paletteButtons.values { toolColumn.setCustomSpacing(UIStackView.spacingUseDefault, after: b) }
         updateToolPalette()
     }
 
@@ -1059,6 +1184,10 @@ final class CanvasViewController: UIViewController {
             config?.baseForegroundColor = on ? UIColor.white : UIColor.label
             b.configuration = config
             b.accessibilityTraits = on ? [.button, .selected] : .button
+            // The selected brush's bottom corners meet its settings tray.
+            b.layer.maskedCorners = on && kind != nil
+                ? [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+                : [.layerMinXMinYCorner, .layerMaxXMinYCorner, .layerMinXMaxYCorner, .layerMaxXMaxYCorner]
             if let kind {
                 // The selected tool's icon shows which end is in use.
                 let reversed = erasing && kind == currentTool
@@ -1141,10 +1270,46 @@ final class CanvasViewController: UIViewController {
         pushTool()
     }
 
+    /// The wheel (from the dot) picked a colour.
     @objc private func colorChanged() {
         guard var p = prefs[currentTool], let c = colorWell.selectedColor else { return }
         p.color = c
         prefs[currentTool] = p
+        showColor(c)
+        pushTool()
+    }
+
+    /// Shows a colour in the dot, the strip and the saturation. A grey
+    /// (or black or white) keeps the strip's hue, and black or white its
+    /// saturation, so sliding back out of them returns to the same hue.
+    private func showColor(_ c: UIColor) {
+        colorWell.selectedColor = c
+        let hsl = HueLightnessStrip.hsl(of: c)
+        if hsl.l > 0.002 && hsl.l < 0.998 {
+            if hsl.s > 0.002 { colorStrip.hue = hsl.h }
+            saturationScrub.value = Float(hsl.s)
+        }
+        colorStrip.lightness = hsl.l
+        colorStrip.saturation = CGFloat(saturationScrub.value)
+    }
+
+    /// The strip's hue and lightness at the saturation beside it.
+    private var stripColor: UIColor {
+        HueLightnessStrip.color(h: colorStrip.hue, s: CGFloat(saturationScrub.value), l: colorStrip.lightness)
+    }
+
+    @objc private func stripChanged() { setToolColor(stripColor) }
+
+    @objc private func saturationChanged() {
+        colorStrip.saturation = CGFloat(saturationScrub.value)
+        setToolColor(stripColor)
+    }
+
+    private func setToolColor(_ c: UIColor) {
+        guard currentTool != .sponge, var p = prefs[currentTool] else { return }
+        p.color = c
+        prefs[currentTool] = p
+        colorWell.selectedColor = c
         pushTool()
     }
 
@@ -1222,7 +1387,6 @@ final class CanvasViewController: UIViewController {
         }
         let busy = !progressBar.isHidden
         scaleControl.isEnabled = !busy && !page
-        replayButton.isEnabled = !busy && !page && replayCropOverlay == nil
         browser?.refresh()
     }
 
@@ -1253,6 +1417,7 @@ final class CanvasViewController: UIViewController {
     private func showBusy(_ p: Double?, _ verb: String) {
         let busy = p != nil
         for b in editButtons { b.isEnabled = !busy }
+        editsEnabled = !busy
         dryTimeScrub.isEnabled = !busy
         scaleControl.isEnabled = !busy
         surfaceControl.isEnabled = !busy
@@ -1282,6 +1447,7 @@ final class CanvasViewController: UIViewController {
     /// Shows the grid of drawings over the canvas, with the current one as
     /// it is now.
     private func showBrowser(animated: Bool) {
+        endReorder()
         autosave(force: true)
         let b: DocumentBrowserViewController
         if let existing = browser {
@@ -1621,7 +1787,6 @@ final class CanvasViewController: UIViewController {
     private func applyPageLimits() {
         guard currentNotebook != nil else { return }
         scaleControl.isEnabled = false
-        replayButton.isEnabled = false
     }
 
     /// Writes the drawing if it changed since it was last written. Skipped
@@ -1784,6 +1949,7 @@ final class CanvasViewController: UIViewController {
         cv.addSubview(overlay)
         replayCropOverlay = overlay
         for b in editButtons { b.isEnabled = false }
+        editsEnabled = false
         dryTimeScrub.isEnabled = false
     }
 
@@ -1791,6 +1957,7 @@ final class CanvasViewController: UIViewController {
         replayCropOverlay?.removeFromSuperview()
         replayCropOverlay = nil
         for b in editButtons { b.isEnabled = true }
+        editsEnabled = true
         dryTimeScrub.isEnabled = true
         applyPageLimits()
     }
@@ -1853,8 +2020,8 @@ final class CanvasViewController: UIViewController {
 
     @objc private func twoFingerTapped() {
         // Fingers resting on the glass while the Pencil draws are not an undo.
-        // Nor is a tap while the Undo button is off (a redraw or a crop).
-        guard canvasView?.isDrawing != true, undoButton?.isEnabled != false else { return }
+        // Nor is a tap while a drawing opens or redraws, or a crop is chosen.
+        guard canvasView?.isDrawing != true, editsEnabled else { return }
         undoTapped()
     }
     @objc private func dryTapped() { renderer?.dryAll() }
@@ -1935,34 +2102,18 @@ final class CanvasViewController: UIViewController {
         guard let c = pickedColor, var p = prefs[target] else { return }
         p.color = c
         prefs[target] = p
-        if target == currentTool { colorWell.selectedColor = c }
+        if target == currentTool { showColor(c) }
         pushTool()
     }
     @objc private func clearTapped() { renderer?.clear() }
 
     // MARK: - Export
 
-    @objc private func exportTapped() {
-        let sheet = UIAlertController(title: "Export", message: nil, preferredStyle: .actionSheet)
-        sheet.addAction(UIAlertAction(title: "JPEG with paper", style: .default) { [weak self] _ in
-            guard let self = self else { return }
-            self.export(transparent: false, from: self.exportButton)
-        })
-        sheet.addAction(UIAlertAction(title: "PNG, transparent", style: .default) { [weak self] _ in
-            guard let self = self else { return }
-            self.export(transparent: true, from: self.exportButton)
-        })
-        sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
-        sheet.popoverPresentationController?.sourceView = exportButton
-        sheet.popoverPresentationController?.sourceRect = exportButton.bounds
-        present(sheet, animated: true)
-    }
-
     private func export(transparent: Bool, from source: UIView) {
-        exportButton.isEnabled = false
+        menuButton.isEnabled = false
         renderer?.export(transparent: transparent) { [weak self] data in
             guard let self = self else { return }
-            self.exportButton.isEnabled = true
+            self.menuButton.isEnabled = true
             guard let data = data else {
                 self.showExportFailure()
                 return

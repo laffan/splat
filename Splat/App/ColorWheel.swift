@@ -7,7 +7,7 @@
 
 import UIKit
 
-/// The sidebar's colour swatch. Tap it for the wheel; `.valueChanged` is
+/// The colour dot in the top bar. Tap it for the wheel; `.valueChanged` is
 /// sent as the colour changes there. Setting `selectedColor` sends nothing.
 final class ColorSwatchButton: UIControl, UIPopoverPresentationControllerDelegate {
 
@@ -65,7 +65,7 @@ final class ColorSwatchButton: UIControl, UIPopoverPresentationControllerDelegat
         if let pop = vc.popoverPresentationController {
             pop.sourceView = self
             pop.sourceRect = bounds
-            pop.permittedArrowDirections = [.left]
+            pop.permittedArrowDirections = [.up]
             pop.delegate = self
         }
         host.present(vc, animated: true)

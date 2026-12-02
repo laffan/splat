@@ -222,10 +222,11 @@ struct ToolPreset: Codable, Equatable {
     /// at the brush's real width on screen (its size in px is screen pixels
     /// on an unzoomed canvas). The icon is laid out against the sidebar's
     /// right edge, so a wide brush runs off the left edge of the screen.
-    /// Ink fades with water; the sponge, which has no colour, is a grey
-    /// band with holes, fine for a soft kitchen sponge and coarse and
-    /// lumpy for a hard sea sponge, its ends round, square or torn like the
-    /// sponge, with a pin when it keeps its pattern.
+    /// Each stroke looks like its medium (see `mediumStroke`): pencil grain,
+    /// a dried ink stroke, oil's bristle ridges. The sponge, which has no
+    /// colour, is a grey band with holes, fine for a soft kitchen sponge and
+    /// coarse and lumpy for a hard sea sponge, its ends round, square or
+    /// torn like the sponge, with a pin when it keeps its pattern.
     func icon(displayScale: CGFloat) -> UIImage {
         let width = max(CGFloat(radius) * 2 / max(displayScale, 1), 0.5)
         let size = CGSize(width: ceil(max(44, width + 40)), height: ceil(max(26, width + 8)))
@@ -233,44 +234,135 @@ struct ToolPreset: Codable, Equatable {
         format.opaque = false
         return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
             let g = ctx.cgContext
-            var stroke = uiColor
-            switch kind {
-            case .sponge: stroke = UIColor.systemGray.withAlphaComponent(0.7)
-            case .ink: stroke = stroke.withAlphaComponent(CGFloat(1 - 0.6 * water) * CGFloat(0.4 + 0.6 * load))
-            default: break
-            }
             let inset = width / 2 + 3
             let mid = size.height / 2
             let bend = min(3, size.height * 0.1)
+            if kind != .sponge {
+                if let stroke = mediumStroke(size: size, scale: max(format.scale, 1), width: width, inset: inset,
+                                             mid: mid, bend: bend) {
+                    stroke.draw(in: CGRect(origin: .zero, size: size))
+                }
+                if kind == .pencil, soluble == true, let drop = UIImage(systemName: "drop.fill")?
+                    .withTintColor(.systemBlue, renderingMode: .alwaysOriginal) {
+                    let side = min(10, size.height * 0.45)
+                    drop.draw(in: CGRect(x: size.width - side - 1, y: 1, width: side * 0.75, height: side))
+                }
+                return
+            }
             let path = UIBezierPath()
             path.move(to: CGPoint(x: inset, y: mid + bend * 0.7))
             path.addCurve(to: CGPoint(x: size.width - inset, y: mid - bend * 0.7),
                           controlPoint1: CGPoint(x: size.width * 0.4, y: mid - bend),
                           controlPoint2: CGPoint(x: size.width * 0.6, y: mid + bend))
-            let outline = kind == .sponge ? Int((self.shape ?? 0).rounded()) : 0
+            let outline = Int((self.shape ?? 0).rounded())
             path.lineCapStyle = outline == 1 ? .square : outline == 2 ? .butt : .round
-            // A faint outline keeps white or pale colours visible on the panel.
+            // A faint outline keeps the band visible on the panel.
             g.setStrokeColor(UIColor.separator.cgColor)
             path.lineWidth = width + 1.5
             path.stroke()
-            g.setStrokeColor(stroke.cgColor)
+            g.setStrokeColor(UIColor.systemGray.withAlphaComponent(0.7).cgColor)
             path.lineWidth = width
             path.stroke()
-            if kind == .pencil, soluble == true, let drop = UIImage(systemName: "drop.fill")?
-                .withTintColor(.systemBlue, renderingMode: .alwaysOriginal) {
+            punchSpongeHoles(in: g, size: size, displayScale: displayScale)
+            if outline == 2 { tearEdges(in: g, size: size, band: width, inset: inset) }
+            if patternSeed != nil, let pin = UIImage(systemName: "pin.fill")?
+                .withTintColor(.secondaryLabel, renderingMode: .alwaysOriginal) {
                 let side = min(10, size.height * 0.45)
-                drop.draw(in: CGRect(x: size.width - side - 1, y: 1, width: side * 0.75, height: side))
-            }
-            if kind == .sponge {
-                punchSpongeHoles(in: g, size: size, displayScale: displayScale)
-                if outline == 2 { tearEdges(in: g, size: size, band: width, inset: inset) }
-                if patternSeed != nil, let pin = UIImage(systemName: "pin.fill")?
-                    .withTintColor(.secondaryLabel, renderingMode: .alwaysOriginal) {
-                    let side = min(10, size.height * 0.45)
-                    pin.draw(in: CGRect(x: size.width - side - 1, y: 1, width: side, height: side))
-                }
+                pin.draw(in: CGRect(x: size.width - side - 1, y: 1, width: side, height: side))
             }
         }
+    }
+
+    /// The stroke in its medium, worked out pixel by pixel over a faint
+    /// pale band (so a dark colour still shows on the dark sidebar):
+    /// - Pencil: graphite caught on the paper's tooth, with fine streaks
+    ///   along the stroke and broken edges.
+    /// - Ink: a dried brush stroke that swells and tapers, its edge darker
+    ///   where the ink pooled as it dried (more so with water), and a
+    ///   dry-brush tail that splits into hairs (more so with less load).
+    /// - Oil: bristle ridges along the stroke, lit on their crests, ragged
+    ///   edges, and paint that runs thin toward the end with less paint.
+    private func mediumStroke(size: CGSize, scale: CGFloat, width: CGFloat, inset: CGFloat, mid: CGFloat,
+                              bend: CGFloat) -> UIImage? {
+        let pw = Int(ceil(size.width * scale)), ph = Int(ceil(size.height * scale))
+        guard pw > 0, ph > 0 else { return nil }
+        typealias N = SidebarIcons
+        let fs = Float(scale)
+        let hw = Float(width / 2)
+        let aa = 1 / (fs * hw)                       // one pixel, in half-widths
+        let x0 = Float(inset), x1 = Float(max(size.width - inset, inset))
+        let len = max(x1 - x0, 0.001)
+        let m = Float(mid), b = Float(bend)
+        let c = color + [0, 0, 0]
+        let base = SIMD3<Float>(c[0], c[1], c[2])
+        let paint = load, wet = water, density = paintDensity
+        var px = [UInt8](repeating: 0, count: pw * ph * 4)
+        for y in 0..<ph {
+            let v = (Float(y) + 0.5) / fs
+            for x in 0..<pw {
+                let u = (Float(x) + 0.5) / fs
+                // Along the stroke (0 at its start, 1 at its end) and the
+                // distance from its centre line in half-widths.
+                let t = min(max((u - x0) / len, 0), 1)
+                let centre = m + b * 0.7 * cos(Float.pi * t) - b * 0.5 * sin(2 * Float.pi * t)
+                let dx = u < x0 ? x0 - u : (u > x1 ? u - x1 : 0)
+                let dy = v - centre
+                let s = (dx * dx + dy * dy).squareRoot() / hw
+                if s > 1.3 { continue }
+                var rgb = base
+                var a: Float = 0
+                var edge: Float = 1
+                switch kind {
+                case .pencil:
+                    let tooth = N.noise(u / 0.9, v / 0.9, 11)
+                    let mottle = N.noise(u / 4.5, v / 4.5, 12)
+                    let streak = N.noise(u / 5, v / 0.8, 13)
+                    let grain = 0.45 * tooth + 0.2 * mottle + 0.35 * streak
+                    let cover = 0.25 + 0.75 * N.smooth(0.32, 0.62, grain)
+                    edge = 1 - 0.25 * N.noise(u / 1.5, v / 1.5, 14)
+                    a = N.smooth(edge, edge - aa - 0.12, s) * cover * 0.95
+                case .ink:
+                    let swell = 0.62 + 0.38 * sin(Float.pi * min(t * 1.1, 1))
+                    edge = swell * (1 - 0.35 * N.smooth(0.8, 1, t)) * (1 - 0.05 * N.noise(u / 1.2, v / 1.2, 21))
+                    let inside = N.smooth(edge + aa * 0.5, edge - aa, s)
+                    let dry = min(max(N.smooth(0.4, 1, t) * (1.45 - paint), 0), 0.9)
+                    let across = dy / hw * max(Float(width) / 2, 4) / 1.6
+                    let hairs = 0.7 * N.noise(u / 14, across, 22) + 0.3 * N.noise(u / 3, across * 2, 23)
+                    let keep = N.smooth(dry - 0.06, dry + 0.06, hairs)
+                    let strength = (1 - 0.6 * wet) * (0.45 + 0.55 * paint)
+                    let rim = N.smooth(0.55, 0.98, s / max(edge, 0.001)) * (0.2 + 0.6 * wet)
+                    let bloom = (N.noise(u / 6, v / 6, 24) - 0.5) * wet * 0.5
+                    a = inside * keep * min(max(strength * (0.78 + rim + bloom), 0), 1)
+                case .oil:
+                    let streaks = min(max(Float(width) / 1.8, 5), 60)
+                    let across = dy / hw * streaks / 2
+                    let ridge = 0.6 * N.noise(u / 22, across, 31) + 0.4 * N.noise(u / 6, across * 1.7, 32)
+                    edge = 1 - 0.12 * N.noise(u / 9, across, 33)
+                    let thin = min(max(N.smooth(0.62, 1, t) * (1.15 - paint), 0), 0.9)
+                    let keep = N.smooth(thin - 0.08, thin + 0.08, ridge)
+                    let inside = N.smooth(edge, edge - aa - 0.05, s)
+                    let shade = 0.8 + 0.45 * (ridge - 0.5)
+                    let light = N.smooth(0.66, 0.86, ridge) * 0.3
+                    rgb = (base * shade + SIMD3<Float>(repeating: light))
+                        .clamped(lowerBound: SIMD3<Float>(repeating: 0), upperBound: SIMD3<Float>(repeating: 1))
+                    a = inside * keep * (0.82 + 0.18 * density)
+                default:
+                    break
+                }
+                a = min(max(a, 0), 1)
+                let under = N.smooth(edge + 2 * aa, edge, s) * 0.09
+                // Premultiplied: the stroke over a pale band.
+                let alpha = a + under * (1 - a)
+                let out = rgb * a + SIMD3<Float>(repeating: under * (1 - a))
+                let i = (y * pw + x) * 4
+                px[i] = UInt8(min(max(out.x, 0), 1) * 255 + 0.5)
+                px[i + 1] = UInt8(min(max(out.y, 0), 1) * 255 + 0.5)
+                px[i + 2] = UInt8(min(max(out.z, 0), 1) * 255 + 0.5)
+                px[i + 3] = UInt8(alpha * 255 + 0.5)
+            }
+        }
+        guard let image = N.cgImage(px, width: pw, height: ph, alpha: true) else { return nil }
+        return UIImage(cgImage: image, scale: scale, orientation: .up)
     }
 
     /// Ragged bites out of the band's edges and ends, for a torn sponge.
@@ -346,6 +438,43 @@ struct ToolPreset: Codable, Equatable {
 
 /// Sidebar icons drawn here rather than taken from SF Symbols.
 enum SidebarIcons {
+    /// Value noise in 0...1 on a unit lattice, smooth between its points.
+    static func noise(_ x: Float, _ y: Float, _ seed: UInt32) -> Float {
+        let xf = x.rounded(.down), yf = y.rounded(.down)
+        var fx = x - xf, fy = y - yf
+        fx = fx * fx * (3 - 2 * fx)
+        fy = fy * fy * (3 - 2 * fy)
+        let xi = Int(xf), yi = Int(yf)
+        let a = lattice(xi, yi, seed), b = lattice(xi + 1, yi, seed)
+        let c = lattice(xi, yi + 1, seed), d = lattice(xi + 1, yi + 1, seed)
+        return a + (b - a) * fx + (c - a) * fy + (a - b - c + d) * fx * fy
+    }
+
+    private static func lattice(_ x: Int, _ y: Int, _ seed: UInt32) -> Float {
+        var h = (UInt32(truncatingIfNeeded: x) &* 0x8DA6_B343) ^ (UInt32(truncatingIfNeeded: y) &* 0xD816_3841)
+            ^ (seed &* 0xCB1A_B31F)
+        h = (h ^ (h >> 13)) &* 0x5BD1_E995
+        h ^= h >> 15
+        return Float(h & 0xFF_FFFF) / Float(0xFF_FFFF)
+    }
+
+    /// Smoothstep from e0 to e1 (e1 may be below e0: then it falls).
+    static func smooth(_ e0: Float, _ e1: Float, _ x: Float) -> Float {
+        let t = min(max((x - e0) / (e1 - e0), 0), 1)
+        return t * t * (3 - 2 * t)
+    }
+
+    /// An sRGB image from bytes, r g b a per pixel (premultiplied when
+    /// `alpha`, the fourth byte unused otherwise), top row first.
+    static func cgImage(_ bytes: [UInt8], width: Int, height: Int, alpha: Bool) -> CGImage? {
+        let space = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let info = alpha ? CGImageAlphaInfo.premultipliedLast : CGImageAlphaInfo.noneSkipLast
+        guard let provider = CGDataProvider(data: Data(bytes) as CFData) else { return nil }
+        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
+                       space: space, bitmapInfo: CGBitmapInfo(rawValue: info.rawValue), provider: provider,
+                       decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+    }
+
     /// A kitchen sponge seen from the side and a little above: a block of
     /// sponge with round pores, a scouring pad on top. A template image,
     /// so it takes the button's colour.
@@ -415,5 +544,403 @@ enum SidebarIcons {
             UIBezierPath(ovalIn: CGRect(origin: at, size: check.size).insetBy(dx: -1, dy: -1)).fill()
             check.withTintColor(.systemGreen, renderingMode: .alwaysOriginal).draw(at: at)
         }.withRenderingMode(.alwaysOriginal)
+    }
+}
+
+/// A row or column of saved things (colours, brushes) that can be put in
+/// order, as on the Home Screen: hold one and they all jiggle, each with a
+/// delete badge at its upper left; drag one to move it. A touch anywhere
+/// else ends it (the owner calls `setEditing(false)`). While it jiggles,
+/// tapping an item does nothing.
+final class JiggleList: UIView {
+    let stack = UIStackView()
+    /// An item moved from one place to another (once the drag ends).
+    var onMove: ((Int, Int) -> Void)?
+    /// An item's badge deleted it.
+    var onDelete: ((Int) -> Void)?
+    var onEditingChanged: ((Bool) -> Void)?
+    /// The view whose upper left corner holds an item's badge.
+    var badgeAnchor: (UIView) -> UIView = { $0 }
+    private(set) var isEditing = false
+
+    private var badges: [ObjectIdentifier: UIButton] = [:]
+    private let press = UILongPressGestureRecognizer()
+    private var dragged: UIView?
+    private var ghost: UIView?
+    private var grab = CGPoint.zero
+    private var dragFrom = 0
+
+    /// `inset` leaves room around the items for their badges.
+    init(axis: NSLayoutConstraint.Axis, inset: UIEdgeInsets) {
+        super.init(frame: .zero)
+        stack.axis = axis
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: topAnchor, constant: inset.top),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -inset.bottom),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: inset.left),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -inset.right),
+        ])
+        press.addTarget(self, action: #selector(pressed(_:)))
+        press.minimumPressDuration = 0.5
+        addGestureRecognizer(press)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    var items: [UIView] { stack.arrangedSubviews }
+
+    /// Puts these in place of the items there (they jiggle too if the list
+    /// is being put in order).
+    func setItems(_ views: [UIView]) {
+        dropDrag()
+        for v in stack.arrangedSubviews { v.removeFromSuperview() }
+        for b in badges.values { b.removeFromSuperview() }
+        badges.removeAll()
+        for v in views { stack.addArrangedSubview(v) }
+        if views.isEmpty {
+            setEditing(false)
+        } else if isEditing {
+            layoutIfNeeded()
+            for v in views { startJiggle(v) }
+        }
+    }
+
+    func setEditing(_ on: Bool) {
+        guard on != isEditing, !(on && items.isEmpty) else { return }
+        if !on { endDrag() }
+        isEditing = on
+        // While it jiggles, a short hold picks an item up.
+        press.minimumPressDuration = on ? 0.15 : 0.5
+        if on { layoutIfNeeded() }
+        for v in items {
+            if on { startJiggle(v) } else { stopJiggle(v) }
+        }
+        if on { UIImpactFeedbackGenerator(style: .medium).impactOccurred() }
+        onEditingChanged?(on)
+    }
+
+    @objc private func pressed(_ g: UILongPressGestureRecognizer) {
+        let p = g.location(in: stack)
+        switch g.state {
+        case .began:
+            guard let v = items.first(where: { $0.frame.contains(p) }) else { return }
+            if !isEditing { setEditing(true) }
+            beginDrag(v, at: p)
+        case .changed:
+            dragMoved(to: p)
+        case .ended, .cancelled, .failed:
+            endDrag()
+        default:
+            break
+        }
+    }
+
+    // MARK: Jiggle and badges
+
+    private func startJiggle(_ v: UIView) {
+        v.isUserInteractionEnabled = false
+        let key = ObjectIdentifier(v)
+        if badges[key] == nil {
+            let b = Badge(type: .custom)
+            var config = UIButton.Configuration.filled()
+            config.image = UIImage(systemName: "xmark",
+                                   withConfiguration: UIImage.SymbolConfiguration(pointSize: 8, weight: .bold))
+            config.baseBackgroundColor = UIColor(white: 0.36, alpha: 1)
+            config.baseForegroundColor = .white
+            config.cornerStyle = .capsule
+            config.contentInsets = .zero
+            b.configuration = config
+            b.accessibilityLabel = "Delete"
+            b.translatesAutoresizingMaskIntoConstraints = false
+            b.addAction(UIAction { [weak self, weak v] _ in
+                if let v = v { self?.delete(v) }
+            }, for: .touchUpInside)
+            addSubview(b)
+            let anchor = badgeAnchor(v)
+            let x = b.centerXAnchor.constraint(equalTo: anchor.leadingAnchor, constant: 7)
+            x.priority = .defaultHigh
+            NSLayoutConstraint.activate([
+                b.widthAnchor.constraint(equalToConstant: 18),
+                b.heightAnchor.constraint(equalToConstant: 18),
+                x,
+                b.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 1),
+                b.centerYAnchor.constraint(equalTo: anchor.topAnchor, constant: 7),
+            ])
+            badges[key] = b
+            b.transform = CGAffineTransform(scaleX: 0.2, y: 0.2)
+            UIView.animate(withDuration: 0.2) { b.transform = .identity }
+        }
+        wobble(v)
+    }
+
+    private func stopJiggle(_ v: UIView) {
+        v.layer.removeAnimation(forKey: "jiggle")
+        v.isUserInteractionEnabled = true
+        guard let b = badges.removeValue(forKey: ObjectIdentifier(v)) else { return }
+        b.layer.removeAnimation(forKey: "jiggle")
+        UIView.animate(withDuration: 0.15, animations: {
+            b.alpha = 0
+            b.transform = CGAffineTransform(scaleX: 0.2, y: 0.2)
+        }, completion: { _ in b.removeFromSuperview() })
+    }
+
+    /// A small rocking, out of step from item to item; less for a wide one.
+    private func wobble(_ v: UIView) {
+        let width = max(v.bounds.width, badgeAnchor(v).bounds.width, 1)
+        let angle = min(0.035, 3 / width)
+        for layer in [v.layer, badges[ObjectIdentifier(v)]?.layer].compactMap({ $0 }) {
+            let a = CAKeyframeAnimation(keyPath: "transform.rotation.z")
+            a.values = [-angle, angle, -angle]
+            a.duration = 0.26 + Double.random(in: 0...0.05)
+            a.timeOffset = Double.random(in: 0..<a.duration)
+            a.repeatCount = .infinity
+            layer.add(a, forKey: "jiggle")
+        }
+    }
+
+    private func delete(_ v: UIView) {
+        let badge = badges.removeValue(forKey: ObjectIdentifier(v))
+        UIView.animate(withDuration: 0.18, animations: {
+            v.transform = CGAffineTransform(scaleX: 0.2, y: 0.2)
+            v.alpha = 0
+            badge?.alpha = 0
+        }, completion: { _ in
+            badge?.removeFromSuperview()
+            guard let i = self.items.firstIndex(of: v) else { return }
+            v.removeFromSuperview()
+            UIView.animate(withDuration: 0.2) { self.layoutIfNeeded() }
+            self.onDelete?(i)
+            if self.items.isEmpty { self.setEditing(false) }
+        })
+    }
+
+    // MARK: Dragging
+
+    /// The item stays in the list, hidden, as the gap it will drop into;
+    /// a picture of it follows the touch along the list.
+    private func beginDrag(_ v: UIView, at p: CGPoint) {
+        guard dragged == nil, let i = items.firstIndex(of: v),
+              let snap = v.snapshotView(afterScreenUpdates: false) else { return }
+        v.layer.removeAnimation(forKey: "jiggle")
+        snap.frame = stack.convert(v.frame, to: self)
+        addSubview(snap)
+        UIView.animate(withDuration: 0.15) {
+            snap.transform = CGAffineTransform(scaleX: 1.12, y: 1.12)
+            snap.alpha = 0.9
+        }
+        v.alpha = 0
+        badges[ObjectIdentifier(v)]?.isHidden = true
+        dragged = v
+        ghost = snap
+        dragFrom = i
+        grab = CGPoint(x: v.center.x - p.x, y: v.center.y - p.y)
+        UISelectionFeedbackGenerator().selectionChanged()
+    }
+
+    private func dragMoved(to p: CGPoint) {
+        guard let v = dragged, let snap = ghost else { return }
+        let vertical = stack.axis == .vertical
+        var c = CGPoint(x: p.x + grab.x, y: p.y + grab.y)
+        if vertical { c.x = v.center.x } else { c.y = v.center.y }
+        snap.center = stack.convert(c, to: self)
+        let along = vertical ? c.y : c.x
+        let target = items.filter { $0 !== v && (vertical ? $0.center.y : $0.center.x) < along }.count
+        guard let now = items.firstIndex(of: v), target != now else { return }
+        stack.removeArrangedSubview(v)
+        stack.insertArrangedSubview(v, at: target)
+        UISelectionFeedbackGenerator().selectionChanged()
+        UIView.animate(withDuration: 0.2) { self.layoutIfNeeded() }
+    }
+
+    private func endDrag() {
+        guard let v = dragged, let snap = ghost else { return }
+        dragged = nil
+        ghost = nil
+        let from = dragFrom
+        let to = items.firstIndex(of: v) ?? from
+        layoutIfNeeded()
+        UIView.animate(withDuration: 0.2, animations: {
+            snap.transform = .identity
+            snap.frame = self.stack.convert(v.frame, to: self)
+            snap.alpha = 1
+        }, completion: { _ in
+            snap.removeFromSuperview()
+            v.alpha = 1
+            self.badges[ObjectIdentifier(v)]?.isHidden = false
+            if self.isEditing { self.wobble(v) }
+        })
+        if to != from { onMove?(from, to) }
+    }
+
+    /// Ends a drag without reporting it (the items are being replaced).
+    private func dropDrag() {
+        ghost?.removeFromSuperview()
+        dragged?.alpha = 1
+        dragged = nil
+        ghost = nil
+    }
+
+    /// The delete badge, easier to hit than it looks.
+    private final class Badge: UIButton {
+        override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+            bounds.insetBy(dx: -8, dy: -8).contains(point)
+        }
+    }
+}
+
+/// A strip of colours, the hue across it and the lightness down it (white
+/// at the top, black at the bottom), at the saturation set beside it.
+/// Touch or drag to pick; the ring marks the colour picked.
+final class HueLightnessStrip: UIControl {
+    var hue: CGFloat = 0 {
+        didSet { setNeedsLayout() }
+    }
+    var lightness: CGFloat = 0.5 {
+        didSet { setNeedsLayout() }
+    }
+    var saturation: CGFloat = 1 {
+        didSet {
+            guard abs(saturation - oldValue) > 0.001 else { return }
+            redraw()
+            setNeedsLayout()
+        }
+    }
+    private let imageView = UIImageView()
+    private let marker = UIView()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        imageView.isUserInteractionEnabled = false
+        imageView.contentMode = .scaleToFill
+        imageView.layer.cornerRadius = 7
+        imageView.layer.cornerCurve = .continuous
+        imageView.clipsToBounds = true
+        imageView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(imageView)
+        NSLayoutConstraint.activate([
+            imageView.topAnchor.constraint(equalTo: topAnchor),
+            imageView.bottomAnchor.constraint(equalTo: bottomAnchor),
+            imageView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            imageView.trailingAnchor.constraint(equalTo: trailingAnchor),
+        ])
+        marker.isUserInteractionEnabled = false
+        marker.bounds = CGRect(x: 0, y: 0, width: 14, height: 14)
+        marker.layer.cornerRadius = 7
+        marker.layer.borderWidth = 2
+        marker.layer.borderColor = UIColor.white.cgColor
+        marker.layer.shadowColor = UIColor.black.cgColor
+        marker.layer.shadowOpacity = 0.5
+        marker.layer.shadowRadius = 1.5
+        marker.layer.shadowOffset = .zero
+        addSubview(marker)
+        isAccessibilityElement = true
+        accessibilityLabel = "Colour strip"
+        accessibilityTraits = .adjustable
+        accessibilityHint = "Touch or drag: hue across, lightness up and down."
+        redraw()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        marker.center = CGPoint(x: hue * bounds.width, y: (1 - lightness) * bounds.height)
+        let c = Self.rgb(h: hue, s: saturation, l: lightness)
+        marker.backgroundColor = UIColor(red: c.r, green: c.g, blue: c.b, alpha: 1)
+    }
+
+    private func redraw() {
+        let w = 120, h = 32
+        var px = [UInt8](repeating: 255, count: w * h * 4)
+        for y in 0..<h {
+            let l = 1 - (CGFloat(y) + 0.5) / CGFloat(h)
+            for x in 0..<w {
+                let c = Self.rgb(h: (CGFloat(x) + 0.5) / CGFloat(w), s: saturation, l: l)
+                let i = (y * w + x) * 4
+                px[i] = UInt8(min(max(c.r, 0), 1) * 255 + 0.5)
+                px[i + 1] = UInt8(min(max(c.g, 0), 1) * 255 + 0.5)
+                px[i + 2] = UInt8(min(max(c.b, 0), 1) * 255 + 0.5)
+            }
+        }
+        imageView.image = SidebarIcons.cgImage(px, width: w, height: h, alpha: false).map { UIImage(cgImage: $0) }
+    }
+
+    private func pick(_ touch: UITouch) {
+        let p = touch.location(in: self)
+        hue = min(max(p.x / max(bounds.width, 1), 0), 0.9999)
+        lightness = min(max(1 - p.y / max(bounds.height, 1), 0), 1)
+        sendActions(for: .valueChanged)
+    }
+
+    override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+        pick(touch)
+        return true
+    }
+
+    override func continueTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+        pick(touch)
+        return true
+    }
+
+    override func endTracking(_ touch: UITouch?, with event: UIEvent?) {
+        sendActions(for: .editingDidEnd)
+    }
+
+    override func accessibilityIncrement() {
+        hue = (hue + 0.03).truncatingRemainder(dividingBy: 1)
+        sendActions(for: .valueChanged)
+    }
+
+    override func accessibilityDecrement() {
+        hue = (hue + 0.97).truncatingRemainder(dividingBy: 1)
+        sendActions(for: .valueChanged)
+    }
+
+    /// HSL (each 0...1) to sRGB.
+    static func rgb(h: CGFloat, s: CGFloat, l: CGFloat) -> (r: CGFloat, g: CGFloat, b: CGFloat) {
+        let c = (1 - abs(2 * l - 1)) * s
+        let hp = (h - h.rounded(.down)) * 6
+        let x = c * (1 - abs(hp.truncatingRemainder(dividingBy: 2) - 1))
+        let m = l - c / 2
+        switch Int(hp) {
+        case 0: return (c + m, x + m, m)
+        case 1: return (x + m, c + m, m)
+        case 2: return (m, c + m, x + m)
+        case 3: return (m, x + m, c + m)
+        case 4: return (x + m, m, c + m)
+        default: return (c + m, m, x + m)
+        }
+    }
+
+    static func color(h: CGFloat, s: CGFloat, l: CGFloat) -> UIColor {
+        let c = rgb(h: h, s: s, l: l)
+        return UIColor(red: c.r, green: c.g, blue: c.b, alpha: 1)
+    }
+
+    /// sRGB to HSL (each 0...1); a grey has hue 0 and saturation 0.
+    static func hsl(of color: UIColor) -> (h: CGFloat, s: CGFloat, l: CGFloat) {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        color.getRed(&r, green: &g, blue: &b, alpha: &a)
+        r = min(max(r, 0), 1)
+        g = min(max(g, 0), 1)
+        b = min(max(b, 0), 1)
+        let hi = max(r, g, b), lo = min(r, g, b)
+        let l = (hi + lo) / 2
+        let d = hi - lo
+        guard d > 1e-6 else { return (0, 0, l) }
+        let s = d / max(1 - abs(2 * l - 1), 1e-6)
+        var h: CGFloat
+        if hi == r {
+            h = (g - b) / d
+        } else if hi == g {
+            h = (b - r) / d + 2
+        } else {
+            h = (r - g) / d + 4
+        }
+        h /= 6
+        if h < 0 { h += 1 }
+        return (h, min(s, 1), l)
     }
 }
