@@ -221,15 +221,19 @@ struct ToolPreset: Codable, Equatable {
     /// The preset's icon: a short left-to-right stroke in its colour, drawn
     /// at the brush's real width on screen (its size in px is screen pixels
     /// on an unzoomed canvas). The icon is laid out against the sidebar's
-    /// right edge, so a wide brush runs off the left edge of the screen.
+    /// right edge and is long enough that every stroke starts past the left
+    /// edge of the screen: `reach` is how far that edge is from the icon's
+    /// right edge, in points.
     /// Each stroke looks like its medium (see `mediumStroke`): pencil grain,
     /// a dried ink stroke, oil's bristle ridges. The sponge, which has no
     /// colour, is a grey band with holes, fine for a soft kitchen sponge and
     /// coarse and lumpy for a hard sea sponge, its ends round, square or
     /// torn like the sponge, with a pin when it keeps its pattern.
-    func icon(displayScale: CGFloat) -> UIImage {
+    func icon(displayScale: CGFloat, reach: CGFloat = 0) -> UIImage {
         let width = max(CGFloat(radius) * 2 / max(displayScale, 1), 0.5)
-        let size = CGSize(width: ceil(max(44, width + 40)), height: ceil(max(26, width + 8)))
+        // The stroke runs from width/2 + 3 in from the left; its cap (as
+        // wide again) and 8 points more go off the screen.
+        let size = CGSize(width: ceil(max(44, width + 40, reach + width + 11)), height: ceil(max(26, width + 8)))
         let format = UIGraphicsImageRendererFormat.preferred()
         format.opaque = false
         return UIGraphicsImageRenderer(size: size, format: format).image { ctx in

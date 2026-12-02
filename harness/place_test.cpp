@@ -303,6 +303,31 @@ void emptyOutline()
     check(count == 0, "an outline around bare paper lifts nothing");
 }
 
+// Copy: the piece goes back where it was, then a copy lands elsewhere
+// (the app places the same piece twice into one undo level).
+void liftAndCopy(const std::string& dir)
+{
+    Engine e;
+    e.init(320, 140, SPLAT_SURFACE_FLAT, 264.0f / 25.4f);
+    drawMarks(e);
+    std::vector<uint8_t> before, after;
+    e.composite(before);
+    Engine::PieceTex piece;
+    Tex4 mask = boxMask(140, 130);
+    e.liftPiece(mask, 2, 5, piece);
+    Engine::pieceMapping(piece, splat::f2(2 + 70.0f, 5 + 65.0f), 1, 0);
+    e.placePiece(piece);
+    Engine::pieceMapping(piece, splat::f2(2 + 70.0f + 170, 5 + 65.0f), 1, 0);
+    e.placePiece(piece);
+    e.composite(after);
+    save(e, dir, "place_copied");
+    Diff home = diff(before, e.W, 18, 18, after, e.W, 18, 18, 104, 104);
+    Diff copy = diff(before, e.W, 18, 18, after, e.W, 188, 18, 104, 104);
+    std::printf("copied: original mean %.3f worst %.0f; copy mean %.3f\n", home.mean, home.worst, copy.mean);
+    check(home.mean < 0.05 && home.worst <= 2, "after Copy the original is as it was");
+    check(copy.mean < 2.0, "and the copy looks like it");
+}
+
 }  // namespace
 
 int main(int argc, char** argv)
@@ -310,6 +335,7 @@ int main(int argc, char** argv)
     std::string dir = argc > 1 ? argv[1] : "";
     liftAndPutBack(dir);
     liftAndMove(dir);
+    liftAndCopy(dir);
     overOtherMarks(dir);
     pastedImage(dir);
     emptyOutline();

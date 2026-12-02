@@ -256,6 +256,10 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
     weak var renderer: Renderer?
     var onPlace: (() -> Void)?
     var onCancel: (() -> Void)?
+    var onCopy: (() -> Void)?
+    var onRemove: (() -> Void)?
+    private let copyButton: UIButton
+    private let removeButton: UIButton
 
     private let frameLayer = CAShapeLayer()
     private let frameShade = CAShapeLayer()
@@ -273,6 +277,16 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
     private static let grabRadius: CGFloat = 28
 
     override init(frame: CGRect) {
+        // Between Cancel and Place, for cut marks only (see `update`).
+        var copy = UIButton.Configuration.gray()
+        copy.title = "Copy"
+        copy.cornerStyle = .capsule
+        copyButton = UIButton(configuration: copy)
+        var remove = UIButton.Configuration.gray()
+        remove.title = "Remove"
+        remove.cornerStyle = .capsule
+        remove.baseForegroundColor = .systemRed
+        removeButton = UIButton(configuration: remove)
         super.init(frame: frame)
         backgroundColor = .clear
         frameShade.strokeColor = UIColor(white: 0, alpha: 0.45).cgColor
@@ -308,7 +322,9 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         place.cornerStyle = .capsule
         let placeButton = UIButton(configuration: place)
         placeButton.addAction(UIAction { [weak self] _ in self?.onPlace?() }, for: .touchUpInside)
-        let bar = UIStackView(arrangedSubviews: [cancelButton, placeButton])
+        copyButton.addAction(UIAction { [weak self] _ in self?.onCopy?() }, for: .touchUpInside)
+        removeButton.addAction(UIAction { [weak self] _ in self?.onRemove?() }, for: .touchUpInside)
+        let bar = UIStackView(arrangedSubviews: [cancelButton, copyButton, removeButton, placeButton])
         bar.axis = .horizontal
         bar.spacing = 12
         bar.translatesAutoresizingMaskIntoConstraints = false
@@ -324,6 +340,15 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
     }
 
     private var viewScale: CGFloat { (superview ?? self).contentScaleFactor }
+
+    /// Copy and Remove show for cut marks, not a pasted image; Copy is
+    /// used once (after it, the frame holds the copy).
+    func update(cut: Bool, copied: Bool) {
+        copyButton.isHidden = !cut
+        removeButton.isHidden = !cut
+        copyButton.isEnabled = !copied
+        copyButton.configuration?.title = copied ? "Copied" : "Copy"
+    }
 
     // Touches stop here: none reach the canvas view to draw or cut.
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {}

@@ -339,7 +339,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         // Pieces (the scissors, pasted images): see Piece.
         case lift(Piece, completion: ((Bool) -> Void)?)
         case pieceImage(Piece, image: MTLTexture)
-        case place(Piece)
+        case place(Piece, at: PiecePose)
         case pieceAbort(Piece)
     }
     private var edits: [Edit] = [.surface(.flat), .clear]
@@ -700,6 +700,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         var soluble = false
         var evictedUndo = false
         var unsaved = false
+        /// Copy was pressed: the lifted marks are back where they were and
+        /// this is a copy of them.
+        var copied = false
 
         var isImage: Bool { if case .image = source { return true } else { return false } }
 
@@ -729,6 +732,11 @@ final class Renderer: NSObject, MTKViewDelegate {
     var onPieceDone: (() -> Void)?
     /// The floating piece is ready to be moved (a lift found marks).
     var pieceIsReady: Bool { piece?.ready ?? false }
+    /// The floating piece is cut out (not a pasted image), so it can be
+    /// copied or removed.
+    var pieceIsCut: Bool { piece.map { !$0.isImage } ?? false }
+    /// Copy was used on the floating piece.
+    var pieceIsCopied: Bool { piece?.copied ?? false }
 
     /// Cuts out the marks inside a closed outline drawn on the view (view
     /// points) and floats them. Everything wet dries first. `completion`
@@ -804,6 +812,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
 
     /// Places the floating piece where it sits, as one step Undo takes back.
+    /// Cut marks that have not moved go back as they were (a copy on top
+    /// of its original is dropped too).
     func commitPiece() {
         guard let p = piece else { return }
         guard p.ready else { cancelPiece(); return }
@@ -815,12 +825,37 @@ final class Renderer: NSObject, MTKViewDelegate {
         case .lift(let outline):
             document.recordLift(outline: outline.map { $0 / k },
                                 to: Placement(center: p.pose.center / k, scale: p.pose.scale, rotation: p.pose.rotation),
-                                time: time)
+                                mode: p.copied ? .copy : .move, time: time)
         case .image(let image):
             document.recordImage(image, at: Placement(center: p.pose.center / k, scale: p.pose.scale / k,
                                                       rotation: p.pose.rotation), time: time)
         }
-        edits.append(.place(p))
+        edits.append(.place(p, at: p.pose))
+        needsPresent = true
+        onPieceDone?()
+    }
+
+    /// Copy: the cut marks go back where they were, and a copy of them
+    /// floats on, to be moved and placed (Cancel takes the copy away).
+    /// Once per piece; not for a pasted image.
+    func copyPiece() {
+        guard let p = piece, p.ready, !p.isImage, !p.copied else { return }
+        p.copied = true
+        edits.append(.place(p, at: p.start))
+        needsPresent = true
+    }
+
+    /// Remove: the cut marks come off the page, as one step Undo takes
+    /// back. After Copy, the copy is dropped and the original stays.
+    func removePiece() {
+        guard let p = piece, p.ready, case .lift(let outline) = p.source else { return }
+        if p.copied { cancelPiece(); return }
+        piece = nil
+        let k = document.scale
+        document.recordLift(outline: outline.map { $0 / k },
+                            to: Placement(center: p.start.center / k, scale: 1, rotation: 0),
+                            mode: .remove, time: documentTime(CACurrentMediaTime()))
+        // The lift already took the marks off the canvas; nothing is placed.
         needsPresent = true
         onPieceDone?()
     }
@@ -847,18 +882,20 @@ final class Renderer: NSObject, MTKViewDelegate {
         return out
     }
 
-    /// The piece's corners in canvas pixels, clockwise from its top left.
-    private static func corners(of p: Piece) -> [SIMD2<Float>] {
-        let c = cos(p.pose.rotation) * p.pose.scale, s = sin(p.pose.rotation) * p.pose.scale
+    /// The piece's corners in canvas pixels, clockwise from its top left,
+    /// where it sits or at `pose`.
+    private static func corners(of p: Piece, at pose: PiecePose? = nil) -> [SIMD2<Float>] {
+        let pose = pose ?? p.pose
+        let c = cos(pose.rotation) * pose.scale, s = sin(pose.rotation) * pose.scale
         let h = p.size * 0.5
         return [SIMD2(-h.x, -h.y), SIMD2(h.x, -h.y), SIMD2(h.x, h.y), SIMD2(-h.x, h.y)].map { q in
-            p.pose.center + SIMD2(c * q.x - s * q.y, s * q.x + c * q.y)
+            pose.center + SIMD2(c * q.x - s * q.y, s * q.x + c * q.y)
         }
     }
 
-    /// The canvas pixels the placed piece can touch.
-    private func placedRect(_ p: Piece) -> PixelRect {
-        let pts = Renderer.corners(of: p)
+    /// The canvas pixels the piece placed at `pose` can touch.
+    private func placedRect(_ p: Piece, at pose: PiecePose) -> PixelRect {
+        let pts = Renderer.corners(of: p, at: pose)
         let lo = pts.reduce(SIMD2<Float>(repeating: .infinity)) { pointwiseMin($0, $1) }
         let hi = pts.reduce(SIMD2<Float>(repeating: -.infinity)) { pointwiseMax($0, $1) }
         guard lo.x.isFinite, hi.x.isFinite, lo.y.isFinite, hi.y.isFinite else {
@@ -869,11 +906,12 @@ final class Renderer: NSObject, MTKViewDelegate {
                          y1: min(Int(hi.y.rounded(.up)) + 2, canvasHeight))
     }
 
-    private func pieceUniforms(_ p: Piece) -> SplatPieceUniforms {
+    private func pieceUniforms(_ p: Piece, at pose: PiecePose? = nil) -> SplatPieceUniforms {
+        let pose = pose ?? p.pose
         var P = SplatPieceUniforms()
-        let scale = max(p.pose.scale, 1e-4)
-        let c = cos(p.pose.rotation) / scale, s = sin(p.pose.rotation) / scale
-        P.center = p.pose.center
+        let scale = max(pose.scale, 1e-4)
+        let c = cos(pose.rotation) / scale, s = sin(pose.rotation) / scale
+        P.center = pose.center
         P.axisX = SIMD2<Float>(c, s)
         P.axisY = SIMD2<Float>(-s, c)
         P.size = p.size
@@ -1347,14 +1385,22 @@ final class Renderer: NSObject, MTKViewDelegate {
                     made.piece.pose = PiecePose(center: at.center * r.doc.scale, scale: at.scale * r.doc.scale,
                                                 rotation: at.rotation)
                     enqueue(.pieceImage(made.piece, image: made.texture))
-                    enqueue(.place(made.piece))
+                    enqueue(.place(made.piece, at: made.piece.pose))
                 }
                 r.next += 1
-            case .lift(let outline, let to, _):
+            case .lift(let outline, let to, let mode, _):
                 if let p = makeLiftPiece(outline: outline.map { $0 * r.doc.scale }) {
-                    p.pose = PiecePose(center: to.center * r.doc.scale, scale: to.scale, rotation: to.rotation)
+                    let pose = PiecePose(center: to.center * r.doc.scale, scale: to.scale, rotation: to.rotation)
                     enqueue(.lift(p, completion: nil))
-                    enqueue(.place(p))
+                    switch mode {
+                    case .move:
+                        enqueue(.place(p, at: pose))
+                    case .copy:
+                        enqueue(.place(p, at: p.start))
+                        enqueue(.place(p, at: pose))
+                    case .remove:
+                        break
+                    }
                 }
                 r.next += 1
             }
@@ -1558,9 +1604,9 @@ final class Renderer: NSObject, MTKViewDelegate {
                 encodeLift(cb, compute: &compute, piece: p, completion: completion)
             case .pieceImage(let p, let image):
                 encodePieceImage(encoder(), piece: p, image: image)
-            case .place(let p):
+            case .place(let p, let pose):
                 metrics?.touchdowns.removeAll()
-                encodePlace(cb, compute: &compute, piece: p)
+                encodePlace(cb, compute: &compute, piece: p, at: pose)
             case .pieceAbort(let p):
                 encodePieceAbort(cb, compute: &compute, piece: p, now: now)
             case .dry:
@@ -2445,8 +2491,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         oilTiles.clear()
     }
 
-    private func bindPiece(_ enc: MTLComputeCommandEncoder, _ p: Piece) {
-        var P = pieceUniforms(p)
+    private func bindPiece(_ enc: MTLComputeCommandEncoder, _ p: Piece, at pose: PiecePose? = nil) {
+        var P = pieceUniforms(p, at: pose)
         enc.setBytes(&P, length: MemoryLayout<SplatPieceUniforms>.stride, index: Int(BUF_PIECE))
         let empty = emptyPiece ?? p.base
         enc.setTexture(p.base, index: Int(TEX_PIECE_BASE))
@@ -2507,20 +2553,22 @@ final class Renderer: NSObject, MTKViewDelegate {
         dispatchRect(enc, "k_pieceFromImage", width: Int(p.size.x), height: Int(p.size.y))
     }
 
-    /// Lays the piece on the canvas where it sits. A lift adds to the undo
-    /// level its lifting opened; an image opens one (everything wet dries
-    /// first, as for a lift).
-    private func encodePlace(_ cb: MTLCommandBuffer, compute: inout MTLComputeCommandEncoder?, piece p: Piece) {
+    /// Lays the piece on the canvas at `pose`. A lift adds to the undo
+    /// level its lifting opened (Copy's put-back and the copy both go
+    /// there); an image opens one (everything wet dries first, as for a
+    /// lift).
+    private func encodePlace(_ cb: MTLCommandBuffer, compute: inout MTLComputeCommandEncoder?, piece p: Piece,
+                             at pose: PiecePose) {
         guard canvasWidth > 0 else { return }
         if p.isImage { openUndoLevel() }
-        let rect = placedRect(p)
+        let rect = placedRect(p, at: pose)
         encodeDryEverything(cb, compute: &compute, saving: rect)
         guard !rect.isEmpty else { return }
         var tiles: [UInt32] = []
         grid.forEachTile(rect) { tiles.append(grid.packed($0)) }
         let enc = compute!
         setUniforms(enc, uniforms())
-        bindPiece(enc, p)
+        bindPiece(enc, p, at: pose)
         bindPieceCanvas(enc)
         upload(tiles, to: enc, index: Int(BUF_TILES))
         dispatchTiles(enc, "k_placePiece", count: tiles.count)
@@ -2529,13 +2577,13 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
 
     /// A lift taken back: its undo level is undone, which also brings back
-    /// the paint the lift dried. Without one (undo storage ran out), the
-    /// piece goes back where it came from.
+    /// the paint the lift dried (and takes away Copy's put-back). Without
+    /// one (undo storage ran out), the piece goes back where it came from,
+    /// unless Copy already put it there.
     private func encodePieceAbort(_ cb: MTLCommandBuffer, compute: inout MTLComputeCommandEncoder?, piece p: Piece,
                                   now: Double) {
         if p.unsaved || undoStack.isEmpty {
-            p.pose = p.start
-            encodePlace(cb, compute: &compute, piece: p)
+            if !p.copied { encodePlace(cb, compute: &compute, piece: p, at: p.start) }
             return
         }
         compute?.endEncoding()

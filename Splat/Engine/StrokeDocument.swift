@@ -85,6 +85,16 @@ public struct Placement: Equatable {
     }
 }
 
+/// What the scissors did with the marks they lifted.
+public enum LiftMode: UInt8 {
+    /// Placed again where `to` says.
+    case move = 0
+    /// Put back where they were, and a copy placed where `to` says.
+    case copy = 1
+    /// Taken off the page (`to` is unused).
+    case remove = 2
+}
+
 /// A pasted or dropped image, as its encoded file (PNG or JPEG).
 public struct PlacedImage {
     public var data: [UInt8]
@@ -112,10 +122,11 @@ public enum DocumentEvent {
     /// over the marks (opaque where it is opaque).
     case image(PlacedImage, at: Placement, time: Double)
     /// The scissors: everything dries, the marks inside `outline`
-    /// (reference pixels) are lifted and placed again. The piece is the
-    /// outline's bounding box, a canvas pixel more each way, cut to the
-    /// canvas; its centre lands at `to.center`.
-    case lift(outline: [SIMD2<Float>], to: Placement, time: Double)
+    /// (reference pixels) are lifted and placed again (or copied, or
+    /// removed: see `LiftMode`). The piece is the outline's bounding box, a
+    /// canvas pixel more each way, cut to the canvas; its centre lands at
+    /// `to.center`.
+    case lift(outline: [SIMD2<Float>], to: Placement, mode: LiftMode, time: Double)
 
     /// Document time at which the event starts.
     public var time: Double {
@@ -126,7 +137,7 @@ public enum DocumentEvent {
         case .dryTime(_, let t): return t
         case .move(_, let t): return t
         case .image(_, _, let t): return t
-        case .lift(_, _, let t): return t
+        case .lift(_, _, _, let t): return t
         }
     }
 
@@ -269,9 +280,10 @@ public final class StrokeDocument {
         append(.image(image, at: placement, time: time), undoable: true)
     }
 
-    public func recordLift(outline: [SIMD2<Float>], to placement: Placement, time: Double) {
+    public func recordLift(outline: [SIMD2<Float>], to placement: Placement, mode: LiftMode = .move,
+                           time: Double) {
         endStroke()
-        append(.lift(outline: outline, to: placement, time: time), undoable: true)
+        append(.lift(outline: outline, to: placement, mode: mode, time: time), undoable: true)
     }
 
     public func recordDryTime(_ seconds: Float?, time: Double) {
@@ -390,9 +402,10 @@ public final class StrokeDocument {
             case .image(let image, var at, let time):
                 at.center -= origin
                 doc.append(.image(image, at: at, time: time), undoable: false)
-            case .lift(let outline, var to, let time):
+            case .lift(let outline, var to, let mode, let time):
                 to.center -= origin
-                doc.append(.lift(outline: outline.map { $0 - origin }, to: to, time: time), undoable: false)
+                doc.append(.lift(outline: outline.map { $0 - origin }, to: to, mode: mode, time: time),
+                           undoable: false)
             }
         }
         doc.resetUndoToEnd()
@@ -457,8 +470,9 @@ public final class StrokeDocument {
 extension StrokeDocument {
     private static let magic: UInt32 = 0x544C_5053   // "SPLT"
     // 2: move events. 3: eraser and solvent strokes (bit 1 of the tool flags).
-    // 4: placed images and the scissors.
-    private static let fileVersion: UInt32 = 4
+    // 4: placed images and the scissors. 5: the scissors' Copy and Remove
+    // (event 7: a lift with its mode; a plain move is still event 6).
+    private static let fileVersion: UInt32 = 5
 
     public enum FileError: Error { case notADocument, newerVersion, damaged }
 
@@ -503,8 +517,13 @@ extension StrokeDocument {
                 w.u32(UInt32(image.width)); w.u32(UInt32(image.height))
                 w.u32(UInt32(image.data.count)); w.data.append(contentsOf: image.data)
                 w.f64(time)
-            case .lift(let outline, let to, let time):
-                w.u8(6); Self.write(to, to: &w)
+            case .lift(let outline, let to, let mode, let time):
+                if mode == .move {
+                    w.u8(6)
+                } else {
+                    w.u8(7); w.u8(mode.rawValue)
+                }
+                Self.write(to, to: &w)
                 w.u32(UInt32(outline.count))
                 for p in outline { w.f32(p.x); w.f32(p.y) }
                 w.f64(time)
@@ -535,7 +554,8 @@ extension StrokeDocument {
         doc.elapsed = elapsed
         let count = Int(try r.u32())
         for _ in 0..<count {
-            switch try r.u8() {
+            let tag = try r.u8()
+            switch tag {
             case 0:
                 guard let kind = ToolKind(rawValue: Int(try r.u8())) else { throw FileError.damaged }
                 var v: [Float] = []
@@ -577,7 +597,12 @@ extension StrokeDocument {
                 guard width > 0, height > 0, n <= r.remaining else { throw FileError.damaged }
                 let image = PlacedImage(data: try r.bytes(n), width: width, height: height)
                 doc.append(.image(image, at: at, time: try r.f64()), undoable: false)
-            case 6:
+            case 6, 7:
+                var mode = LiftMode.move
+                if tag == 7 {
+                    guard let m = LiftMode(rawValue: try r.u8()) else { throw FileError.damaged }
+                    mode = m
+                }
                 let to = try readPlacement(&r)
                 let n = Int(try r.u32())
                 guard n >= 3, n <= r.remaining / 8 else { throw FileError.damaged }
@@ -588,7 +613,7 @@ extension StrokeDocument {
                     guard p.x.isFinite, p.y.isFinite else { throw FileError.damaged }
                     outline.append(p)
                 }
-                doc.append(.lift(outline: outline, to: to, time: try r.f64()), undoable: false)
+                doc.append(.lift(outline: outline, to: to, mode: mode, time: try r.f64()), undoable: false)
             default:
                 throw FileError.damaged
             }

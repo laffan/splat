@@ -119,6 +119,13 @@ final class CanvasViewController: UIViewController {
     // A notebook's pages, in the top bar while one of them is open: a
     // thumbnail per page and a + for a new one.
     private let pageStrip = UIScrollView()
+    // The + after the pages shows only while a pointer or the Pencil
+    // hovers over the strip, or for a few seconds after a touch on the
+    // strip outside a page (a finger can't hover).
+    private weak var pageAddButton: UIButton?
+    private var pageHovering = false
+    private var pagePlusTouched = false
+    private var pagePlusTimer: Timer?
     // The top bar and sidebar: the canvas is fitted beside them, not under.
     private weak var topPanel: UIView?
     private weak var sidebarView: UIView?
@@ -260,6 +267,8 @@ final class CanvasViewController: UIViewController {
         pieceOverlay.isHidden = true
         pieceOverlay.onPlace = { [weak self] in self?.finishPlacing(apply: true) }
         pieceOverlay.onCancel = { [weak self] in self?.finishPlacing(apply: false) }
+        pieceOverlay.onCopy = { [weak self] in self?.copyPiece() }
+        pieceOverlay.onRemove = { [weak self] in self?.removePiece() }
         cv.addSubview(pieceOverlay)
         // Images dragged in from another app float to be placed.
         cv.addInteraction(UIDropInteraction(delegate: self))
@@ -375,7 +384,9 @@ final class CanvasViewController: UIViewController {
         progress.axis = .vertical
         progress.spacing = 3
         progress.alignment = .leading
-        let leftGroup = UIStackView(arrangedSubviews: [nav, progress])
+        // A notebook's pages come first, at the left edge, then the
+        // joined control and the progress.
+        let leftGroup = UIStackView(arrangedSubviews: [pageStrip, nav, progress])
         leftGroup.axis = .horizontal
         leftGroup.spacing = 16
         leftGroup.alignment = .center
@@ -387,7 +398,7 @@ final class CanvasViewController: UIViewController {
         colorWell.addTarget(self, action: #selector(colorChanged), for: .valueChanged)
         colorStrip.addTarget(self, action: #selector(stripChanged), for: .valueChanged)
         colorStrip.heightAnchor.constraint(equalToConstant: 32).isActive = true
-        preferWidth(colorStrip, 200, minimum: 110)
+        preferWidth(colorStrip, 400, minimum: 220)
         saturationScrub.format = { String(format: "%.0f%%", $0 * 100) }
         saturationScrub.value = 1
         saturationScrub.addTarget(self, action: #selector(saturationChanged), for: .valueChanged)
@@ -402,31 +413,37 @@ final class CanvasViewController: UIViewController {
         colorRow.isLayoutMarginsRelativeArrangement = true
         colorRow.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 2, leading: 2, bottom: 2, trailing: 6)
 
-        // One row: the left group, a notebook's pages after it, and the
-        // colour on the right.
+        // One row: the left group (a notebook's pages, then the joined
+        // control) and the colour on the right.
         let topRow = UIView(frame: .zero)
         topRowView = topRow
         var rowConstraints: [NSLayoutConstraint] = []
-        // The pages from the left; they scroll when they don't fit.
+        // The pages from the left; they scroll when they don't fit. The
+        // strip is as wide as its pages, up to 40% of the row, and gives
+        // way before the colour strip does.
         pageStack.axis = .horizontal
         pageStack.spacing = 6
         pageStack.alignment = .center
         pageStrip.showsHorizontalScrollIndicator = false
         pageStrip.alwaysBounceHorizontal = false
         pageStrip.isHidden = true
+        let hover = UIHoverGestureRecognizer(target: self, action: #selector(pageStripHovered(_:)))
+        pageStrip.addGestureRecognizer(hover)
+        let touch = UITapGestureRecognizer(target: self, action: #selector(pageStripTouched))
+        touch.cancelsTouchesInView = false
+        pageStrip.addGestureRecognizer(touch)
         let pageContent = UIView()
         for v in [pageStrip, pageContent, pageStack] as [UIView] { v.translatesAutoresizingMaskIntoConstraints = false }
-        topRow.addSubview(pageStrip)
         pageStrip.addSubview(pageContent)
         pageContent.addSubview(pageStack)
         let snugPages = pageContent.widthAnchor.constraint(equalTo: pageStack.widthAnchor)
         snugPages.priority = .defaultHigh
+        let snugStrip = pageStrip.widthAnchor.constraint(equalTo: pageStack.widthAnchor)
+        snugStrip.priority = UILayoutPriority(740)
         rowConstraints += [
-            pageStrip.centerYAnchor.constraint(equalTo: topRow.centerYAnchor),
             pageStrip.heightAnchor.constraint(equalToConstant: Self.pageThumbHeight + 4),
-            pageStrip.topAnchor.constraint(greaterThanOrEqualTo: topRow.topAnchor),
-            pageStrip.leadingAnchor.constraint(equalTo: leftGroup.trailingAnchor, constant: 16),
-            pageStrip.trailingAnchor.constraint(equalTo: colorRow.leadingAnchor, constant: -16),
+            pageStrip.widthAnchor.constraint(lessThanOrEqualTo: topRow.widthAnchor, multiplier: 0.4),
+            snugStrip,
             pageContent.topAnchor.constraint(equalTo: pageStrip.contentLayoutGuide.topAnchor),
             pageContent.bottomAnchor.constraint(equalTo: pageStrip.contentLayoutGuide.bottomAnchor),
             pageContent.leadingAnchor.constraint(equalTo: pageStrip.contentLayoutGuide.leadingAnchor),
@@ -1001,14 +1018,18 @@ final class CanvasViewController: UIViewController {
     }
 
     /// Each preset is its brush at its real width, against the sidebar's
-    /// right edge; a wide one runs off the left edge of the screen and a
-    /// thick one is as tall as the brush. The column scrolls when they
+    /// right edge; every stroke starts off the left edge of the screen and
+    /// a thick one is as tall as the brush. The column scrolls when they
     /// don't fit.
     private func rebuildPresets() {
         let screenScale = view.traitCollection.displayScale > 0 ? view.traitCollection.displayScale : 2
+        // The screen's left edge from an icon's right edge: the column is
+        // the tool column (72) plus 4 each side, flush with the screen, and
+        // the list and the button each keep 4 on the right, so 72.
+        let reach: CGFloat = 72
         let rows: [UIView] = presets.map { preset in
             var config = UIButton.Configuration.plain()
-            config.image = preset.icon(displayScale: screenScale).withRenderingMode(.alwaysOriginal)
+            config.image = preset.icon(displayScale: screenScale, reach: reach).withRenderingMode(.alwaysOriginal)
             config.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 4)
             let b = UIButton(configuration: config)
             b.accessibilityLabel = "\(Self.toolNames[preset.kind] ?? "Tool") preset, size \(Int((preset.radius * 2).rounded())) px"
@@ -1226,8 +1247,23 @@ final class CanvasViewController: UIViewController {
         guard let r = renderer, r.isPlacing, r.pieceIsReady else { return }
         placing = true
         for g in canvasGestures { g.isEnabled = false }
+        pieceOverlay.update(cut: r.pieceIsCut, copied: r.pieceIsCopied)
         pieceOverlay.isHidden = false
         pieceOverlay.refresh()
+    }
+
+    /// Copy: the cut marks go back and a copy floats in the frame.
+    private func copyPiece() {
+        guard let r = renderer, placing else { return }
+        r.copyPiece()
+        pieceOverlay.update(cut: r.pieceIsCut, copied: r.pieceIsCopied)
+    }
+
+    /// Remove: the cut marks come off the page (after Copy, the copy goes).
+    private func removePiece() {
+        guard let r = renderer, placing else { return }
+        r.removePiece()
+        pieceEnded()
     }
 
     /// Places the floating piece (`apply`) or drops it.
@@ -1285,11 +1321,19 @@ final class CanvasViewController: UIViewController {
         place.discoverabilityTitle = "Place"
         let cancel = UIKeyCommand(input: UIKeyCommand.inputEscape, modifierFlags: [], action: #selector(cancelKey))
         cancel.discoverabilityTitle = "Cancel"
-        return [place, cancel]
+        guard renderer?.pieceIsCut == true else { return [place, cancel] }
+        // Cut marks: Delete removes them, Command-D copies them.
+        let remove = UIKeyCommand(input: "\u{8}", modifierFlags: [], action: #selector(removeKey))
+        remove.discoverabilityTitle = "Remove"
+        let copy = UIKeyCommand(input: "d", modifierFlags: .command, action: #selector(copyKey))
+        copy.discoverabilityTitle = "Copy"
+        return [place, cancel, copy, remove]
     }
 
     @objc private func placeKey() { finishPlacing(apply: true) }
     @objc private func cancelKey() { finishPlacing(apply: false) }
+    @objc private func removeKey() { removePiece() }
+    @objc private func copyKey() { copyPiece() }
 
     private func pushTool() {
         guard let p = prefs[currentTool] else { return }
@@ -1846,6 +1890,42 @@ final class CanvasViewController: UIViewController {
         addPage(to: n)
     }
 
+    @objc private func pageStripHovered(_ g: UIHoverGestureRecognizer) {
+        switch g.state {
+        case .began, .changed: pageHovering = true
+        default: pageHovering = false
+        }
+        showPagePlus()
+    }
+
+    /// A touch on the strip outside a page (a page's button keeps its own
+    /// taps) shows the + for three seconds.
+    @objc private func pageStripTouched() {
+        pagePlusTouched = true
+        pagePlusTimer?.invalidate()
+        pagePlusTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: false) { [weak self] _ in
+            self?.pagePlusTouched = false
+            self?.showPagePlus()
+        }
+        showPagePlus()
+    }
+
+    /// Fades the + in or out; it keeps its place, so the pages don't move.
+    private func showPagePlus(animated: Bool = true) {
+        guard let add = pageAddButton else { return }
+        let shown = pageHovering || pagePlusTouched || UIAccessibility.isVoiceOverRunning
+        // Hidden, a touch on it goes to the strip and shows it.
+        add.isUserInteractionEnabled = shown
+        add.accessibilityElementsHidden = !shown
+        let alpha: CGFloat = shown ? 1 : 0
+        guard add.alpha != alpha else { return }
+        if animated {
+            UIView.animate(withDuration: 0.15) { add.alpha = alpha }
+        } else {
+            add.alpha = alpha
+        }
+    }
+
     private func openPage(_ id: UUID) {
         guard let r = renderer, !opening, id != r.latestDocument.id else { return }
         openDocument(id)
@@ -1933,6 +2013,9 @@ final class CanvasViewController: UIViewController {
         add.accessibilityLabel = "New page"
         add.addTarget(self, action: #selector(addPageTapped), for: .touchUpInside)
         pageStack.addArrangedSubview(add)
+        pageAddButton = add
+        add.alpha = 0
+        showPagePlus(animated: false)
         let busy = !progressBar.isHidden
         pageStrip.isUserInteractionEnabled = !busy
         if let current = current {
