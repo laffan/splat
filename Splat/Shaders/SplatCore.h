@@ -2281,6 +2281,103 @@ SPL_INLINE PieceCanvas piecePlace(PieceCanvas c, Piece p)
     return o;
 }
 
+// ---------------------------------------------------------------------------
+// Tearing (k_tear): a floating piece torn by hand along the tool's path
+// ---------------------------------------------------------------------------
+
+// Value noise, 0...1.
+SPL_INLINE float tearNoise(float2 p, uint seed)
+{
+    float2 i = floor(p);
+    float2 f = p - i;
+    int ix = int(i.x);
+    int iy = int(i.y);
+    float a = h01(hash2i(ix, iy, seed));
+    float b = h01(hash2i(ix + 1, iy, seed));
+    float c = h01(hash2i(ix, iy + 1, seed));
+    float d = h01(hash2i(ix + 1, iy + 1, seed));
+    float2 u = f * f * (3.0f - 2.0f * f);
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+// Value noise at a few sizes, -1...1.
+SPL_INLINE float tearFbm(float2 p, uint seed, int octaves)
+{
+    float sum = 0.0f;
+    float amp = 0.5f;
+    float total = 0.0f;
+    for (int o = 0; o < octaves; ++o) {
+        sum += amp * tearNoise(p, seed + uint(o));
+        total += amp;
+        amp *= 0.55f;
+        p = p * 2.03f;
+    }
+    return sum / total * 2.0f - 1.0f;
+}
+
+// Loose fibres for a torn edge: thin strands every way, fixed to the
+// paper (so every stretch of a pull agrees where they are), 0...1.
+SPL_INLINE float tearFibres(float2 p)
+{
+    const float cell = 7.0f;
+    float2 c = floor(p / cell);
+    float acc = 0.0f;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            int cx = int(c.x) + dx;
+            int cy = int(c.y) + dy;
+            for (int k = 0; k < 3; ++k) {
+                uint h = hash2i(cx, cy, 61U + uint(k) * 7919U);
+                float2 ctr = (f2(float(cx), float(cy)) + h2(h)) * cell;
+                float ang = h01(hashU(h + 1U)) * 3.14159265f;
+                float2 dir = f2(cos(ang), sin(ang));
+                float halfLen = cell * (0.3f + 0.5f * h01(hashU(h + 2U)));
+                float width = 0.15f + 0.3f * h01(hashU(h + 3U));
+                float2 rel = p - ctr;
+                float t = clamp(dot(rel, dir), -halfLen, halfLen);
+                float d = length(rel - dir * t);
+                float taper = 1.0f - 0.6f * smoothstep(halfLen * 0.4f, halfLen, abs(t));
+                float v = (1.0f - smoothstep(width, width + 0.7f, d)) * taper;
+                acc = max(acc, v);
+            }
+        }
+    }
+    return acc;
+}
+
+// How much of the piece is left at tear point q (tear units) after the
+// stretch of a pull from a to b (xy and the tool's radius): 1 out of
+// reach. Inside the radius the piece is gone. The torn line wanders,
+// wobbles and frays (noise fixed to the paper, so the same place always
+// tears the same way). Fibres pulled out of the paper stand past it in a
+// fringe, longer in places; behind it a band where the paper split in
+// two shows thinner, wide in places and gone in others.
+SPL_INLINE float tearLeft(float2 q, float3 a, float3 b)
+{
+    float2 pa = f2(a.x, a.y);
+    float2 ab = f2(b.x - a.x, b.y - a.y);
+    float l2 = dot(ab, ab);
+    float t = l2 > 1e-6f ? clamp(dot(q - pa, ab) / l2, 0.0f, 1.0f) : 0.0f;
+    float d = length(q - (pa + ab * t));
+    float r = a.z + (b.z - a.z) * t;
+    float fringe = 3.0f + 0.4f * r;
+    if (!(r > 0.0f) || d > r * 1.9f + fringe + 4.0f) return 1.0f;
+    float edge = r * (1.0f + 0.42f * tearFbm(q / 55.0f, 11u, 3)) + 0.22f * r * tearFbm(q / 9.0f, 17u, 3)
+               + 1.0f * tearFbm(q / 2.2f, 23u, 2);
+    float e = d - edge;                  // past the torn line: > 0 kept, < 0 torn away
+    float fibre = tearFibres(q);
+    // The fringe: as long as `fringe` in places, short in others.
+    float reach = fringe * (0.15f + 0.85f * smoothstep(0.3f, 0.75f, tearNoise(q / 6.0f, 43u)));
+    float hairs = fibre * (1.0f - smoothstep(0.0f, reach, max(-e, 0.0f))) * 0.9f;
+    // The torn line itself, roughened by the fibres.
+    float body = smoothstep(-0.4f, 0.9f, e + (fibre - 0.3f) * 1.5f);
+    // The split band behind it: the paper thinner, but where fibres hold.
+    float band = r * 0.45f * max(tearFbm(q / 30.0f, 53u, 3) + 0.3f, 0.0f) + 1.2f;
+    float split = 1.0f - smoothstep(0.0f, band, e);
+    float thin = 1.0f - split * 0.5f * (1.0f - fibre);
+    return clamp(max(body * thin, hairs), 0.0f, 1.0f);
+}
+
 } // namespace splat
 
 #endif // SPLAT_CORE_H

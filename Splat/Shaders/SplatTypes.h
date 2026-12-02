@@ -78,7 +78,7 @@
 #define TEX_PIECE_LEAD  25  // rgb = as TEX_LEAD, a = as TEX_SOLUBLE
 #define TEX_PIECE_MASK  26  // k_liftPiece: r = inside the drawn outline (antialiased)
 #define TEX_PIECE_IMAGE 27  // k_pieceFromImage: the image, sRGB, premultiplied alpha
-#define TEX_PIECE_TEAR  28  // k_placePiece: r = how much of the piece is left after tearing (1: all)
+#define TEX_PIECE_TEAR  28  // k_placePiece, k_tear: r = how much of the piece is left after tearing (1: all)
 
 #define BUF_UNIFORMS    0
 #define BUF_DABS        1
@@ -87,6 +87,7 @@
 #define BUF_TILE_DT     4   // float per canvas tile: seconds advanced this pass, 0 = not simulated
 #define BUF_PIECE       5   // SplatPieceUniforms
 #define BUF_COUNT       6   // k_liftPiece: atomic count of lifted pixels that hold marks
+#define BUF_TEAR        7   // SplatTearUniforms
 
 // Per-tile feedback from the ink passes.
 #define SPLAT_TILE_WET      1   // surface water remains
@@ -229,6 +230,20 @@ typedef struct {
     int   taps;              // k_placePiece: n x n samples per canvas pixel (shrinking)
     int   image;             // 1: only TEX_PIECE_BASE holds anything (a pasted image)
 } SplatPieceUniforms;        // 48 bytes
+
+// ---------------------------------------------------------------------------
+// The tear tool (k_tear): one stretch of a pull from a to b (x, y and the
+// tool's radius, tear units) over piece pixels [rect.x, rect.z) x
+// [rect.y, rect.w). Piece pixel q is at tear point (q + 0.5 + origin) / unit.
+// ---------------------------------------------------------------------------
+typedef struct {
+    simd_float4 a;
+    simd_float4 b;
+    simd_float2 origin;
+    float unit;
+    float pad;
+    simd_int4 rect;
+} SplatTearUniforms;          // 64 bytes
 
 // ---------------------------------------------------------------------------
 // Default tuning. Used by Swift and by the harness; never by Metal code.

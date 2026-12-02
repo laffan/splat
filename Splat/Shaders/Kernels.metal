@@ -1046,6 +1046,24 @@ kernel void k_pieceFromImage(constant SplatPieceUniforms& P        [[buffer(BUF_
     pBase.write(splat::pieceImageBase(image.read(gid)), gid);
 }
 
+// The tear tool: one stretch of a pull taken out of a floating piece's
+// tear, keeping the least of what was left and what it leaves. Over the
+// piece pixels in its reach (T.rect).
+kernel void k_tear(constant SplatTearUniforms& T                    [[buffer(BUF_TEAR)]],
+                   texture2d<float, access::read_write> tear        [[texture(TEX_PIECE_TEAR)]],
+                   uint2 gid [[thread_position_in_grid]])
+{
+    int x = T.rect.x + int(gid.x);
+    int y = T.rect.y + int(gid.y);
+    if (x >= T.rect.z || y >= T.rect.w) return;
+    uint2 c = splat::toU2(splat::i2(x, y));
+    float was = tear.read(c).x;
+    if (was <= 0.0f) return;
+    float2 q = (splat::f2(float(x), float(y)) + 0.5f + T.origin) / T.unit;
+    float left = splat::tearLeft(q, T.a.xyz, T.b.xyz);
+    if (left < was) tear.write(float4(left), c);
+}
+
 // The piece at canvas pixel p: n x n bilinear taps over the pixel when
 // the piece is shrunk (so it does not alias). Zero past its edges.
 static inline splat::Piece samplePiece(float2 cp, constant SplatPieceUniforms& P,
