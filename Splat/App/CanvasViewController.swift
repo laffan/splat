@@ -49,9 +49,6 @@ final class CanvasViewController: UIViewController {
                                                         .sponge: "Sponge"]
     /// The tools, top to bottom in the sidebar.
     private static let toolOrder: [ToolKind] = [.pencil, .ink, .oil, .sponge]
-    private static let toolSymbols: [ToolKind: String] = [
-        .ink: "paintbrush.pointed.fill", .pencil: "pencil", .oil: "paintbrush.fill",
-    ]
     /// The brush palette's buttons, one per tool.
     private var paletteButtons: [ToolKind: UIButton] = [:]
     /// The other end of the current tool, picked with a double tap on the
@@ -96,6 +93,10 @@ final class CanvasViewController: UIViewController {
     private var toolColumn: UIStackView { toolList.stack }
     /// Each sidebar button by its name in the saved order.
     private var sidebarButtons: [String: UIButton] = [:]
+    /// The pictured buttons (the tools and Cut): each one's height, and
+    /// what its picture was last drawn for.
+    private var artHeights: [ObjectIdentifier: NSLayoutConstraint] = [:]
+    private var artDrawn: [ObjectIdentifier: String] = [:]
     /// The selected tool's tray was put away by tapping the tool again.
     private var trayHidden = false
     /// The current paper, for the pencil and ink presets to lie on.
@@ -335,12 +336,11 @@ final class CanvasViewController: UIViewController {
         let m = Self.canvasMargin
         let buttons = row.convert(row.bounds, to: cv)
         let chips = colorPresetScroll.convert(colorPresetScroll.bounds, to: cv)
-        // The icons are centred in their column (4 points in, 72 wide, at
-        // the screen's edge), so twice the column's centre puts the paper as
-        // far from them as the edge is. A fixed figure: where the sidebar
+        // The page starts at the sidebar column's right edge (the tools'
+        // tips stop just short of it). A fixed figure: where the sidebar
         // has slid to changes nothing here.
         let top = max(buttons.maxY + buttons.minY, chips.maxY)
-        let left: CGFloat = 2 * (4 + 72 / 2)
+        let left: CGFloat = Self.sidebarWidth
         r.setDisplayInsets(top: max(top, m), left: max(left, m), bottom: m, right: m, scale: cv.contentScaleFactor)
         r.cornerRadius = currentNotebook != nil ? Float(Self.pageCornerRadius * cv.contentScaleFactor) : 0
     }
@@ -680,27 +680,17 @@ final class CanvasViewController: UIViewController {
         moveButton = moveB
         Self.squareOffCorners(moveB)
         sidebarButtons["move"] = moveB
-        let cutB = makeSidebarIcon("scissors", label: "Cut")
+        let cutB = makeArtButton(label: "Cut")
         cutB.accessibilityHint = "Draw around marks to cut them out, then move, turn or scale them"
         cutB.addAction(UIAction { [weak self] _ in self?.selectCut() }, for: .touchUpInside)
         cutButton = cutB
-        Self.squareOffCorners(cutB)
         sidebarButtons["cut"] = cutB
         // Icons only; the name is the button's accessibility label.
         for kind in Self.toolOrder {
-            var config = UIButton.Configuration.plain()
-            config.image = kind == .sponge ? SidebarIcons.sponge() : UIImage(systemName: Self.toolSymbols[kind] ?? "circle")
-            config.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 22, weight: .regular)
-            config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 2, bottom: 6, trailing: 2)
-            let b = SidebarButton(configuration: config)
-            Self.squareOffCorners(b)
-            b.accessibilityLabel = Self.toolNames[kind]
-            b.largeContentTitle = Self.toolNames[kind]
-            b.showsLargeContentViewer = true
+            // A picture of the tool, at its size, its tip in its colour.
+            let b = makeArtButton(label: Self.toolNames[kind] ?? "Tool")
             b.accessibilityHint = "Tap again to show or hide its settings; hold to put the tools in order."
             b.addAction(UIAction { [weak self] _ in self?.toolButtonTapped(kind) }, for: .touchUpInside)
-            b.widthAnchor.constraint(equalToConstant: Self.toolButtonWidth).isActive = true
-            b.heightAnchor.constraint(equalToConstant: 50).isActive = true
             paletteButtons[kind] = b
             sidebarButtons[Self.sidebarID(kind)] = b
         }
@@ -763,10 +753,9 @@ final class CanvasViewController: UIViewController {
         toolOptions.isLayoutMarginsRelativeArrangement = true
         toolOptions.translatesAutoresizingMaskIntoConstraints = false
         toolTray.backgroundColor = BarView.fill
-        // Joined to the button above it: square at the top, round below.
+        // A rounded box just under the tool's picture.
         toolTray.layer.cornerRadius = Self.toolCorner
         toolTray.layer.cornerCurve = .continuous
-        toolTray.layer.maskedCorners = [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
         toolTray.overrideUserInterfaceStyle = .dark
         toolTray.addSubview(toolOptions)
         NSLayoutConstraint.activate([
@@ -892,9 +881,10 @@ final class CanvasViewController: UIViewController {
 
             toolList.topAnchor.constraint(equalTo: palette.contentView.topAnchor, constant: 8),
             toolList.bottomAnchor.constraint(equalTo: palette.contentView.bottomAnchor, constant: -8),
-            toolList.leadingAnchor.constraint(equalTo: palette.contentView.leadingAnchor, constant: 4),
-            toolList.trailingAnchor.constraint(equalTo: palette.contentView.trailingAnchor, constant: -4),
-            toolList.widthAnchor.constraint(equalToConstant: 72),
+            // From the screen's edge: the pictures run off it.
+            toolList.leadingAnchor.constraint(equalTo: palette.contentView.leadingAnchor),
+            toolList.trailingAnchor.constraint(equalTo: palette.contentView.trailingAnchor),
+            toolList.widthAnchor.constraint(equalToConstant: Self.sidebarWidth),
 
             presetsPanel.widthAnchor.constraint(equalTo: palette.widthAnchor),
             presetStack.topAnchor.constraint(equalTo: presetsPanel.contentView.topAnchor, constant: 4),
@@ -980,6 +970,64 @@ final class CanvasViewController: UIViewController {
 
     /// A tool button's width; the settings tray under it is as wide.
     private static let toolButtonWidth: CGFloat = 56
+    /// The sidebar's column, from the screen's edge (the page starts at
+    /// twice its centre, see updateCanvasInsets).
+    private static let sidebarWidth: CGFloat = 80
+    /// Where a tool's tip sits from the column's right edge: the selected
+    /// tool is pulled out a little further than the rest.
+    private static let tipOut: CGFloat = 5
+    private static let tipIn: CGFloat = 15
+
+    /// A button showing a picture (a tool, the knife), as wide as the
+    /// column; its height follows the picture (see refreshToolArt).
+    private func makeArtButton(label: String) -> UIButton {
+        var config = UIButton.Configuration.plain()
+        config.contentInsets = .zero
+        config.background.backgroundColor = .clear
+        let b = UIButton(configuration: config)
+        b.accessibilityLabel = label
+        b.largeContentTitle = label
+        b.showsLargeContentViewer = true
+        b.widthAnchor.constraint(equalToConstant: Self.sidebarWidth).isActive = true
+        let h = b.heightAnchor.constraint(equalToConstant: 30)
+        h.isActive = true
+        artHeights[ObjectIdentifier(b)] = h
+        return b
+    }
+
+    /// Draws each pictured button for what it shows now: the tool's size
+    /// picture for its size setting, its tip in its colour (not the
+    /// sponge's), turned round while its other end is in use, and pulled
+    /// out when selected. Only the ones that changed are drawn again.
+    private func refreshToolArt() {
+        var items: [(UIButton, String, SIMD3<Float>?, Bool, Bool)] = []
+        for kind in Self.toolOrder {
+            guard let b = paletteButtons[kind], let p = prefs[kind] else { continue }
+            let i = ToolArt.index(kind, slider: sliderValue(forRadius: p.radius, range: p.sizeRange))
+            let on = !moveMode && !cutMode && kind == currentTool
+            let flipped = on && erasing && Self.eraseSymbols[kind] != nil
+            items.append((b, ToolArt.name(kind, index: i), kind == .sponge ? nil : Self.srgb(p.color), flipped, on))
+        }
+        items.append((cutButton, "tool-cut", nil, false, cutMode))
+        for (b, name, color, flipped, on) in items {
+            let c = color.map { "\(Int(($0.x * 63).rounded())),\(Int(($0.y * 63).rounded())),\(Int(($0.z * 63).rounded()))" } ?? "-"
+            let key = "\(name) \(c) \(flipped) \(on)"
+            let id = ObjectIdentifier(b)
+            guard artHeights[id] != nil, artDrawn[id] != key,
+                  let image = ToolArt.strip(name, width: Self.sidebarWidth, tipInset: on ? Self.tipOut : Self.tipIn,
+                                            color: color, flipped: flipped) else { continue }
+            artDrawn[id] = key
+            b.configuration?.image = image.withRenderingMode(.alwaysOriginal)
+            artHeights[id]?.constant = image.size.height
+        }
+    }
+
+    /// UIColor (any colour space) -> sRGB components, 0...1.
+    private static func srgb(_ c: UIColor) -> SIMD3<Float> {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        c.getRed(&r, green: &g, blue: &b, alpha: &a)
+        return SIMD3<Float>(Float(min(max(r, 0), 1)), Float(min(max(g, 0), 1)), Float(min(max(b, 0), 1)))
+    }
     private static let toolCorner: CGFloat = 10
 
     /// Rounds a sidebar button with a mask of its own (SidebarButton), so
@@ -1380,7 +1428,7 @@ final class CanvasViewController: UIViewController {
         guard !moveMode, !cutMode, !trayHidden, !toolList.isEditing,
               let b = paletteButtons[currentTool], let at = toolColumn.arrangedSubviews.firstIndex(of: b) else { return }
         toolColumn.insertArrangedSubview(toolTray, at: at + 1)
-        toolColumn.setCustomSpacing(0, after: b)
+        toolColumn.setCustomSpacing(2, after: b)
     }
 
     /// A piece still floating is placed before the tool changes.
@@ -1527,6 +1575,8 @@ final class CanvasViewController: UIViewController {
                           erase: erasing && Self.eraseSymbols[currentTool] != nil)
         t.keptSeed = currentTool == .sponge ? p.keptSeed : nil
         renderer?.tool = t
+        // The tool's picture follows its size and colour.
+        refreshToolArt()
     }
 
     private func sliderValue(forRadius r: Float, range: ClosedRange<Float>) -> Float {
@@ -1559,26 +1609,25 @@ final class CanvasViewController: UIViewController {
         for (kind, b) in buttons {
             let on = b === moveButton ? moveMode : b === cutButton ? cutMode
                 : (!moveMode && !cutMode && kind == currentTool)
-            var config = b.configuration
-            // The fill is the button's own layer, rounded exactly as the
-            // tray's layer is, so the two corners match.
-            config?.background.backgroundColor = .clear
-            config?.baseForegroundColor = on ? UIColor.white : UIColor.label
-            b.configuration = config
-            b.backgroundColor = on ? UIColor.tintColor : UIColor.clear
             b.accessibilityTraits = on ? [.button, .selected] : .button
-            // The selected brush's bottom corners meet its settings tray.
-            (b as? SidebarButton)?.squareBottom = on && kind != nil && toolTray.superview != nil
-            if let kind {
-                // The selected tool's icon shows which end is in use.
-                let reversed = erasing && kind == currentTool
-                let symbol = reversed ? Self.eraseSymbols[kind] : Self.toolSymbols[kind]
-                if let symbol { config?.image = UIImage(systemName: symbol) }
+            if b === moveButton {
+                // Move has no picture: its icon on a blue fill, rounded by
+                // its mask (SidebarButton).
+                var config = b.configuration
+                config?.background.backgroundColor = .clear
+                config?.baseForegroundColor = on ? UIColor.white : UIColor.label
                 b.configuration = config
+                b.backgroundColor = on ? UIColor.tintColor : UIColor.clear
+            }
+            if let kind {
+                // The selected tool's picture turns round while its other
+                // end is in use (see refreshToolArt).
+                let reversed = erasing && kind == currentTool && Self.eraseSymbols[kind] != nil
                 b.accessibilityLabel = reversed ? Self.eraseNames[kind] : Self.toolNames[kind]
                 b.largeContentTitle = b.accessibilityLabel
             }
         }
+        refreshToolArt()
     }
 
     /// The double tap on the Pencil: switch the current tool between its

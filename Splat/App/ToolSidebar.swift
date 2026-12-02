@@ -997,3 +997,139 @@ final class HueLightnessStrip: UIControl {
         return (h, min(s, 1), l)
     }
 }
+
+/// The tools as pictures (Splat/Assets.xcassets/Tools, cut from the sheets
+/// in art/ by art/extract_tools.py): each brush, the pencil and the sponge
+/// at several sizes, smallest first, and the craft knife for Cut. The
+/// pencil's lead and the brushes' bristles take the tool's colour, through
+/// a grey mask of that part (`-tip`), shaded by the picture's own light.
+enum ToolArt {
+    /// How many sizes each tool's sheet has.
+    static let sizes: [ToolKind: Int] = [.pencil: 5, .ink: 11, .oil: 9, .sponge: 5]
+
+    /// The size picture for a position along the size slider (0...1).
+    static func index(_ kind: ToolKind, slider: Float) -> Int {
+        let n = sizes[kind] ?? 1
+        return min(max(Int((slider * Float(n - 1)).rounded()), 0), n - 1)
+    }
+
+    static func name(_ kind: ToolKind, index: Int) -> String {
+        let word: String
+        switch kind {
+        case .pencil: word = "pencil"
+        case .ink: word = "ink"
+        case .oil: word = "oil"
+        case .sponge: word = "sponge"
+        }
+        return "tool-\(word)-\(index)"
+    }
+
+    /// The picture laid in a strip `width` points wide: the tool lies along
+    /// it, its tip `tipInset` points from the right edge, the rest running
+    /// off the left edge (the screen's). `color` (sRGB, 0...1) paints the
+    /// tip; `flipped` turns it round, the other end out (the eraser).
+    static func strip(_ name: String, width: CGFloat, tipInset: CGFloat, color: SIMD3<Float>?,
+                      flipped: Bool) -> UIImage? {
+        guard let base = UIImage(named: name) else { return nil }
+        let size = base.size
+        var art = base.cgImage
+        if let color = color, let tinted = tinted(name, color: color) { art = tinted }
+        guard let cg = art else { return nil }
+        let pad: CGFloat = 2
+        let out = CGSize(width: width, height: ceil(size.height) + pad * 2)
+        let format = UIGraphicsImageRendererFormat.preferred()
+        format.opaque = false
+        return UIGraphicsImageRenderer(size: out, format: format).image { ctx in
+            let g = ctx.cgContext
+            let rect = CGRect(x: width - tipInset - size.width, y: pad, width: size.width, height: size.height)
+            g.saveGState()
+            // Core Graphics draws images bottom up; this context runs top
+            // down. Flipped, the picture also turns end for end about its
+            // own rect (the tip stays where the tip was).
+            g.translateBy(x: flipped ? 2 * rect.midX : 0, y: out.height)
+            g.scaleBy(x: flipped ? -1 : 1, y: -1)
+            g.draw(cg, in: CGRect(x: rect.minX, y: out.height - rect.maxY, width: rect.width, height: rect.height))
+            g.restoreGState()
+        }
+    }
+
+    // MARK: Tinting
+
+    private struct Pixels {
+        var rgba: [UInt8]          // premultiplied, sRGB
+        var tip: [UInt8]           // 0...255, the part that takes the colour
+        var width: Int, height: Int
+        var reference: Float       // the tip's mean luminance
+    }
+    private static var pixelCache: [String: Pixels] = [:]
+    private static var tintCache: [String: CGImage] = [:]
+
+    private static func pixels(_ name: String) -> Pixels? {
+        if let p = pixelCache[name] { return p }
+        guard let base = UIImage(named: name)?.cgImage, let mask = UIImage(named: name + "-tip")?.cgImage else { return nil }
+        let w = base.width, h = base.height
+        var rgba = [UInt8](repeating: 0, count: w * h * 4)
+        var tip = [UInt8](repeating: 0, count: w * h)
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let drew = rgba.withUnsafeMutableBytes { buf -> Bool in
+            guard let c = CGContext(data: buf.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                    space: srgb, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+            c.draw(base, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        let drewMask = tip.withUnsafeMutableBytes { buf -> Bool in
+            guard let c = CGContext(data: buf.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+                                    space: CGColorSpaceCreateDeviceGray(),
+                                    bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+            c.interpolationQuality = .high
+            c.draw(mask, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        guard drew, drewMask else { return nil }
+        var sum: Float = 0, weight: Float = 0
+        for i in 0..<(w * h) where tip[i] > 0 && rgba[i * 4 + 3] > 0 {
+            let a = Float(rgba[i * 4 + 3])
+            let l = luma(Float(rgba[i * 4]) / a, Float(rgba[i * 4 + 1]) / a, Float(rgba[i * 4 + 2]) / a)
+            let m = Float(tip[i]) / 255
+            sum += l * m
+            weight += m
+        }
+        let p = Pixels(rgba: rgba, tip: tip, width: w, height: h, reference: weight > 0 ? max(sum / weight, 0.05) : 0.5)
+        pixelCache[name] = p
+        return p
+    }
+
+    private static func luma(_ r: Float, _ g: Float, _ b: Float) -> Float {
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    /// The picture with its tip in `color`: the colour darkened where the
+    /// picture is darker than the tip's mean (shadows, the gaps between
+    /// hairs) and lifted toward white where it is lighter (highlights).
+    private static func tinted(_ name: String, color: SIMD3<Float>) -> CGImage? {
+        let q = (color * 63).rounded(.toNearestOrAwayFromZero)
+        let key = "\(name) \(Int(q.x)) \(Int(q.y)) \(Int(q.z))"
+        if let hit = tintCache[key] { return hit }
+        guard var p = pixels(name) else { return nil }
+        let c = q / 63
+        for i in 0..<(p.width * p.height) where p.tip[i] > 0 {
+            let ai = p.rgba[i * 4 + 3]
+            guard ai > 0 else { continue }
+            let a = Float(ai) / 255
+            let r = Float(p.rgba[i * 4]) / 255 / a, g = Float(p.rgba[i * 4 + 1]) / 255 / a, b = Float(p.rgba[i * 4 + 2]) / 255 / a
+            let s = min(max(luma(r, g, b) / p.reference, 0), 1.6)
+            let shade = c * min(s, 1)
+            let lift = min(max((s - 1) / 0.6, 0), 1) * 0.55
+            let paint = shade + (SIMD3<Float>(repeating: 1) - shade) * lift
+            let m = Float(p.tip[i]) / 255
+            let out = SIMD3<Float>(r, g, b) * (1 - m) + paint * m
+            p.rgba[i * 4] = UInt8(min(max(out.x * a, 0), 1) * 255 + 0.5)
+            p.rgba[i * 4 + 1] = UInt8(min(max(out.y * a, 0), 1) * 255 + 0.5)
+            p.rgba[i * 4 + 2] = UInt8(min(max(out.z * a, 0), 1) * 255 + 0.5)
+        }
+        guard let image = SidebarIcons.cgImage(p.rgba, width: p.width, height: p.height, alpha: true) else { return nil }
+        if tintCache.count > 64 { tintCache.removeAll() }
+        tintCache[key] = image
+        return image
+    }
+}
