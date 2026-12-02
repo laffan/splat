@@ -577,11 +577,11 @@ final class CanvasViewController: UIViewController {
         tray.isHidden = false
         let reserve: CGFloat = pageStrip.isHidden ? 0 : min(180, avail * 0.3)
         let usable = avail - reserve
-        // Half the width it once took (at least room for Clean and
-        // Collect), as tall as it was then.
+        // Square: half the space's width, from room for Clean and Collect
+        // (200 points) to 280.
         let full = min(max(usable, 200), 700, avail)
-        let width = min(max(full / 2, 200), avail).rounded(.down)
-        let height = min(max(full / 2, 150), 280).rounded()
+        let width = min(max(full / 2, 200), 280, avail).rounded(.down)
+        let height = width
         let x = max(lo, min(lo + reserve + max(usable - width, 0) / 2, hi - width)).rounded()
         tray.place(x: x, y: bar.minY, width: width, height: height, barHeight: bar.height,
                    maxHeight: view.bounds.height * 0.45)

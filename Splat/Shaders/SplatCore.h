@@ -2389,8 +2389,8 @@ SPL_INLINE float tearLeft(float2 q, float3 a, float3 b)
 SPL_INLINE float roundedBoxDistance(float2 p, float4 box, float r)
 {
     float2 c = (box.xy + box.zw) * 0.5f;
-    float2 half = (box.zw - box.xy) * 0.5f;
-    float2 q = abs(p - c) - half + r;
+    float2 extent = (box.zw - box.xy) * 0.5f;
+    float2 q = abs(p - c) - extent + r;
     return length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f) - r;
 }
 

@@ -33,6 +33,11 @@ check:
 	$(CXX) -std=c++17 -fsyntax-only -x c++ -D__METAL_VERSION__=300 -flax-vector-conversions=none \
 	    -Wall -Wno-unknown-attributes -Wno-unused-function -Imock_metal -I$(SHADERS) $(SHADERS)/Kernels.metal
 	@echo "Kernels.metal: mock compile OK"
+	@# Metal's own type names can't name a variable (C++ allows it, so the
+	@# mock compile misses it).
+	@! grep -nE '\b(float|int|uint|bool)[234]?[[:space:]]+(half|half[234]|bool[234]|char[234]?|uchar[234]?|short[234]?|ushort[234]?)[[:space:]]*[=;,)]' \
+	    $(SHADERS)/*.h $(SHADERS)/*.metal || (echo "a Metal type name used as a variable"; false)
+	@echo "Metal names: OK"
 
 $(BUILD)/media_test: media_test.cpp engine.cpp engine.h $(SHADERS)/SplatCore.h $(SHADERS)/SplatCompat.h $(SHADERS)/SplatTypes.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) media_test.cpp engine.cpp -o $@
