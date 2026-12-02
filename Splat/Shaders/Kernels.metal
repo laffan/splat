@@ -1077,13 +1077,27 @@ fragment float4 f_display(DisplayVertexOut in                     [[stage_in]],
     // footprint instead of skipping canvas pixels (which would alias).
     float footprint = 1.0f / max(D.scale, 1e-3f);
     int n = clamp(int(ceil(footprint - 0.01f)), 1, 4);
-    if (D.moving < 0.5f) return displayTap(image, cp, D.canvasSize, footprint, n);
-    // Dragging with the move tool: the marks (composited on white, alpha =
-    // paint hiding the paper) slide over the paper, which stays put.
-    // Transparent media multiply; opaque paint covers.
-    float4 under = displayTap(paperOnly, cp, D.canvasSize, footprint, n);
-    float2 q = cp - D.shift;
-    if (q.x < 0.0f || q.y < 0.0f || q.x >= D.canvasSize.x || q.y >= D.canvasSize.y) return under;
-    float4 m = displayTap(marks, q, D.canvasSize, footprint, n);
-    return splat::f4(splat::lerp(under.xyz * m.xyz, m.xyz, saturate(m.w)), 1.0f);
+    float4 c;
+    if (D.moving < 0.5f) {
+        c = displayTap(image, cp, D.canvasSize, footprint, n);
+    } else {
+        // Dragging with the move tool: the marks (composited on white, alpha =
+        // paint hiding the paper) slide over the paper, which stays put.
+        // Transparent media multiply; opaque paint covers.
+        c = displayTap(paperOnly, cp, D.canvasSize, footprint, n);
+        float2 q = cp - D.shift;
+        if (q.x >= 0.0f && q.y >= 0.0f && q.x < D.canvasSize.x && q.y < D.canvasSize.y) {
+            float4 m = displayTap(marks, q, D.canvasSize, footprint, n);
+            c = splat::f4(splat::lerp(c.xyz * m.xyz, m.xyz, saturate(m.w)), 1.0f);
+        }
+    }
+    if (D.fold > 0.5f) {
+        // A notebook page's fold: a faint gray line down the middle, about
+        // 1.5 drawable pixels wide with soft edges. Shown only, never
+        // drawn into the canvas or an export.
+        float dx = abs(in.position.x - (D.offset.x + 0.5f * D.canvasSize.x * D.scale));
+        float a = 0.3f * saturate(1.25f - dx);
+        c = splat::f4(mix(c.xyz, float3(0.5f), a), c.w);
+    }
+    return c;
 }

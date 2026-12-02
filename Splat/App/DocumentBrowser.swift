@@ -1,8 +1,9 @@
 // DocumentBrowser.swift
 //
-// The drawings as a grid of thumbnails: what the app opens to, and what
-// Documents returns to. Tap a drawing to open it; hold one for Export,
-// Rename and Delete. New starts a blank drawing.
+// Notebooks and scraps as a grid of thumbnails: what the app opens to, and
+// what Drawings returns to. Tap one to open it (a notebook at the page last
+// open); hold a scrap for Export, Rename and Delete, a notebook for Rename
+// and Delete. New starts a notebook or a scrap.
 
 import UIKit
 
@@ -10,10 +11,14 @@ final class DocumentBrowserViewController: UIViewController, UICollectionViewDat
 
     private let library: DocumentLibrary
     private let currentID: () -> UUID?
+    /// Opens a scrap.
     var onOpen: ((UUID) -> Void)?
-    var onNew: (() -> Void)?
+    var onOpenNotebook: ((UUID) -> Void)?
+    /// New: true for a notebook, false for a scrap.
+    var onNew: ((Bool) -> Void)?
     var onRename: ((UUID, String) -> Void)?
     var onDelete: ((UUID) -> Void)?
+    var onDeleteNotebook: ((UUID) -> Void)?
     /// Export a drawing: JPEG with the paper, or a transparent PNG. The
     /// view is where the share sheet points.
     var onExport: ((UUID, Bool, UIView) -> Void)?
@@ -58,8 +63,15 @@ final class DocumentBrowserViewController: UIViewController, UICollectionViewDat
         newConfig.cornerStyle = .capsule
         newConfig.baseBackgroundColor = UIColor(white: 0.3, alpha: 1)
         newConfig.baseForegroundColor = .white
-        let newButton = UIButton(configuration: newConfig, primaryAction: UIAction { [weak self] _ in self?.onNew?() })
-        newButton.accessibilityLabel = "New drawing"
+        let newButton = UIButton(configuration: newConfig)
+        newButton.menu = UIMenu(children: [
+            UIAction(title: "New Notebook", subtitle: "Pages of one size",
+                     image: UIImage(systemName: "book.closed")) { [weak self] _ in self?.onNew?(true) },
+            UIAction(title: "New Scrap", subtitle: "One drawing, any size",
+                     image: UIImage(systemName: "doc")) { [weak self] _ in self?.onNew?(false) },
+        ])
+        newButton.showsMenuAsPrimaryAction = true
+        newButton.accessibilityLabel = "New notebook or scrap"
 
         busyLabel.font = .systemFont(ofSize: 15)
         busyLabel.textColor = UIColor(white: 0.75, alpha: 1)
@@ -84,7 +96,7 @@ final class DocumentBrowserViewController: UIViewController, UICollectionViewDat
         collection.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(collection)
 
-        emptyLabel.text = "No drawings yet. New starts one."
+        emptyLabel.text = "Nothing here yet. New starts a notebook or a scrap."
         emptyLabel.textColor = UIColor(white: 0.6, alpha: 1)
         emptyLabel.font = .systemFont(ofSize: 17)
         emptyLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -127,7 +139,7 @@ final class DocumentBrowserViewController: UIViewController, UICollectionViewDat
     func refresh() {
         guard isViewLoaded else { return }
         collection.reloadData()
-        emptyLabel.isHidden = !library.entries.isEmpty
+        emptyLabel.isHidden = !library.items.isEmpty
     }
 
     /// A line beside New while a drawing is being prepared (nil hides it).
@@ -140,28 +152,55 @@ final class DocumentBrowserViewController: UIViewController, UICollectionViewDat
     // MARK: Grid
 
     func collectionView(_ collectionView: UICollectionView, numberOfItemsInSection section: Int) -> Int {
-        library.entries.count
+        library.items.count
     }
 
     func collectionView(_ collectionView: UICollectionView, cellForItemAt indexPath: IndexPath) -> UICollectionViewCell {
         let cell = collectionView.dequeueReusableCell(withReuseIdentifier: DrawingCell.id, for: indexPath) as! DrawingCell
-        let e = library.entries[indexPath.item]
-        cell.show(name: e.name,
-                  detail: "\(e.width) × \(e.height) · \(Self.dateFormat.string(from: e.modified))",
-                  image: library.thumbnail(e.id), current: e.id == currentID())
+        let current = currentID()
+        switch library.items[indexPath.item] {
+        case .notebook(let n):
+            let c = n.canvasSize
+            let pages = n.pages.count == 1 ? "1 page" : "\(n.pages.count) pages"
+            cell.show(name: n.name,
+                      detail: "\(pages) · \(c.width) × \(c.height) · \(Self.dateFormat.string(from: n.modified))",
+                      image: n.openPage.flatMap { library.thumbnail($0) },
+                      current: current.map { n.pages.contains($0) } ?? false, notebook: true)
+        case .scrap(let e):
+            cell.show(name: e.name,
+                      detail: "\(e.width) × \(e.height) · \(Self.dateFormat.string(from: e.modified))",
+                      image: library.thumbnail(e.id), current: e.id == current, notebook: false)
+        }
         return cell
     }
 
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
         collectionView.deselectItem(at: indexPath, animated: false)
-        onOpen?(library.entries[indexPath.item].id)
+        guard indexPath.item < library.items.count else { return }
+        switch library.items[indexPath.item] {
+        case .notebook(let n): onOpenNotebook?(n.id)
+        case .scrap(let e): onOpen?(e.id)
+        }
     }
 
     func collectionView(_ collectionView: UICollectionView, contextMenuConfigurationForItemsAt indexPaths: [IndexPath],
                         point: CGPoint) -> UIContextMenuConfiguration? {
         guard let indexPath = indexPaths.first, indexPaths.count == 1,
-              indexPath.item < library.entries.count else { return nil }
-        let e = library.entries[indexPath.item]
+              indexPath.item < library.items.count else { return nil }
+        let e: DocumentLibrary.Entry
+        switch library.items[indexPath.item] {
+        case .notebook(let n):
+            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+                UIMenu(children: [
+                    UIAction(title: "Rename", image: UIImage(systemName: "pencil")) { _ in self?.askRenameNotebook(n) },
+                    UIAction(title: "Delete", image: UIImage(systemName: "trash"), attributes: .destructive) { _ in
+                        self?.confirmDeleteNotebook(n)
+                    },
+                ])
+            }
+        case .scrap(let scrap):
+            e = scrap
+        }
         return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
             let source: () -> UIView = {
                 (self?.collection.cellForItem(at: indexPath) as UIView?) ?? self?.view ?? UIView()
@@ -191,6 +230,31 @@ final class DocumentBrowserViewController: UIViewController, UICollectionViewDat
         present(alert, animated: true)
     }
 
+    private func confirmDeleteNotebook(_ n: DocumentLibrary.Notebook) {
+        let pages = n.pages.count == 1 ? "its page" : "all \(n.pages.count) of its pages"
+        let alert = UIAlertController(title: "Delete \(n.name)?", message: "The notebook and \(pages) are removed.",
+                                      preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Delete", style: .destructive) { [weak self] _ in
+            self?.onDeleteNotebook?(n.id)
+            self?.refresh()
+        })
+        present(alert, animated: true)
+    }
+
+    private func askRenameNotebook(_ n: DocumentLibrary.Notebook) {
+        let alert = UIAlertController(title: "Rename", message: nil, preferredStyle: .alert)
+        alert.addTextField { f in f.text = n.name; f.clearButtonMode = .whileEditing }
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Rename", style: .default) { [weak self, weak alert] _ in
+            let name = alert?.textFields?.first?.text?.trimmingCharacters(in: .whitespaces) ?? ""
+            guard !name.isEmpty else { return }
+            self?.library.renameNotebook(n.id, to: name)
+            self?.refresh()
+        })
+        present(alert, animated: true)
+    }
+
     private func askRename(_ e: DocumentLibrary.Entry) {
         let alert = UIAlertController(title: "Rename", message: nil, preferredStyle: .alert)
         alert.addTextField { f in f.text = e.name; f.clearButtonMode = .whileEditing }
@@ -206,7 +270,8 @@ final class DocumentBrowserViewController: UIViewController, UICollectionViewDat
     }
 }
 
-/// One drawing: its thumbnail on a card, its name and size under it.
+/// One notebook or scrap: its thumbnail on a card (a notebook's with a
+/// spine down the left and a book mark), its name and size under it.
 private final class DrawingCell: UICollectionViewCell {
     static let id = "drawing"
 
@@ -214,6 +279,8 @@ private final class DrawingCell: UICollectionViewCell {
     private let imageView = UIImageView()
     private let nameLabel = UILabel()
     private let detailLabel = UILabel()
+    private let spine = UIView()
+    private let badge = UIImageView(image: UIImage(systemName: "book.closed.fill"))
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -226,9 +293,16 @@ private final class DrawingCell: UICollectionViewCell {
         nameLabel.textColor = .white
         detailLabel.font = .systemFont(ofSize: 13)
         detailLabel.textColor = UIColor(white: 0.65, alpha: 1)
-        for v in [card, imageView, nameLabel, detailLabel] { v.translatesAutoresizingMaskIntoConstraints = false }
+        spine.backgroundColor = UIColor(white: 0.32, alpha: 1)
+        badge.tintColor = UIColor(white: 0.8, alpha: 1)
+        badge.contentMode = .scaleAspectFit
+        for v in [card, imageView, nameLabel, detailLabel, spine, badge] as [UIView] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+        }
         contentView.addSubview(card)
         card.addSubview(imageView)
+        card.addSubview(spine)
+        card.addSubview(badge)
         contentView.addSubview(nameLabel)
         contentView.addSubview(detailLabel)
         NSLayoutConstraint.activate([
@@ -238,8 +312,16 @@ private final class DrawingCell: UICollectionViewCell {
             card.heightAnchor.constraint(equalTo: card.widthAnchor, multiplier: 0.75),
             imageView.topAnchor.constraint(equalTo: card.topAnchor, constant: 6),
             imageView.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -6),
-            imageView.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 6),
-            imageView.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -6),
+            imageView.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 12),
+            spine.topAnchor.constraint(equalTo: card.topAnchor),
+            spine.bottomAnchor.constraint(equalTo: card.bottomAnchor),
+            spine.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+            spine.widthAnchor.constraint(equalToConstant: 6),
+            badge.topAnchor.constraint(equalTo: card.topAnchor, constant: 8),
+            badge.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -8),
+            badge.widthAnchor.constraint(equalToConstant: 18),
+            badge.heightAnchor.constraint(equalToConstant: 18),
+            imageView.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -12),
             nameLabel.topAnchor.constraint(equalTo: card.bottomAnchor, constant: 8),
             nameLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 2),
             nameLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -2),
@@ -251,14 +333,16 @@ private final class DrawingCell: UICollectionViewCell {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
-    func show(name: String, detail: String, image: UIImage?, current: Bool) {
+    func show(name: String, detail: String, image: UIImage?, current: Bool, notebook: Bool) {
         nameLabel.text = name
-        detailLabel.text = detail
+        detailLabel.text = (notebook ? "Notebook · " : "Scrap · ") + detail
+        spine.isHidden = !notebook
+        badge.isHidden = !notebook
         imageView.image = image ?? UIImage(systemName: "scribble")
         imageView.contentMode = image == nil ? .center : .scaleAspectFit
         card.layer.borderWidth = current ? 2 : 0
         card.layer.borderColor = UIColor(white: 0.85, alpha: 1).cgColor
-        accessibilityLabel = name
+        accessibilityLabel = (notebook ? "Notebook " : "Scrap ") + name
     }
 
     override var isHighlighted: Bool {

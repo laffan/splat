@@ -313,6 +313,9 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var edits: [Edit] = [.surface(.flat), .clear]
     private var needsFullComposite = true
     private var needsPresent = true
+    /// Draws a notebook page's fold, a faint line down the middle of the
+    /// view (never into the canvas). Main thread.
+    var showsFold = false { didSet { if showsFold != oldValue { needsPresent = true } } }
     private var drawableSize = CGSize.zero
 
     // MARK: Undo
@@ -651,10 +654,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         edits.append(.snapshot(completion: completion))
     }
 
-    /// A new, empty document of the screen's size at `scale` canvas pixels
-    /// per reference pixel.
-    func newDocument(scale: Float, name: String) -> StrokeDocument {
-        let size = baseSize.x > 0 ? baseSize : document.size
+    /// A new, empty document of `size` reference pixels (the screen's size
+    /// when nil) at `scale` canvas pixels per reference pixel.
+    func newDocument(scale: Float, name: String, size: SIMD2<Float>? = nil) -> StrokeDocument {
+        let size = size ?? (baseSize.x > 0 ? baseSize : document.size)
         let doc = StrokeDocument(name: name, size: size, scale: scale, surface: surface.rawValue)
         doc.dryTime = document.currentDryTime
         load(doc)
@@ -1211,7 +1214,8 @@ final class Renderer: NSObject, MTKViewDelegate {
                 var du = SplatDisplayUniforms(canvasSize: SIMD2<Float>(Float(canvasWidth), Float(canvasHeight)),
                                               offset: m.offset, scale: m.scale,
                                               moving: preview == nil ? 0 : 1,
-                                              shift: preview?.0 ?? SIMD2<Float>(0, 0))
+                                              shift: preview?.0 ?? SIMD2<Float>(0, 0),
+                                              fold: showsFold ? 1 : 0)
                 re.setRenderPipelineState(pipe)
                 re.setFragmentBytes(&du, length: MemoryLayout<SplatDisplayUniforms>.stride, index: 0)
                 re.setFragmentTexture(display, index: 0)
@@ -1734,7 +1738,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         // Exactly the canvas: pixel centres map inside it at this scale.
         var du = SplatDisplayUniforms(canvasSize: SIMD2<Float>(Float(w), Float(h)), offset: SIMD2<Float>(0, 0),
-                                      scale: Float(tw) / Float(w), moving: 0, shift: SIMD2<Float>(0, 0))
+                                      scale: Float(tw) / Float(w), moving: 0, shift: SIMD2<Float>(0, 0), fold: 0)
         re.setRenderPipelineState(pipe)
         re.setFragmentBytes(&du, length: MemoryLayout<SplatDisplayUniforms>.stride, index: 0)
         re.setFragmentTexture(display, index: 0)

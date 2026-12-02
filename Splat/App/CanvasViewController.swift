@@ -96,6 +96,11 @@ final class CanvasViewController: UIViewController {
     private var replayButton = UIButton()
     private var docsButton = UIButton()
     private var replayCropOverlay: ReplayCropOverlayView?
+    // A notebook's pages, in the top bar while one of them is open: a
+    // thumbnail per page and a + for a new one.
+    private let pageStrip = UIScrollView()
+    private let pageStack = UIStackView()
+    private var pageThumbs: [UUID: UIImage] = [:]
     // Saved drawings. Each is saved a moment after it changes; `savedAt`
     // is the edit time last written for each.
     private let library = DocumentLibrary()
@@ -292,10 +297,42 @@ final class CanvasViewController: UIViewController {
         rightGroup.spacing = 8
         rightGroup.alignment = .center
 
-        // One row: the left group and the right group (Undo, Clear and Move
-        // are in the left sidebar).
+        // One row: the left group, a notebook's pages and the right group
+        // (Undo, Clear and Move are in the left sidebar).
         let topRow = UIView(frame: .zero)
         var rowConstraints: [NSLayoutConstraint] = []
+        // Between them, a notebook's pages: centred while they fit, scrolled
+        // when they don't.
+        pageStack.axis = .horizontal
+        pageStack.spacing = 6
+        pageStack.alignment = .center
+        pageStrip.showsHorizontalScrollIndicator = false
+        pageStrip.alwaysBounceHorizontal = false
+        pageStrip.isHidden = true
+        let pageContent = UIView()
+        for v in [pageStrip, pageContent, pageStack] as [UIView] { v.translatesAutoresizingMaskIntoConstraints = false }
+        topRow.addSubview(pageStrip)
+        pageStrip.addSubview(pageContent)
+        pageContent.addSubview(pageStack)
+        let snugPages = pageContent.widthAnchor.constraint(equalTo: pageStack.widthAnchor)
+        snugPages.priority = .defaultHigh
+        rowConstraints += [
+            pageStrip.centerYAnchor.constraint(equalTo: topRow.centerYAnchor),
+            pageStrip.heightAnchor.constraint(equalToConstant: Self.pageThumbHeight + 4),
+            pageStrip.topAnchor.constraint(greaterThanOrEqualTo: topRow.topAnchor),
+            pageStrip.leadingAnchor.constraint(equalTo: leftGroup.trailingAnchor, constant: 16),
+            pageStrip.trailingAnchor.constraint(equalTo: rightGroup.leadingAnchor, constant: -16),
+            pageContent.topAnchor.constraint(equalTo: pageStrip.contentLayoutGuide.topAnchor),
+            pageContent.bottomAnchor.constraint(equalTo: pageStrip.contentLayoutGuide.bottomAnchor),
+            pageContent.leadingAnchor.constraint(equalTo: pageStrip.contentLayoutGuide.leadingAnchor),
+            pageContent.trailingAnchor.constraint(equalTo: pageStrip.contentLayoutGuide.trailingAnchor),
+            pageContent.heightAnchor.constraint(equalTo: pageStrip.frameLayoutGuide.heightAnchor),
+            pageContent.widthAnchor.constraint(greaterThanOrEqualTo: pageStrip.frameLayoutGuide.widthAnchor),
+            snugPages,
+            pageStack.centerXAnchor.constraint(equalTo: pageContent.centerXAnchor),
+            pageStack.leadingAnchor.constraint(greaterThanOrEqualTo: pageContent.leadingAnchor),
+            pageStack.centerYAnchor.constraint(equalTo: pageContent.centerYAnchor),
+        ]
         for v in [leftGroup, rightGroup] as [UIView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             topRow.addSubview(v)
@@ -309,7 +346,7 @@ final class CanvasViewController: UIViewController {
         snug.priority = UILayoutPriority(1)
         rowConstraints += [
             leftGroup.leadingAnchor.constraint(equalTo: topRow.leadingAnchor),
-            rightGroup.leadingAnchor.constraint(greaterThanOrEqualTo: leftGroup.trailingAnchor, constant: 24),
+            rightGroup.leadingAnchor.constraint(greaterThanOrEqualTo: leftGroup.trailingAnchor, constant: 32),
             rightGroup.trailingAnchor.constraint(equalTo: topRow.trailingAnchor),
             snug,
         ]
@@ -1084,8 +1121,11 @@ final class CanvasViewController: UIViewController {
         guard let r = renderer else { return }
         let doc = r.document
         let size = doc.canvasSize
-        canvasLabel.text = "Now \(size.width) × \(size.height) px. A scale starts a new, blank canvas."
-        let base = r.baseSize.x > 0 ? r.baseSize : doc.size
+        let page = currentNotebook != nil
+        canvasLabel.text = page
+            ? "Now \(size.width) × \(size.height) px. Every page of a notebook keeps its size."
+            : "Now \(size.width) × \(size.height) px. A scale starts a new, blank canvas."
+        let base = doc.size
         for (i, s) in Self.scales.enumerated() {
             let c = StrokeDocument.canvasSize(size: base, scale: s)
             scaleControl.setEnabled(canvasFits(width: c.width, height: c.height), forSegmentAt: i)
@@ -1095,6 +1135,9 @@ final class CanvasViewController: UIViewController {
         } else {
             scaleControl.selectedSegmentIndex = UISegmentedControl.noSegment
         }
+        let busy = !progressBar.isHidden
+        scaleControl.isEnabled = !busy && !page
+        replayButton.isEnabled = !busy && !page && replayCropOverlay == nil
         browser?.refresh()
     }
 
@@ -1104,6 +1147,8 @@ final class CanvasViewController: UIViewController {
         toneControl.selectedSegmentIndex = currentSurface.dark ? 1 : 0
         updateCanvasControls()
         updateDryTimeControl()
+        renderer?.showsFold = currentNotebook != nil
+        refreshPageStrip()
     }
 
     /// Redraw progress from the renderer. While a drawing opens, reading
@@ -1129,6 +1174,8 @@ final class CanvasViewController: UIViewController {
         progressLabel.text = p.map { String(format: "\(verb) %.0f%%", $0 * 100) }
         progressBar.isHidden = !busy
         if let p = p { progressBar.setProgress(Float(p), animated: false) }
+        pageStrip.isUserInteractionEnabled = !busy
+        applyPageLimits()
     }
 
     /// A document that takes the current one's place (a new scale or a
@@ -1159,10 +1206,9 @@ final class CanvasViewController: UIViewController {
                 return r.document.id
             }
             b.onOpen = { [weak self] id in self?.browserOpen(id) }
-            b.onNew = { [weak self] in
-                self?.hideBrowser()
-                self?.newDocument()
-            }
+            b.onOpenNotebook = { [weak self] id in self?.openNotebook(id) }
+            b.onNew = { [weak self] notebook in self?.askNew(notebook: notebook) }
+            b.onDeleteNotebook = { [weak self] id in self?.deleteNotebook(id) }
             b.onRename = { [weak self] id, name in
                 if let doc = self?.renderer?.document, doc.id == id { doc.name = name }
             }
@@ -1206,11 +1252,43 @@ final class CanvasViewController: UIViewController {
         savedAt[id] = nil
         canvasSavedAt[id] = nil
         canvasSavedWet.remove(id)
+        pageThumbs[id] = nil
         if id == r.document.id && !opening {
-            _ = r.newDocument(scale: r.document.scale, name: library.nextName())
+            _ = r.newDocument(scale: 1, name: library.nextName())
             afterLoad()
         }
         browser?.refresh()
+    }
+
+    /// Deletes a notebook and its pages; an open page gives way to a blank
+    /// canvas.
+    private func deleteNotebook(_ id: UUID) {
+        guard let r = renderer, let n = library.notebook(id) else { return }
+        let wasOpen = n.pages.contains(r.document.id)
+        library.deleteNotebook(id)
+        for page in n.pages {
+            savedAt[page] = nil
+            canvasSavedAt[page] = nil
+            canvasSavedWet.remove(page)
+            pageThumbs[page] = nil
+        }
+        if wasOpen && !opening {
+            _ = r.newDocument(scale: 1, name: library.nextName())
+            afterLoad()
+        }
+        browser?.refresh()
+    }
+
+    /// Opens a notebook at the page it was last open at.
+    private func openNotebook(_ id: UUID) {
+        guard renderer != nil, !opening, let n = library.notebook(id) else { return }
+        if let page = n.openPage {
+            browserOpen(page)
+        } else {
+            // Its pages are gone: start it again with a blank one.
+            hideBrowser()
+            addPage(to: n)
+        }
     }
 
     /// Exports a drawing from the grid: the open one directly, any other
@@ -1277,6 +1355,7 @@ final class CanvasViewController: UIViewController {
             // The canvas as it was left when it is of these strokes;
             // otherwise the strokes are redrawn.
             r.open(doc, snapshot: canvas)
+            self.library.setCurrentPage(doc.id)
             self.afterLoad()
             // An empty drawing has nothing to redraw (no progress follows).
             if doc.isEmpty {
@@ -1287,14 +1366,180 @@ final class CanvasViewController: UIViewController {
         })
     }
 
-    /// A new, empty drawing at the current canvas scale; it is in the list
-    /// from the start.
-    private func newDocument() {
-        guard let r = renderer else { return }
+    // MARK: - Notebooks and scraps
+
+    private static let pageThumbHeight: CGFloat = 36
+
+    /// The notebook the open drawing is a page of (nil for a scrap).
+    private var currentNotebook: DocumentLibrary.Notebook? {
+        renderer.flatMap { library.notebook(ofPage: $0.document.id) }
+    }
+
+    /// New Notebook or New Scrap: a name and a size in pixels, the screen's
+    /// by default.
+    private func askNew(notebook: Bool) {
+        guard let r = renderer, !opening else { return }
+        let base = r.baseSize.x > 0 ? r.baseSize : r.document.size
+        let alert = UIAlertController(title: notebook ? "New Notebook" : "New Scrap",
+                                      message: notebook ? "Every page is this many pixels." : "Its size in pixels.",
+                                      preferredStyle: .alert)
+        alert.addTextField { f in
+            f.text = self.library.nextName(notebook ? "Notebook" : "Scrap")
+            f.placeholder = "Name"
+            f.clearButtonMode = .whileEditing
+        }
+        alert.addTextField { f in f.text = "\(Int(base.x))"; f.placeholder = "Width"; f.keyboardType = .numberPad }
+        alert.addTextField { f in f.text = "\(Int(base.y))"; f.placeholder = "Height"; f.keyboardType = .numberPad }
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Create", style: .default) { [weak self, weak alert] _ in
+            guard let self = self, let fields = alert?.textFields, fields.count == 3 else { return }
+            let name = fields[0].text?.trimmingCharacters(in: .whitespaces) ?? ""
+            guard let w = Int(fields[1].text ?? ""), let h = Int(fields[2].text ?? ""), w >= 16, h >= 16 else {
+                self.showMessage("Size needed", "Width and height are whole numbers of pixels, 16 or more.")
+                return
+            }
+            guard self.canvasFits(width: w, height: h) else {
+                self.showMessage("Too large", "A \(w) × \(h) canvas does not fit this iPad's memory or GPU limits.")
+                return
+            }
+            let size = SIMD2<Float>(Float(w), Float(h))
+            self.hideBrowser()
+            self.autosave(force: true)
+            if notebook {
+                let n = self.library.createNotebook(name: name.isEmpty ? self.library.nextName("Notebook") : name,
+                                                    size: size, scale: 1)
+                self.addPage(to: n)
+            } else {
+                let doc = r.newDocument(scale: 1, name: name.isEmpty ? self.library.nextName() : name, size: size)
+                self.library.save(doc)
+                self.afterLoad()
+            }
+        })
+        present(alert, animated: true)
+    }
+
+    /// A blank page at the end of a notebook, opened.
+    private func addPage(to n: DocumentLibrary.Notebook) {
+        guard let r = renderer, !opening else { return }
         autosave(force: true)
-        let doc = r.newDocument(scale: r.document.scale, name: library.nextName())
+        var scale = n.scale
+        while scale > 0.25 {
+            let c = StrokeDocument.canvasSize(size: n.size, scale: scale)
+            if canvasFits(width: c.width, height: c.height) { break }
+            scale *= 0.8
+        }
+        let doc = r.newDocument(scale: scale, name: "Page \(n.pages.count + 1)", size: n.size)
+        library.addPage(doc.id, to: n.id)
         library.save(doc)
         afterLoad()
+    }
+
+    @objc private func addPageTapped() {
+        guard let n = currentNotebook else { return }
+        addPage(to: n)
+    }
+
+    private func openPage(_ id: UUID) {
+        guard let r = renderer, !opening, id != r.document.id else { return }
+        openDocument(id)
+    }
+
+    /// Deletes a page after asking; an open page gives way to its neighbour.
+    private func confirmDeletePage(_ id: UUID) {
+        guard let n = library.notebook(ofPage: id), n.pages.count > 1,
+              let i = n.pages.firstIndex(of: id) else { return }
+        let alert = UIAlertController(title: "Delete page \(i + 1)?", message: "Its strokes are removed.",
+                                      preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Delete", style: .destructive) { [weak self] _ in
+            guard let self = self, let r = self.renderer, !self.opening else { return }
+            let wasOpen = id == r.document.id
+            self.library.deletePage(id)
+            self.canvasSavedAt[id] = nil
+            self.canvasSavedWet.remove(id)
+            self.pageThumbs[id] = nil
+            if wasOpen {
+                // Not written again on the way to the next page.
+                self.savedAt[id] = .distantFuture
+                let next = i + 1 < n.pages.count ? n.pages[i + 1] : n.pages[i - 1]
+                self.openDocument(next)
+            } else {
+                self.savedAt[id] = nil
+                self.refreshPageStrip()
+            }
+        })
+        present(alert, animated: true)
+    }
+
+    /// The page thumbnails and + in the top bar; hidden for a scrap.
+    private func refreshPageStrip() {
+        for v in pageStack.arrangedSubviews { v.removeFromSuperview() }
+        guard let r = renderer, let n = library.notebook(ofPage: r.document.id) else {
+            pageStrip.isHidden = true
+            return
+        }
+        pageStrip.isHidden = false
+        let h = Self.pageThumbHeight
+        let w = min(max(h * CGFloat(n.width / max(n.height, 1)), 20), 3 * h)
+        var current: UIView?
+        for (i, id) in n.pages.enumerated() {
+            let b = UIButton(type: .custom)
+            b.translatesAutoresizingMaskIntoConstraints = false
+            b.widthAnchor.constraint(equalToConstant: w).isActive = true
+            b.heightAnchor.constraint(equalToConstant: h).isActive = true
+            b.backgroundColor = UIColor(white: 0.92, alpha: 1)
+            b.layer.cornerRadius = 4
+            b.clipsToBounds = true
+            let isCurrent = id == r.document.id
+            b.layer.borderWidth = isCurrent ? 2 : 0.5
+            b.layer.borderColor = isCurrent ? UIColor.white.cgColor : UIColor(white: 0.5, alpha: 1).cgColor
+            if pageThumbs[id] == nil { pageThumbs[id] = library.thumbnail(id) }
+            if let image = pageThumbs[id] {
+                b.setImage(image, for: .normal)
+                b.imageView?.contentMode = .scaleAspectFill
+                b.contentHorizontalAlignment = .fill
+                b.contentVerticalAlignment = .fill
+            } else {
+                b.setTitle("\(i + 1)", for: .normal)
+                b.setTitleColor(.darkGray, for: .normal)
+                b.titleLabel?.font = .systemFont(ofSize: 13, weight: .medium)
+            }
+            b.accessibilityLabel = "Page \(i + 1)" + (isCurrent ? ", open" : "")
+            b.addAction(UIAction { [weak self] _ in self?.openPage(id) }, for: .touchUpInside)
+            // Hold a page for Delete (not the last one).
+            if n.pages.count > 1 {
+                b.menu = UIMenu(children: [
+                    UIAction(title: "Delete Page", image: UIImage(systemName: "trash"), attributes: .destructive) {
+                        [weak self] _ in self?.confirmDeletePage(id)
+                    },
+                ])
+            }
+            pageStack.addArrangedSubview(b)
+            if isCurrent { current = b }
+        }
+        var plus = UIButton.Configuration.gray()
+        plus.image = UIImage(systemName: "plus")
+        let add = UIButton(configuration: plus)
+        add.translatesAutoresizingMaskIntoConstraints = false
+        add.widthAnchor.constraint(equalToConstant: h).isActive = true
+        add.heightAnchor.constraint(equalToConstant: h).isActive = true
+        add.accessibilityLabel = "New page"
+        add.addTarget(self, action: #selector(addPageTapped), for: .touchUpInside)
+        pageStack.addArrangedSubview(add)
+        let busy = !progressBar.isHidden
+        pageStrip.isUserInteractionEnabled = !busy
+        if let current = current {
+            pageStrip.layoutIfNeeded()
+            pageStrip.scrollRectToVisible(current.convert(current.bounds, to: pageStrip).insetBy(dx: -40, dy: 0),
+                                          animated: false)
+        }
+    }
+
+    /// Pages of a notebook keep its size: no new scale, no resize or crop.
+    private func applyPageLimits() {
+        guard currentNotebook != nil else { return }
+        scaleControl.isEnabled = false
+        replayButton.isEnabled = false
     }
 
     /// Writes the drawing if it changed since it was last written. Skipped
@@ -1316,6 +1561,8 @@ final class CanvasViewController: UIViewController {
             guard let self = self, let bytes = bytes else { return }
             self.library.saveThumbnail(id, bgra: bytes, width: w, height: h) { [weak self] in
                 self?.browser?.refresh()
+                self?.pageThumbs[id] = nil
+                if self?.currentNotebook?.pages.contains(id) == true { self?.refreshPageStrip() }
             }
         }
         browser?.refresh()
@@ -1367,12 +1614,12 @@ final class CanvasViewController: UIViewController {
         let scale = Self.scales[scaleControl.selectedSegmentIndex]
         let start = {
             let name = r.document.name
-            let doc = r.newDocument(scale: scale, name: name)
+            let doc = r.newDocument(scale: scale, name: name, size: r.document.size)
             self.replaceCurrentDocument(with: doc)
             self.afterLoad()
         }
         if r.document.isEmpty { start(); return }
-        let c = StrokeDocument.canvasSize(size: r.baseSize, scale: scale)
+        let c = StrokeDocument.canvasSize(size: r.document.size, scale: scale)
         let alert = UIAlertController(title: "New \(c.width) × \(c.height) canvas?",
                                       message: "Changing the canvas scale clears the drawing. Replay > Resize redraws it instead.",
                                       preferredStyle: .alert)
@@ -1437,6 +1684,7 @@ final class CanvasViewController: UIViewController {
         replayCropOverlay = nil
         for b in editButtons { b.isEnabled = true }
         dryTimeScrub.isEnabled = true
+        applyPageLimits()
     }
 
     /// Replay Crop: the region becomes the document, its long edge drawn at the
