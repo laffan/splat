@@ -2235,14 +2235,13 @@ final class Renderer: NSObject, MTKViewDelegate {
             return
         }
         // Exactly the canvas: pixel centres map inside it at this scale.
-        var du = SplatDisplayUniforms(canvasSize: SIMD2<Float>(Float(w), Float(h)), offset: SIMD2<Float>(0, 0),
-                                      scale: Float(tw) / Float(w), moving: 0, shift: SIMD2<Float>(0, 0), fold: 0,
-                                      radius: 0)
+        // Nothing moving or floating: the other fields stay zero.
+        var du = SplatDisplayUniforms()
+        du.canvasSize = SIMD2<Float>(Float(w), Float(h))
+        du.scale = Float(tw) / Float(w)
         re.setRenderPipelineState(pipe)
         re.setFragmentBytes(&du, length: MemoryLayout<SplatDisplayUniforms>.stride, index: 0)
-        re.setFragmentTexture(display, index: 0)
-        re.setFragmentTexture(display, index: 1)
-        re.setFragmentTexture(display, index: 2)
+        for i in 0...6 { re.setFragmentTexture(display, index: i) }
         re.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         re.endEncoding()
         let blit = cb.makeBlitCommandEncoder()!
