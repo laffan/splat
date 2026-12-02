@@ -100,8 +100,6 @@ final class CanvasViewController: UIViewController {
     /// The selected tool's tray was put away by tapping the tool again.
     private var trayHidden = false
     /// The current paper, for the pencil and ink presets to lie on.
-    private var paperSwatch: CGImage?
-    private var paperSwatchRequest = 0
     // The sidebar runs on a rail of its own from the top bar's bottom edge
     // to the bottom of the screen, slid up and down by its handle (right of
     // the presets' +); nil offset: centred, as it starts. Nothing else is
@@ -670,7 +668,7 @@ final class CanvasViewController: UIViewController {
         let palette = makeSidebarPanel()
 
         toolColumn.axis = .vertical
-        toolColumn.spacing = 6
+        toolColumn.spacing = 16
         toolColumn.alignment = .center
         toolList.translatesAutoresizingMaskIntoConstraints = false
         // Move and the scissors first, unless they were put elsewhere.
@@ -707,7 +705,12 @@ final class CanvasViewController: UIViewController {
         toolList.deletable = false
         toolList.isMovable = { [weak self] v in v !== self?.toolTray }
         toolList.willBeginEditing = { [weak self] in
-            self?.toolTray.removeFromSuperview()
+            guard let self = self else { return }
+            self.toolTray.removeFromSuperview()
+            // Its tool's overlap goes with it.
+            for b in self.sidebarButtons.values {
+                self.toolColumn.setCustomSpacing(UIStackView.spacingUseDefault, after: b)
+            }
         }
         toolList.onMove = { [weak self] _, _ in self?.saveToolSettings() }
         toolList.onEditingChanged = { [weak self] on in
@@ -749,11 +752,12 @@ final class CanvasViewController: UIViewController {
         toolOptions.axis = .vertical
         toolOptions.spacing = 2
         toolOptions.alignment = .center
-        toolOptions.layoutMargins = UIEdgeInsets(top: 6, left: 0, bottom: 6, right: 0)
+        // The top tucks under the tool's picture (see placeTray).
+        toolOptions.layoutMargins = UIEdgeInsets(top: 6 + Self.trayTuck, left: 0, bottom: 6, right: 0)
         toolOptions.isLayoutMarginsRelativeArrangement = true
         toolOptions.translatesAutoresizingMaskIntoConstraints = false
         toolTray.backgroundColor = BarView.fill
-        // A rounded box just under the tool's picture.
+        // A rounded box whose top tucks under the tool's picture.
         toolTray.layer.cornerRadius = Self.toolCorner
         toolTray.layer.cornerCurve = .continuous
         toolTray.overrideUserInterfaceStyle = .dark
@@ -812,7 +816,7 @@ final class CanvasViewController: UIViewController {
         let scroll = UIScrollView()
         scroll.translatesAutoresizingMaskIntoConstraints = false
         scroll.showsVerticalScrollIndicator = false
-        presetList.stack.spacing = 2
+        presetList.stack.spacing = 8
         presetList.stack.alignment = .fill
         presetList.translatesAutoresizingMaskIntoConstraints = false
         // A preset's badge goes on its stroke, not the screen's edge.
@@ -975,8 +979,10 @@ final class CanvasViewController: UIViewController {
     private static let sidebarWidth: CGFloat = 80
     /// Where a tool's tip sits from the column's right edge: the selected
     /// tool is pulled out a little further than the rest.
-    private static let tipOut: CGFloat = 5
-    private static let tipIn: CGFloat = 15
+    private static let tipOut: CGFloat = 4
+    private static let tipIn: CGFloat = 10
+    /// How far the settings tray's top tucks under its tool's picture.
+    private static let trayTuck: CGFloat = 12
 
     /// A button showing a picture (a tool, the knife), as wide as the
     /// column; its height follows the picture (see refreshToolArt).
@@ -996,30 +1002,39 @@ final class CanvasViewController: UIViewController {
     }
 
     /// Draws each pictured button for what it shows now: the tool's size
-    /// picture for its size setting, its tip in its colour (not the
+    /// picture whose tip is as wide as its mark (drawn a little larger or
+    /// smaller to match, see ToolArt.pick), its tip in its colour (not the
     /// sponge's), turned round while its other end is in use, and pulled
     /// out when selected. Only the ones that changed are drawn again.
     private func refreshToolArt() {
-        var items: [(UIButton, String, SIMD3<Float>?, Bool, Bool)] = []
+        var items: [(UIButton, String, SIMD3<Float>?, Bool, Bool, CGFloat)] = []
         for kind in Self.toolOrder {
             guard let b = paletteButtons[kind], let p = prefs[kind] else { continue }
-            let i = ToolArt.index(kind, slider: sliderValue(forRadius: p.radius, range: p.sizeRange))
+            let pick = ToolArt.pick(kind, width: markWidth(radius: p.radius))
             let on = !moveMode && !cutMode && kind == currentTool
             let flipped = on && erasing && Self.eraseSymbols[kind] != nil
-            items.append((b, ToolArt.name(kind, index: i), kind == .sponge ? nil : Self.srgb(p.color), flipped, on))
+            items.append((b, ToolArt.name(kind, index: pick.index), kind == .sponge ? nil : Self.srgb(p.color),
+                          flipped, on, pick.scale))
         }
-        items.append((cutButton, "tool-cut", nil, false, cutMode))
-        for (b, name, color, flipped, on) in items {
+        items.append((cutButton, "tool-cut", nil, false, cutMode, 1))
+        for (b, name, color, flipped, on, scale) in items {
             let c = color.map { "\(Int(($0.x * 63).rounded())),\(Int(($0.y * 63).rounded())),\(Int(($0.z * 63).rounded()))" } ?? "-"
-            let key = "\(name) \(c) \(flipped) \(on)"
+            let key = "\(name) \(c) \(flipped) \(on) \(Int((scale * 100).rounded()))"
             let id = ObjectIdentifier(b)
             guard artHeights[id] != nil, artDrawn[id] != key,
                   let image = ToolArt.strip(name, width: Self.sidebarWidth, tipInset: on ? Self.tipOut : Self.tipIn,
-                                            color: color, flipped: flipped) else { continue }
+                                            color: color, flipped: flipped, scale: scale) else { continue }
             artDrawn[id] = key
             b.configuration?.image = image.withRenderingMode(.alwaysOriginal)
             artHeights[id]?.constant = image.size.height
         }
+    }
+
+    /// A brush's mark across, in points on screen (its radius is in screen
+    /// pixels on an unzoomed canvas).
+    private func markWidth(radius: Float) -> CGFloat {
+        let scale = view.traitCollection.displayScale > 0 ? view.traitCollection.displayScale : 2
+        return CGFloat(radius) * 2 / scale
     }
 
     /// UIColor (any colour space) -> sRGB components, 0...1.
@@ -1228,21 +1243,26 @@ final class CanvasViewController: UIViewController {
         savedToolSettings = settings
     }
 
-    /// Each preset is its brush at its real width, against the sidebar's
-    /// right edge; every stroke starts off the left edge of the screen and
-    /// a thick one is as tall as the brush. The column scrolls when they
-    /// don't fit.
+    /// The presets, stacked: each is its tool's picture as the tool would
+    /// look with those settings (the size whose tip is as wide as its mark,
+    /// the tip in its colour), running off the screen's left edge. The
+    /// column scrolls when they don't fit.
     private func rebuildPresets() {
-        let screenScale = view.traitCollection.displayScale > 0 ? view.traitCollection.displayScale : 2
-        // The screen's left edge from an icon's right edge: the column is
-        // the tool column (72) plus 4 each side, flush with the screen, and
-        // the list and the button each keep 4 on the right, so 72.
-        let reach: CGFloat = 72
+        // The list keeps 4 points on the right, so the pictures are 4
+        // narrower and their tips line up with the tools'.
+        let reach = Self.sidebarWidth - 4
         let rows: [UIView] = presets.map { preset in
             var config = UIButton.Configuration.plain()
-            config.image = preset.icon(displayScale: screenScale, reach: reach, paper: paperSwatch)
+            let kind = preset.kind
+            let pick = ToolArt.pick(kind, width: markWidth(radius: preset.radius))
+            let c = preset.color + [0, 0, 0]
+            config.image = ToolArt.strip(ToolArt.name(kind, index: pick.index), width: reach, tipInset: Self.tipIn - 4,
+                                         color: kind == .sponge ? nil : SIMD3<Float>(c[0], c[1], c[2]),
+                                         flipped: false, scale: pick.scale)?
                 .withRenderingMode(.alwaysOriginal)
-            config.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 4)
+            config.contentInsets = .zero
+            config.background.backgroundColor = .clear
+            let height = config.image?.size.height ?? 30
             let b = UIButton(configuration: config)
             b.accessibilityLabel = "\(Self.toolNames[preset.kind] ?? "Tool") preset, size \(Int((preset.radius * 2).rounded())) px"
             b.accessibilityHint = "Hold to put the presets in order or delete them."
@@ -1256,7 +1276,8 @@ final class CanvasViewController: UIViewController {
                 b.topAnchor.constraint(equalTo: row.topAnchor),
                 b.bottomAnchor.constraint(equalTo: row.bottomAnchor),
                 b.trailingAnchor.constraint(equalTo: row.trailingAnchor),
-                b.heightAnchor.constraint(greaterThanOrEqualToConstant: 34),
+                b.widthAnchor.constraint(equalToConstant: reach),
+                b.heightAnchor.constraint(equalToConstant: height),
             ])
             return row
         }
@@ -1428,7 +1449,9 @@ final class CanvasViewController: UIViewController {
         guard !moveMode, !cutMode, !trayHidden, !toolList.isEditing,
               let b = paletteButtons[currentTool], let at = toolColumn.arrangedSubviews.firstIndex(of: b) else { return }
         toolColumn.insertArrangedSubview(toolTray, at: at + 1)
-        toolColumn.setCustomSpacing(2, after: b)
+        // Its top behind the tool's picture.
+        toolColumn.setCustomSpacing(-Self.trayTuck, after: b)
+        toolColumn.sendSubviewToBack(toolTray)
     }
 
     /// A piece still floating is placed before the tool changes.
@@ -1663,21 +1686,6 @@ final class CanvasViewController: UIViewController {
         currentSurface = next
         renderer?.setSurface(next)
         updateDryTimeControl()
-        refreshPaperSwatch()
-    }
-
-    /// Fetches the current paper for the pencil and ink presets to lie on
-    /// (enough for the widest icon at about a canvas pixel to a screen
-    /// pixel), then redraws them.
-    private func refreshPaperSwatch() {
-        guard let r = renderer else { return }
-        paperSwatchRequest += 1
-        let request = paperSwatchRequest
-        r.paperSwatch(width: 1024, height: 384) { [weak self] image in
-            guard let self = self, request == self.paperSwatchRequest, let image = image else { return }
-            self.paperSwatch = image
-            self.rebuildPresets()
-        }
     }
 
     @objc private func sizeChanged() {
@@ -1844,7 +1852,6 @@ final class CanvasViewController: UIViewController {
         renderer?.showsFold = currentNotebook != nil
         updateCanvasInsets()
         refreshPageStrip()
-        refreshPaperSwatch()
     }
 
     /// Redraw progress from the renderer. While a drawing opens, reading
