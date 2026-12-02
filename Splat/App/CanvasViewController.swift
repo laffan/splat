@@ -101,15 +101,17 @@ final class CanvasViewController: UIViewController {
     /// The current paper, for the pencil and ink presets to lie on.
     private var paperSwatch: CGImage?
     private var paperSwatchRequest = 0
-    // The sidebar slides up and down by its handle (beside the presets'
-    // +), clipped below the top bar; nil offset: centred, as it starts.
+    // The sidebar runs on a rail of its own from the top bar's bottom edge
+    // to the bottom of the screen, slid up and down by its handle (right of
+    // the presets' +); nil offset: centred, as it starts. Nothing else is
+    // laid out from it.
     private let sidebarClip = PassThroughView()
     private let sidebarHandle = UIView()
+    private var sidebarArea: UILayoutGuide?
     private var sidebarOffset: CGFloat?
     private var sidebarTop: NSLayoutConstraint?
-    private var sidebarTopMin: NSLayoutConstraint?
     private var handleDragStart: CGFloat = 0
-    private static let sidebarOffsetKey = "SidebarOffset"
+    private static let sidebarOffsetKey = "SidebarTop"
     // Saved colours, under the colour: + saves the current one.
     private var colorPresets: [[Float]] = []
     private let addColorButton = UIButton(type: .system)
@@ -319,8 +321,8 @@ final class CanvasViewController: UIViewController {
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         updateCanvasInsets()
-        // A turn or resize may leave the sidebar's handle out of sight.
-        if let o = sidebarOffset, abs(clampedSidebarOffset(o) - o) > 0.5 { setSidebarOffset(o) }
+        // Centred, or kept in sight after a turn or resize.
+        layoutSidebar()
     }
 
     /// Fits the canvas below the top bar's buttons and right of the
@@ -332,12 +334,13 @@ final class CanvasViewController: UIViewController {
         guard let r = renderer, let cv = canvasView, let row = topRowView, toolColumn.window != nil else { return }
         let m = Self.canvasMargin
         let buttons = row.convert(row.bounds, to: cv)
-        let icons = toolColumn.convert(toolColumn.bounds, to: cv)
         let chips = colorPresetScroll.convert(colorPresetScroll.bounds, to: cv)
-        // The icons are centred in their column, so twice the column's
-        // centre puts the paper as far from them as the edge is.
+        // The icons are centred in their column (4 points in, 72 wide, at
+        // the screen's edge), so twice the column's centre puts the paper as
+        // far from them as the edge is. A fixed figure: where the sidebar
+        // has slid to changes nothing here.
         let top = max(buttons.maxY + buttons.minY, chips.maxY)
-        let left = 2 * icons.midX
+        let left: CGFloat = 2 * (4 + 72 / 2)
         r.setDisplayInsets(top: max(top, m), left: max(left, m), bottom: m, right: m, scale: cv.contentScaleFactor)
         r.cornerRadius = currentNotebook != nil ? Float(Self.pageCornerRadius * cv.contentScaleFactor) : 0
     }
@@ -406,9 +409,9 @@ final class CanvasViewController: UIViewController {
         progress.axis = .vertical
         progress.spacing = 3
         progress.alignment = .leading
-        // A notebook's pages come first, at the left edge, then the
-        // joined control and the progress.
-        let leftGroup = UIStackView(arrangedSubviews: [pageStrip, nav, progress])
+        // The joined control at the left edge, then a notebook's pages,
+        // then the progress.
+        let leftGroup = UIStackView(arrangedSubviews: [nav, pageStrip, progress])
         leftGroup.axis = .horizontal
         leftGroup.spacing = 16
         leftGroup.alignment = .center
@@ -689,7 +692,7 @@ final class CanvasViewController: UIViewController {
             config.image = kind == .sponge ? SidebarIcons.sponge() : UIImage(systemName: Self.toolSymbols[kind] ?? "circle")
             config.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 22, weight: .regular)
             config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 2, bottom: 6, trailing: 2)
-            let b = UIButton(configuration: config)
+            let b = SidebarButton(configuration: config)
             Self.squareOffCorners(b)
             b.accessibilityLabel = Self.toolNames[kind]
             b.largeContentTitle = Self.toolNames[kind]
@@ -783,10 +786,10 @@ final class CanvasViewController: UIViewController {
         let add = UIButton(configuration: addConfig)
         add.accessibilityLabel = "Save preset"
         add.addAction(UIAction { [weak self] _ in self?.savePreset() }, for: .touchUpInside)
-        add.heightAnchor.constraint(equalToConstant: 36).isActive = true
-        // Beside it, a grey handle: drag it to slide the whole sidebar up or
-        // down (tools can go out of sight above; the handle always shows).
-        // A double tap centres the sidebar again.
+        add.translatesAutoresizingMaskIntoConstraints = false
+        // To its right, a grey handle: drag it to slide the whole sidebar up
+        // or down (tools can go out of sight under the top bar; the handle
+        // always shows). A double tap centres the sidebar again.
         let grip = UIImageView(image: UIImage(systemName: "line.3.horizontal",
                                               withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .medium)))
         grip.tintColor = UIColor(white: 0.5, alpha: 1)
@@ -799,14 +802,24 @@ final class CanvasViewController: UIViewController {
         let recentre = UITapGestureRecognizer(target: self, action: #selector(sidebarHandleDoubleTapped))
         recentre.numberOfTapsRequired = 2
         sidebarHandle.addGestureRecognizer(recentre)
+        sidebarHandle.translatesAutoresizingMaskIntoConstraints = false
+        // + stays centred under the tools; the handle sits in the gap
+        // between it and the page.
+        let addRow = UIView()
+        addRow.addSubview(add)
+        addRow.addSubview(sidebarHandle)
         NSLayoutConstraint.activate([
-            sidebarHandle.widthAnchor.constraint(equalToConstant: 26),
+            add.topAnchor.constraint(equalTo: addRow.topAnchor),
+            add.bottomAnchor.constraint(equalTo: addRow.bottomAnchor),
+            add.heightAnchor.constraint(equalToConstant: 36),
+            add.widthAnchor.constraint(equalToConstant: 36),
+            sidebarHandle.leadingAnchor.constraint(equalTo: add.trailingAnchor, constant: 2),
+            sidebarHandle.widthAnchor.constraint(equalToConstant: 22),
+            sidebarHandle.topAnchor.constraint(equalTo: addRow.topAnchor),
+            sidebarHandle.bottomAnchor.constraint(equalTo: addRow.bottomAnchor),
             grip.centerXAnchor.constraint(equalTo: sidebarHandle.centerXAnchor),
             grip.centerYAnchor.constraint(equalTo: sidebarHandle.centerYAnchor),
         ])
-        let addRow = UIStackView(arrangedSubviews: [sidebarHandle, add])
-        addRow.axis = .horizontal
-        addRow.alignment = .fill
         let scroll = UIScrollView()
         scroll.translatesAutoresizingMaskIntoConstraints = false
         scroll.showsVerticalScrollIndicator = false
@@ -845,7 +858,8 @@ final class CanvasViewController: UIViewController {
         sidebar.spacing = 8
         sidebar.alignment = .leading
         sidebar.translatesAutoresizingMaskIntoConstraints = false
-        // Clipped below the top bar, so what slides up goes out of sight.
+        // Clipped at the top bar's bottom edge, so what slides up goes out
+        // of sight under it.
         sidebarClip.clipsToBounds = true
         sidebarClip.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(sidebarClip)
@@ -853,32 +867,28 @@ final class CanvasViewController: UIViewController {
         sidebarView = sidebar
         let area = UILayoutGuide()
         view.addLayoutGuide(area)
+        sidebarArea = area
 
-        // The scroll view is as tall as its presets, up to the space left.
-        let fit = scroll.heightAnchor.constraint(equalTo: presetList.heightAnchor)
-        fit.priority = .defaultHigh
-        // Centred until the handle moves it; then its top sits at the
-        // offset (see setSidebarOffset).
-        let centred = sidebar.centerYAnchor.constraint(equalTo: sidebarClip.centerYAnchor)
-        centred.priority = UILayoutPriority(700)
-        let topMin = sidebar.topAnchor.constraint(greaterThanOrEqualTo: sidebarClip.topAnchor)
-        sidebarTopMin = topMin
-        let top = sidebar.topAnchor.constraint(equalTo: sidebarClip.topAnchor)
+        // The sidebar's top: where the handle left it, or centred (see
+        // layoutSidebar). Not required, so it can never pull on anything.
+        let top = sidebar.topAnchor.constraint(equalTo: sidebarClip.topAnchor, constant: 12)
         top.priority = UILayoutPriority(999)
         sidebarTop = top
         let g = view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
             area.topAnchor.constraint(equalTo: panel.bottomAnchor, constant: 12),
             area.bottomAnchor.constraint(equalTo: g.bottomAnchor, constant: -12),
-            sidebarClip.topAnchor.constraint(equalTo: area.topAnchor),
-            sidebarClip.bottomAnchor.constraint(equalTo: area.bottomAnchor),
+            sidebarClip.topAnchor.constraint(equalTo: panel.bottomAnchor),
+            sidebarClip.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             sidebarClip.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             // Room for a tool picked up to grow a little.
             sidebarClip.trailingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: 12),
             sidebar.leadingAnchor.constraint(equalTo: sidebarClip.leadingAnchor),
-            sidebar.bottomAnchor.constraint(lessThanOrEqualTo: sidebarClip.bottomAnchor),
-            centred,
-            topMin,
+            top,
+            // The presets fill the space down to the bottom, wherever the
+            // sidebar is, and scroll on their own when there are more.
+            sidebar.bottomAnchor.constraint(equalTo: area.bottomAnchor),
+            add.centerXAnchor.constraint(equalTo: toolList.centerXAnchor),
 
             toolList.topAnchor.constraint(equalTo: palette.contentView.topAnchor, constant: 8),
             toolList.bottomAnchor.constraint(equalTo: palette.contentView.bottomAnchor, constant: -8),
@@ -896,12 +906,11 @@ final class CanvasViewController: UIViewController {
             presetList.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
             presetList.leadingAnchor.constraint(equalTo: scroll.frameLayoutGuide.leadingAnchor),
             presetList.trailingAnchor.constraint(equalTo: scroll.frameLayoutGuide.trailingAnchor),
-            fit,
         ])
         presets = ToolPreset.load()
         rebuildPresets()
         if let saved = UserDefaults.standard.object(forKey: Self.sidebarOffsetKey) as? Double {
-            setSidebarOffset(CGFloat(saved))
+            sidebarOffset = CGFloat(saved)
         }
     }
 
@@ -914,38 +923,45 @@ final class CanvasViewController: UIViewController {
 
     // MARK: - Sliding the sidebar
 
-    /// Puts the sidebar's top `offset` points below the top of its space
-    /// (nil: centred), kept so the handle stays in sight.
-    private func setSidebarOffset(_ offset: CGFloat?) {
-        sidebarOffset = offset.map { clampedSidebarOffset($0) }
+    /// Puts the sidebar's top where the handle left it (kept so the handle
+    /// shows), or, before it was moved, where the tools and presets are
+    /// centred in the space under the top bar.
+    private func layoutSidebar() {
+        guard let top = sidebarTop, let area = sidebarArea, let sidebar = sidebarView,
+              sidebarClip.bounds.height > 0 else { return }
+        let areaTop = area.layoutFrame.minY - sidebarClip.frame.minY
+        let want: CGFloat
         if let o = sidebarOffset {
-            sidebarTopMin?.isActive = false
-            sidebarTop?.constant = o
-            sidebarTop?.isActive = true
+            want = clampedSidebarOffset(o)
         } else {
-            sidebarTop?.isActive = false
-            sidebarTopMin?.isActive = true
+            let handle = sidebarHandle.convert(sidebarHandle.bounds, to: sidebar)
+            let content = handle.maxY + 2 + presetList.bounds.height + 4
+            want = areaTop + max(0, (area.layoutFrame.height - content) / 2)
         }
+        if abs(top.constant - want) > 0.5 { top.constant = want }
     }
 
-    /// The handle stays inside the sidebar's space: tools may go above
-    /// it, out of sight, and the presets below may shrink to nothing.
+    /// The handle stays in sight: no higher than the top bar's bottom edge
+    /// (the tools above it go under the bar) and no lower than leaves it
+    /// above the bottom of the presets' space.
     private func clampedSidebarOffset(_ offset: CGFloat) -> CGFloat {
-        guard let sidebar = sidebarView, sidebarClip.bounds.height > 0 else { return offset }
+        guard let sidebar = sidebarView, let area = sidebarArea, sidebarClip.bounds.height > 0 else { return offset }
         let handle = sidebarHandle.convert(sidebarHandle.bounds, to: sidebar)
+        let areaBottom = area.layoutFrame.maxY - sidebarClip.frame.minY
         let lo = -handle.minY
-        let hi = sidebarClip.bounds.height - handle.maxY - 10
+        let hi = areaBottom - handle.maxY - 6
         return min(max(offset, lo), max(hi, lo))
     }
 
     @objc private func sidebarHandleDragged(_ g: UIPanGestureRecognizer) {
-        guard let sidebar = sidebarView else { return }
+        guard let top = sidebarTop else { return }
         switch g.state {
         case .began:
-            handleDragStart = sidebarOffset ?? sidebar.frame.minY
+            handleDragStart = top.constant
             endReorder()
         case .changed:
-            setSidebarOffset(handleDragStart + g.translation(in: sidebarClip).y)
+            sidebarOffset = clampedSidebarOffset(handleDragStart + g.translation(in: sidebarClip).y)
+            layoutSidebar()
         case .ended, .cancelled:
             if let o = sidebarOffset { UserDefaults.standard.set(Double(o), forKey: Self.sidebarOffsetKey) }
         default:
@@ -955,8 +971,9 @@ final class CanvasViewController: UIViewController {
 
     @objc private func sidebarHandleDoubleTapped() {
         UserDefaults.standard.removeObject(forKey: Self.sidebarOffsetKey)
+        sidebarOffset = nil
         UIView.animate(withDuration: 0.25) {
-            self.setSidebarOffset(nil)
+            self.layoutSidebar()
             self.view.layoutIfNeeded()
         }
     }
@@ -965,14 +982,13 @@ final class CanvasViewController: UIViewController {
     private static let toolButtonWidth: CGFloat = 56
     private static let toolCorner: CGFloat = 10
 
-    /// Rounds a sidebar button with its own layer, so the corners that meet
-    /// the settings tray can be squared off (see updateToolPalette).
+    /// Rounds a sidebar button with a mask of its own (SidebarButton), so
+    /// the corners that meet the settings tray can be squared off (see
+    /// updateToolPalette); the button's own background stays square.
     private static func squareOffCorners(_ b: UIButton) {
         b.configuration?.cornerStyle = .fixed
         b.configuration?.background.cornerRadius = 0
-        b.layer.cornerRadius = toolCorner
-        b.layer.cornerCurve = .continuous
-        b.clipsToBounds = true
+        (b as? SidebarButton)?.corner = toolCorner
     }
 
     /// While one list of presets is being put in order, a touch anywhere
@@ -1018,7 +1034,7 @@ final class CanvasViewController: UIViewController {
         config.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 20, weight: .regular)
         config.cornerStyle = .medium
         config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 2, bottom: 6, trailing: 2)
-        let b = UIButton(configuration: config)
+        let b = SidebarButton(configuration: config)
         b.accessibilityLabel = label
         b.largeContentTitle = label
         b.showsLargeContentViewer = true
@@ -1197,6 +1213,8 @@ final class CanvasViewController: UIViewController {
             return row
         }
         presetList.setItems(rows)
+        // Centred anew for the presets' height (see layoutSidebar).
+        view.setNeedsLayout()
     }
 
     // MARK: - Saved colours
@@ -1356,6 +1374,7 @@ final class CanvasViewController: UIViewController {
     /// Move or Cut is in use, the tray was put away, or the tools are being
     /// put in order. (The tray comes out first: it may sit above the icon.)
     private func placeTray() {
+        view.setNeedsLayout()
         toolTray.removeFromSuperview()
         for b in sidebarButtons.values { toolColumn.setCustomSpacing(UIStackView.spacingUseDefault, after: b) }
         guard !moveMode, !cutMode, !trayHidden, !toolList.isEditing,
@@ -1547,13 +1566,9 @@ final class CanvasViewController: UIViewController {
             config?.baseForegroundColor = on ? UIColor.white : UIColor.label
             b.configuration = config
             b.backgroundColor = on ? UIColor.tintColor : UIColor.clear
-            b.layer.cornerRadius = Self.toolCorner
-            b.layer.cornerCurve = .continuous
             b.accessibilityTraits = on ? [.button, .selected] : .button
             // The selected brush's bottom corners meet its settings tray.
-            b.layer.maskedCorners = on && kind != nil && toolTray.superview != nil
-                ? [.layerMinXMinYCorner, .layerMaxXMinYCorner]
-                : [.layerMinXMinYCorner, .layerMaxXMinYCorner, .layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+            (b as? SidebarButton)?.squareBottom = on && kind != nil && toolTray.superview != nil
             if let kind {
                 // The selected tool's icon shows which end is in use.
                 let reversed = erasing && kind == currentTool
@@ -2714,6 +2729,27 @@ private final class CanvasSettingsViewController: UIViewController {
 
     private func showSelectedTab() {
         for (i, page) in pages.enumerated() { page.isHidden = i != tabControl.selectedSegmentIndex }
+    }
+}
+
+/// A sidebar button (Move, Cut, a tool), rounded by a mask on its layer
+/// so nothing the button styles itself with can square it off; with
+/// `squareBottom` only its top corners are round (it meets the tray).
+final class SidebarButton: UIButton {
+    var corner: CGFloat = 10 { didSet { setNeedsLayout() } }
+    var squareBottom = false { didSet { if squareBottom != oldValue { setNeedsLayout() } } }
+    private let shape = CAShapeLayer()
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let corners: UIRectCorner = squareBottom ? [.topLeft, .topRight] : .allCorners
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        shape.frame = bounds
+        shape.path = UIBezierPath(roundedRect: bounds, byRoundingCorners: corners,
+                                  cornerRadii: CGSize(width: corner, height: corner)).cgPath
+        CATransaction.commit()
+        if layer.mask !== shape { layer.mask = shape }
     }
 }
 

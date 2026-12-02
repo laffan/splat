@@ -328,8 +328,11 @@ struct ToolPreset: Codable, Equatable {
             for x in 0..<pw {
                 let u = (Float(x) + 0.5) / fs
                 // Along the stroke (0 at its start, 1 at its end) and the
-                // distance from its centre line in half-widths.
-                let t = min(max((u - x0) / len, 0), 1)
+                // distance from its centre line in half-widths. The stroke
+                // runs right to left: it starts full at the right, in
+                // sight, and its tail (thinning, dry-brush hairs) runs off
+                // the screen's left edge.
+                let t = 1 - min(max((u - x0) / len, 0), 1)
                 let centre = m + b * 0.7 * cos(Float.pi * t) - b * 0.5 * sin(2 * Float.pi * t)
                 let dx = u < x0 ? x0 - u : (u > x1 ? u - x1 : 0)
                 let dy = v - centre
