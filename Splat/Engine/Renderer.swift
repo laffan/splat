@@ -11,6 +11,7 @@
 import Metal
 import MetalKit
 import QuartzCore
+import os
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -70,7 +71,7 @@ struct ToolState {
 
     var brushConfig: BrushConfig {
         BrushConfig(kind: kind, radius: canvasRadius, load: strokeLoad, seed: seed, resume: resume,
-                    neverDry: kind == .ink && load >= StrokeEngine.fullInkLoad)
+                    neverDry: kind == .ink && StrokeEngine.inkNeverDries(load: load))
     }
 
     var recorded: RecordedTool {
@@ -161,6 +162,19 @@ final class Renderer: NSObject, MTKViewDelegate {
     var isRedrawing: Bool { replay != nil }
     /// A document has been handed to `load` and its canvas not made yet:
     /// `document` and the canvas still show the one before.
+    /// The document last handed to `load` or `open`: `document` once its
+    /// canvas is made, which happens on the next refresh. What the app
+    /// shows around the canvas (its notebook, its paper) goes by this.
+    var latestDocument: StrokeDocument {
+        for e in edits.reversed() {
+            switch e {
+            case .load(let doc), .restore(let doc, _): return doc
+            default: continue
+            }
+        }
+        return document
+    }
+
     var hasPendingLoad: Bool {
         edits.contains {
             switch $0 {
@@ -312,6 +326,35 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var edits: [Edit] = [.surface(.flat), .clear]
     private var needsFullComposite = true
     private var needsPresent = true
+    /// Draws a notebook page's fold, a faint line down the middle of the
+    /// view (never into the canvas). Main thread.
+    var showsFold = false { didSet { if showsFold != oldValue { needsPresent = true } } }
+    /// Rounding at the canvas corners, in drawable pixels (0: square). Main thread.
+    var cornerRadius: Float = 0 { didSet { if cornerRadius != oldValue { needsPresent = true } } }
+    /// Drawable pixels kept clear around the canvas (top, left, bottom,
+    /// right) when it is fitted to the view: the gutter the bars sit in.
+    private var displayInsets = SIMD4<Float>(0, 0, 0, 0)
+
+    /// Fits the canvas inside the view less these insets (UIKit points),
+    /// so the top bar and sidebar sit beside it instead of over it.
+    func setDisplayInsets(top: CGFloat, left: CGFloat, bottom: CGFloat, right: CGFloat, scale: CGFloat) {
+        let i = SIMD4<Float>(Float(top), Float(left), Float(bottom), Float(right)) * Float(scale)
+        guard i != displayInsets else { return }
+        displayInsets = i
+        if viewCenter != nil { viewCenter = clampCenter(viewCenter!) }
+        needsPresent = true
+    }
+
+    /// The part of the drawable the canvas is fitted into: origin and size.
+    private func fitArea() -> (origin: SIMD2<Float>, size: SIMD2<Float>) {
+        let dw = Float(drawableSize.width), dh = Float(drawableSize.height)
+        let i = displayInsets
+        var w = dw - i.y - i.w, h = dh - i.x - i.z
+        // Too little room left (a tiny window): ignore the insets.
+        if w < dw * 0.3 || h < dh * 0.3 { return (SIMD2<Float>(0, 0), SIMD2<Float>(dw, dh)) }
+        w = max(w, 1); h = max(h, 1)
+        return (SIMD2<Float>(i.y, i.x), SIMD2<Float>(w, h))
+    }
     private var drawableSize = CGSize.zero
 
     // MARK: Undo
@@ -322,9 +365,17 @@ final class Renderer: NSObject, MTKViewDelegate {
     private struct UndoLevel {
         var blocks: [MTLBuffer?]
         var saved: [Int] = []
+        var bytes = 0
     }
     private var undoStack: [UndoLevel] = []
-    private let maxUndo = 2
+    private let maxUndo = StrokeDocument.undoLevels
+    // Undo levels together stay under this (a block is 200 KB, so a stroke
+    // across a whole 2048 x 1536 canvas holds about 150 MB); the oldest
+    // levels go first, never the newest.
+    private let undoBudget: Int = {
+        let tenth = Int(min(ProcessInfo.processInfo.physicalMemory / 10, UInt64(Int.max)))
+        return min(max(tenth, 128 << 20), 768 << 20)
+    }()
     // Block buffers from discarded levels, reused instead of reallocated
     // (allocation on first write would otherwise stall the stroke).
     private var spareBlocks: [MTLBuffer] = []
@@ -624,14 +675,34 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
 
     private static let undoLayerBytes = 8 * 6 + 2
-    private static let maxSnapshotBytes = 768 << 20
+    /// Largest saved canvas: the GPU's buffer limit, and room left in
+    /// memory for it beside the canvas (it is written out in pieces, so
+    /// it is held once). It was a flat 768 MB, which a well-covered page
+    /// at 2x went over, so such pages were redrawn every time they opened.
+    private var maxSnapshotBytes: Int {
+        var limit = device.maxBufferLength
+        #if os(iOS)
+        limit = min(limit, max(Int(os_proc_available_memory()) - (600 << 20), 0))
+        #endif
+        return limit
+    }
 
     private func canRestore(_ snap: CanvasSnapshot, for doc: StrokeDocument) -> Bool {
         let size = doc.canvasSize
         let cs = Int(SPLAT_INK_COARSE)
         return snap.matches(doc) && snap.blockSize == undoBlockSize && snap.layerBytes == Self.undoLayerBytes &&
             snap.coarseW == (size.width + cs - 1) / cs && snap.coarseH == (size.height + cs - 1) / cs &&
-            snap.payload.count <= device.maxBufferLength
+            snap.payload.count <= device.maxBufferLength && snapshotFitsInMemory(snap.payload.count)
+    }
+
+    /// Room to copy a saved canvas of `bytes` in (it is read into memory
+    /// first, then into a buffer for the GPU).
+    private func snapshotFitsInMemory(_ bytes: Int) -> Bool {
+        #if os(iOS)
+        return bytes <= Int(os_proc_available_memory()) - (400 << 20)
+        #else
+        return true
+        #endif
     }
 
     /// The canvas as it stands, to save beside its document so it opens
@@ -642,10 +713,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         edits.append(.snapshot(completion: completion))
     }
 
-    /// A new, empty document of the screen's size at `scale` canvas pixels
-    /// per reference pixel.
-    func newDocument(scale: Float, name: String) -> StrokeDocument {
-        let size = baseSize.x > 0 ? baseSize : document.size
+    /// A new, empty document of `size` reference pixels (the screen's size
+    /// when nil) at `scale` canvas pixels per reference pixel.
+    func newDocument(scale: Float, name: String, size: SIMD2<Float>? = nil) -> StrokeDocument {
+        let size = size ?? (baseSize.x > 0 ? baseSize : document.size)
         let doc = StrokeDocument(name: name, size: size, scale: scale, surface: surface.rawValue)
         doc.dryTime = document.currentDryTime
         load(doc)
@@ -714,6 +785,13 @@ final class Renderer: NSObject, MTKViewDelegate {
     private func endStroke(_ s: StylusSample?) {
         strokes.end(s)
         flushStrokeDabs()
+        // A stroke that laid nothing (a tap inside the dead zone) still
+        // opens its own, empty, undo level: the document records it as a
+        // stroke, and the two must undo one to one.
+        if let start = touchdown, let tool = strokeTool {
+            edits.append(.stroke(Segment(touchdown: start, tool: tool, dabs: [])))
+            touchdown = nil
+        }
         strokeTool = nil
     }
 
@@ -774,9 +852,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
 
     private func clampCenter(_ c: SIMD2<Float>) -> SIMD2<Float> {
-        let dw = Float(drawableSize.width), dh = Float(drawableSize.height)
         let m = displayMapping()
-        let half = SIMD2<Float>(dw, dh) * 0.5 / m.scale
+        let half = fitArea().size * 0.5 / m.scale
         let size = SIMD2<Float>(Float(canvasWidth), Float(canvasHeight))
         var out = c
         for i in 0..<2 {
@@ -785,14 +862,15 @@ final class Renderer: NSObject, MTKViewDelegate {
         return out
     }
 
-    /// Canvas -> drawable mapping: aspect fit times the zoom, centred on
-    /// the view centre.
+    /// Canvas -> drawable mapping: aspect fit into the area inside the
+    /// insets, times the zoom, centred on that area's centre.
     private func displayMapping() -> (scale: Float, offset: SIMD2<Float>) {
         let dw = Float(drawableSize.width), dh = Float(drawableSize.height)
         guard canvasWidth > 0, dw > 0, dh > 0 else { return (1, SIMD2<Float>(0, 0)) }
-        let s = min(dw / Float(canvasWidth), dh / Float(canvasHeight)) * viewZoom
+        let area = fitArea()
+        let s = min(area.size.x / Float(canvasWidth), area.size.y / Float(canvasHeight)) * viewZoom
         let centre = viewCenter ?? SIMD2<Float>(Float(canvasWidth), Float(canvasHeight)) * 0.5
-        let off = SIMD2<Float>(dw, dh) * 0.5 - centre * s
+        let off = area.origin + area.size * 0.5 - centre * s
         return (s, off)
     }
 
@@ -857,6 +935,8 @@ final class Renderer: NSObject, MTKViewDelegate {
             return
         }
         replay = r
+        // The ink is stepped on the redraw's clock from here on.
+        inkTiles.shiftClock(by: r.epoch - now)
         onRedrawProgress?(0)
     }
 
@@ -941,8 +1021,12 @@ final class Renderer: NSObject, MTKViewDelegate {
     private func finishReplay() {
         guard let r = replay else { return }
         replay = nil
-        r.doc.resetUndoToEnd()
-        documentEpoch = CACurrentMediaTime() - max(r.clock, r.doc.duration) - 1
+        r.doc.resetUndoToEnd(levels: undoStack.count)
+        let now = CACurrentMediaTime()
+        // Ink still wet at the end of the redraw carries on drying on the
+        // live clock, from where the redraw left it.
+        inkTiles.shiftClock(by: now - (r.epoch + r.clock))
+        documentEpoch = now - max(r.clock, r.doc.duration) - 1
         needsFullComposite = true
         needsPresent = true
         onRedrawProgress?(nil)
@@ -1100,8 +1184,10 @@ final class Renderer: NSObject, MTKViewDelegate {
                 // same domain; fibre moisture lives on the coarse grid.
                 for tile in inkTiles.candidates { oilTiles.insert(tile) }
                 let tiles = oilTiles.indices
+                // A level even when nothing is wet, so Undo here and in the
+                // document stay one to one.
+                openUndoLevel()
                 if !tiles.isEmpty {
-                    openUndoLevel()
                     markBlocks(for: tiles)
                     saveBlocks(cb: cb, compute: &compute)
                     encodeDryAll(encoder(), tiles: tiles)
@@ -1126,7 +1212,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 }
                 for b in pendingBlocks.indices { contentBlocks.insert(b) }
                 saveBlocks(cb: cb, compute: &compute)
-                encodeSegment(segment, enc: encoder(), now: now)
+                if !segment.dabs.isEmpty { encodeSegment(segment, enc: encoder(), now: now) }
             }
         }
 
@@ -1193,7 +1279,8 @@ final class Renderer: NSObject, MTKViewDelegate {
                 var du = SplatDisplayUniforms(canvasSize: SIMD2<Float>(Float(canvasWidth), Float(canvasHeight)),
                                               offset: m.offset, scale: m.scale,
                                               moving: preview == nil ? 0 : 1,
-                                              shift: preview?.0 ?? SIMD2<Float>(0, 0))
+                                              shift: preview?.0 ?? SIMD2<Float>(0, 0),
+                                              fold: showsFold ? 1 : 0, radius: cornerRadius)
                 re.setRenderPipelineState(pipe)
                 re.setFragmentBytes(&du, length: MemoryLayout<SplatDisplayUniforms>.stride, index: 0)
                 re.setFragmentTexture(display, index: 0)
@@ -1716,7 +1803,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         // Exactly the canvas: pixel centres map inside it at this scale.
         var du = SplatDisplayUniforms(canvasSize: SIMD2<Float>(Float(w), Float(h)), offset: SIMD2<Float>(0, 0),
-                                      scale: Float(tw) / Float(w), moving: 0, shift: SIMD2<Float>(0, 0))
+                                      scale: Float(tw) / Float(w), moving: 0, shift: SIMD2<Float>(0, 0), fold: 0,
+                                      radius: 0)
         re.setRenderPipelineState(pipe)
         re.setFragmentBytes(&du, length: MemoryLayout<SplatDisplayUniforms>.stride, index: 0)
         re.setFragmentTexture(display, index: 0)
@@ -1919,6 +2007,15 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
     }
 
+    /// Less than 300 MB left before iPadOS would stop the app.
+    private static var memoryIsShort: Bool {
+        #if os(iOS)
+        return os_proc_available_memory() < 300 << 20
+        #else
+        return false
+        #endif
+    }
+
     private func openUndoLevel() {
         if undoStack.count >= maxUndo { recycle(undoStack.removeFirst()) }
         undoStack.append(UndoLevel(blocks: Array(repeating: nil, count: blockGrid.count)))
@@ -1939,14 +2036,29 @@ final class Renderer: NSObject, MTKViewDelegate {
             let bytes = layers.reduce(0) { $0 + $1.bytes } * undoBlockSize * undoBlockSize
             guard let buffer = spareBlocks.popLast() ?? device.makeBuffer(length: bytes, options: .storageModePrivate) else {
                 // An incomplete snapshot cannot be restored safely.
+                undoStack.forEach(recycle)
                 undoStack.removeAll()
+                document.dropOldestUndo(Int.max)
                 break
             }
             undoStack[level].saved.append(block)
             undoStack[level].blocks[block] = buffer
+            undoStack[level].bytes += bytes
             transferBlock(block, buffer: buffer, layers: layers, blit: blit!, restore: false)
         }
         blit?.endEncoding()
+        // Over budget: let go of the oldest levels, and tell the document,
+        // whose undoable events match these levels oldest to newest.
+        // Short of memory, they are freed rather than kept as spares.
+        var total = undoStack.reduce(0) { $0 + $1.bytes }
+        while undoStack.count > 1 {
+            let short = Self.memoryIsShort
+            guard short || total > undoBudget else { break }
+            let oldest = undoStack.removeFirst()
+            total -= oldest.bytes
+            if short { spareBlocks.removeAll() } else { recycle(oldest) }
+            document.dropOldestUndo()
+        }
     }
 
     private func blockRegion(_ block: Int) -> (origin: MTLOrigin, size: MTLSize) {
@@ -2022,7 +2134,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         let coarseRow = CanvasSnapshot.coarseRowBytes(coarseW)
         let coarseBytes = coarseRow * coarseH
         let total = blocks.count * blockBytes + 2 * coarseBytes
-        guard layerBytes == Self.undoLayerBytes, total <= min(Self.maxSnapshotBytes, device.maxBufferLength),
+        guard layerBytes == Self.undoLayerBytes, total <= maxSnapshotBytes,
               let buffer = device.makeBuffer(length: total, options: .storageModeShared),
               let blit = cb.makeBlitCommandEncoder() else { fail(); return }
         for (i, b) in blocks.enumerated() {

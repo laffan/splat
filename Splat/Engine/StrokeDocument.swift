@@ -128,9 +128,10 @@ public final class StrokeDocument {
     private var ids: [Int] = []
     private var nextID = 0
     // Events Undo can still remove, most recent last (the renderer keeps
-    // two undo levels: a stroke or a Dry each).
+    // up to this many undo levels, a stroke, Dry or move each, fewer when
+    // they hold more than its memory budget).
     private var undoable: [Int] = []
-    public static let undoLevels = 2
+    public static let undoLevels = 50
     private var openStroke: Int?
 
     public init(name: String, size: SIMD2<Float>, scale: Float, surface: Int,
@@ -237,16 +238,23 @@ public final class StrokeDocument {
 
     /// After a redraw the renderer's undo levels hold the last strokes or
     /// Dry of the replay; make Undo here match them.
-    public func resetUndoToEnd() {
+    public func resetUndoToEnd(levels: Int = StrokeDocument.undoLevels) {
         undoable = []
+        guard levels > 0 else { return }
         for (i, e) in events.enumerated().reversed() {
             switch e {
             case .surface, .dryTime: continue
             default: break
             }
             undoable.insert(ids[i], at: 0)
-            if undoable.count == StrokeDocument.undoLevels { break }
+            if undoable.count == min(levels, StrokeDocument.undoLevels) { break }
         }
+    }
+
+    /// The renderer let go of its oldest undo levels (to stay within its
+    /// memory budget): the oldest events here stop being undoable too.
+    public func dropOldestUndo(_ count: Int = 1) {
+        undoable.removeFirst(min(count, undoable.count))
     }
 
     /// Opened from a saved canvas: the renderer has no undo levels yet, so
@@ -353,7 +361,7 @@ public final class StrokeDocument {
         let config = BrushConfig(kind: stroke.tool.kind, radius: stroke.tool.radius,
                                  load: stroke.tool.kind == .ink ? max(stroke.tool.load, stroke.tool.water) : stroke.tool.load,
                                  seed: stroke.tool.seed, resume: stroke.resume,
-                                 neverDry: stroke.tool.kind == .ink && stroke.tool.load >= StrokeEngine.fullInkLoad)
+                                 neverDry: stroke.tool.kind == .ink && StrokeEngine.inkNeverDries(load: stroke.tool.load))
         var state: [StrokeResume] = []
         engine.begin(samples[0], config: config)
         state.append(StrokeResume(reservoir: engine.currentReservoir, travel: engine.currentTravel))

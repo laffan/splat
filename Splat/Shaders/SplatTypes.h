@@ -188,7 +188,9 @@ typedef struct {
     float scale;             // drawable pixels per canvas pixel
     float moving;            // 1 while the move tool drags the marks (textures 1 and 2 bound)
     simd_float2 shift;       // canvas pixels the marks are dragged by (while moving)
-} SplatDisplayUniforms;      // 32 bytes
+    float fold;              // 1 to draw a notebook page's fold down the middle
+    float radius;            // drawable pixels of rounding at the canvas corners (0: square)
+} SplatDisplayUniforms;      // 40 bytes
 
 // ---------------------------------------------------------------------------
 // Default tuning. Used by Swift and by the harness; never by Metal code.

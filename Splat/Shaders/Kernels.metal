@@ -1068,22 +1068,46 @@ fragment float4 f_display(DisplayVertexOut in                     [[stage_in]],
                           texture2d<float, access::sample> paperOnly [[texture(1)]],
                           texture2d<float, access::sample> marks  [[texture(2)]])
 {
+    const float4 gutter = splat::f4(0.17f, 0.17f, 0.18f, 1.0f);
     float2 cp = (in.position.xy - D.offset) / D.scale;
     if (cp.x < 0.0f || cp.y < 0.0f || cp.x >= D.canvasSize.x || cp.y >= D.canvasSize.y) {
-        return splat::f4(0.17f, 0.17f, 0.18f, 1.0f);
+        return gutter;
     }
     // A canvas larger than the view is shown smaller than its pixels:
     // average an n x n grid of bilinear taps over the screen pixel's
     // footprint instead of skipping canvas pixels (which would alias).
     float footprint = 1.0f / max(D.scale, 1e-3f);
     int n = clamp(int(ceil(footprint - 0.01f)), 1, 4);
-    if (D.moving < 0.5f) return displayTap(image, cp, D.canvasSize, footprint, n);
-    // Dragging with the move tool: the marks (composited on white, alpha =
-    // paint hiding the paper) slide over the paper, which stays put.
-    // Transparent media multiply; opaque paint covers.
-    float4 under = displayTap(paperOnly, cp, D.canvasSize, footprint, n);
-    float2 q = cp - D.shift;
-    if (q.x < 0.0f || q.y < 0.0f || q.x >= D.canvasSize.x || q.y >= D.canvasSize.y) return under;
-    float4 m = displayTap(marks, q, D.canvasSize, footprint, n);
-    return splat::f4(splat::lerp(under.xyz * m.xyz, m.xyz, saturate(m.w)), 1.0f);
+    float4 c;
+    if (D.moving < 0.5f) {
+        c = displayTap(image, cp, D.canvasSize, footprint, n);
+    } else {
+        // Dragging with the move tool: the marks (composited on white, alpha =
+        // paint hiding the paper) slide over the paper, which stays put.
+        // Transparent media multiply; opaque paint covers.
+        c = displayTap(paperOnly, cp, D.canvasSize, footprint, n);
+        float2 q = cp - D.shift;
+        if (q.x >= 0.0f && q.y >= 0.0f && q.x < D.canvasSize.x && q.y < D.canvasSize.y) {
+            float4 m = displayTap(marks, q, D.canvasSize, footprint, n);
+            c = splat::f4(splat::lerp(c.xyz * m.xyz, m.xyz, saturate(m.w)), 1.0f);
+        }
+    }
+    if (D.fold > 0.5f) {
+        // A notebook page's fold: a gray line down the middle, about 2.5
+        // drawable pixels (a little over 1 point) wide with soft edges.
+        // Shown only, never drawn into the canvas or an export.
+        float dx = abs(in.position.x - (D.offset.x + 0.5f * D.canvasSize.x * D.scale));
+        float a = 0.5f * saturate(1.75f - dx);
+        c = splat::f4(mix(c.xyz, float3(0.45f), a), c.w);
+    }
+    if (D.radius > 0.0f) {
+        // Rounded corners: outside them is the gutter (antialiased).
+        float2 halfSize = 0.5f * D.canvasSize * D.scale;
+        float2 centre = D.offset + halfSize;
+        float r = min(D.radius, min(halfSize.x, halfSize.y));
+        float2 q = abs(in.position.xy - centre) - (halfSize - r);
+        float d = length(max(q, float2(0.0f))) - r;
+        c = mix(c, gutter, saturate(d + 0.5f));
+    }
+    return c;
 }

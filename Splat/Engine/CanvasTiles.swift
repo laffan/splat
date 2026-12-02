@@ -226,6 +226,24 @@ final class InkScheduler {
         }
         slowPending.removeAll()
         slowCursor = 0
+        // Step times from before are of no tile now (and may be of
+        // another clock: a redraw runs on its own).
+        for t in lastStep.indices { lastStep[t] = 0 }
+        lastFast = -.infinity
+        lastSlow = -.infinity
+    }
+
+    /// The clock the tiles are planned on jumps by `delta`: a redraw's
+    /// simulated clock takes over, or hands back to the live one. Every
+    /// time kept moves with it, so wet ink carries on drying at its pace.
+    /// (Without this a redraw, whose clock runs behind the live one, never
+    /// stepped its ink: strokes stayed as laid down, as if dried at once.)
+    func shiftClock(by delta: Double) {
+        guard delta.isFinite, delta != 0 else { return }
+        for t in tracked.indices where freshUntil[t] > 0 { freshUntil[t] += delta }
+        for t in lastStep.indices where lastStep[t] > 0 { lastStep[t] = max(lastStep[t] + delta, 1e-9) }
+        lastFast += delta
+        lastSlow += delta
     }
 
     /// Every tile that may hold wet ink or damp fibres (for Dry).
@@ -247,12 +265,15 @@ final class InkScheduler {
             if fresh || s & Self.wet != 0 { grid.addHalo(around: t, to: &wetSet) }
             if s & Self.moist != 0 { damp.append(t) }
         }
+        // A clock that went back (never expected; see shiftClock) restarts
+        // the schedule rather than stopping it.
+        if now < lastFast { lastFast = -.infinity; lastSlow = -.infinity }
         let fastDue = now - lastFast >= Self.fastInterval - 0.001
         if fastDue { lastFast = now } else { fastSet.clear() }
         let slowDue = fastDue && now - lastSlow >= Self.slowInterval
         func dt(_ t: Int, cap: Double) -> Float {
             let last = lastStep[t]
-            let step = last > 0 ? min(max(now - last, 0), cap) : 1.0 / 60.0
+            let step = last > 0 && now >= last ? min(now - last, cap) : 1.0 / 60.0
             lastStep[t] = now
             return Float(step)
         }

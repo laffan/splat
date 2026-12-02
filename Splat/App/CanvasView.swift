@@ -1,8 +1,9 @@
 // CanvasView.swift
 //
 // The Metal view that receives Apple Pencil input. Finger touches are
-// ignored (palm rejection for free); in the Simulator, mouse/finger input is
-// accepted so the app can be clicked through.
+// ignored for drawing (palm rejection for free) but drag with the move tool,
+// as does a mouse; in the Simulator, mouse/finger input is accepted so the
+// app can be clicked through.
 
 import MetalKit
 import UIKit
@@ -20,8 +21,8 @@ final class CanvasView: MTKView {
     /// has not moved yet does not count; see Renderer.isMoving).
     var isDrawing: Bool { activeTouch != nil && moveStart == nil }
 
-    /// The move tool: the Pencil (or one finger) drags the marks across the
-    /// paper instead of drawing.
+    /// The move tool: the Pencil, one finger or a mouse drags the marks
+    /// across the paper instead of drawing.
     var moveMode = false
     /// Where a move-tool drag started (view points), until it ends.
     private var moveStart: CGPoint?
@@ -46,7 +47,9 @@ final class CanvasView: MTKView {
         #if targetEnvironment(simulator)
         return true
         #else
-        return t.type == .pencil || (moveMode && t.type == .direct)
+        // The move tool also takes a finger, or a mouse or trackpad click
+        // (an indirect pointer, as the app supports indirect input).
+        return t.type == .pencil || (moveMode && (t.type == .direct || t.type == .indirectPointer))
         #endif
     }
 

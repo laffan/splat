@@ -1,6 +1,8 @@
 // DocumentLibrary.swift
 //
-// Saved drawings (DocumentBrowser.swift shows them). Each drawing is four files in
+// Saved drawings (DocumentBrowser.swift shows them), as notebooks and
+// scraps. A notebook is a list of pages of one size; a scrap is a single
+// drawing of any size. Every drawing (a page or a scrap) is four files in
 // Application Support/Drawings, named by its id:
 //   <id>.splat  the recorded strokes (StrokeDocument.encoded)
 //   <id>.json   name, canvas size and last edit, so the list opens
@@ -8,10 +10,14 @@
 //   <id>.jpg    a thumbnail of the canvas
 //   <id>.canvas the canvas as it was left (CanvasSnapshot, LZFSE), so the
 //               drawing opens without being redrawn
+// and each notebook one more, <id>.notebook (JSON: name, page size and its
+// pages in order). A drawing in no notebook is a scrap, so drawings saved
+// before notebooks existed are scraps.
 // Writes go through one background queue, in order, atomically; saved
 // canvases through a second one, so compressing them never holds up the
 // strokes.
 
+import Compression
 import UIKit
 
 final class DocumentLibrary {
@@ -23,6 +29,43 @@ final class DocumentLibrary {
         var height: Int
         var modified: Date
     }
+
+    /// A notebook: pages of one size, in order.
+    struct Notebook: Codable {
+        var id: UUID
+        var name: String
+        /// Page size in reference pixels, and canvas pixels per reference
+        /// pixel (StrokeDocument.size and .scale of every new page).
+        var width: Float
+        var height: Float
+        var scale: Float
+        var pages: [UUID]
+        /// The page last open, which the notebook opens to.
+        var currentPage: UUID?
+        var modified: Date
+
+        var size: SIMD2<Float> { SIMD2<Float>(width, height) }
+        var canvasSize: (width: Int, height: Int) { StrokeDocument.canvasSize(size: size, scale: scale) }
+        /// The page it opens to.
+        var openPage: UUID? { currentPage.flatMap { pages.contains($0) ? $0 : nil } ?? pages.first }
+    }
+
+    /// What the main page lists: notebooks and scraps, most recent first.
+    enum Item {
+        case notebook(Notebook)
+        case scrap(Entry)
+
+        var modified: Date {
+            switch self {
+            case .notebook(let n): return n.modified
+            case .scrap(let e): return e.modified
+            }
+        }
+    }
+
+    private(set) var notebooks: [Notebook] = []
+    /// Notebooks and scraps, most recently edited first.
+    private(set) var items: [Item] = []
 
     private let folder: URL
     private let queue = DispatchQueue(label: "splat.documents", qos: .utility)
@@ -52,6 +95,87 @@ final class DocumentLibrary {
             return e
         }
         entries.sort { $0.modified > $1.modified }
+        let present = Set(entries.map(\.id))
+        notebooks = files.filter { $0.pathExtension == "notebook" }.compactMap { f in
+            guard let data = try? Data(contentsOf: f), var n = try? decoder.decode(Notebook.self, from: data) else {
+                return nil
+            }
+            n.pages = n.pages.filter { present.contains($0) }
+            return n
+        }
+        rebuildItems()
+    }
+
+    private func rebuildItems() {
+        let paged = Set(notebooks.flatMap(\.pages))
+        items = notebooks.map { Item.notebook($0) } + entries.filter { !paged.contains($0.id) }.map { Item.scrap($0) }
+        items.sort { $0.modified > $1.modified }
+    }
+
+    func notebook(_ id: UUID) -> Notebook? { notebooks.first { $0.id == id } }
+
+    /// The notebook a drawing is a page of (nil for a scrap).
+    func notebook(ofPage id: UUID) -> Notebook? { notebooks.first { $0.pages.contains(id) } }
+
+    func entry(_ id: UUID) -> Entry? { entries.first { $0.id == id } }
+
+    private func writeNotebook(_ n: Notebook) {
+        if let i = notebooks.firstIndex(where: { $0.id == n.id }) { notebooks[i] = n } else { notebooks.append(n) }
+        rebuildItems()
+        let target = url(n.id, "notebook")
+        queue.async {
+            if let data = try? JSONEncoder().encode(n) { try? data.write(to: target, options: .atomic) }
+        }
+    }
+
+    /// A new notebook with no pages yet (the first is added at once).
+    func createNotebook(name: String, size: SIMD2<Float>, scale: Float) -> Notebook {
+        let n = Notebook(id: UUID(), name: name, width: size.x, height: size.y, scale: scale, pages: [],
+                         currentPage: nil, modified: Date())
+        writeNotebook(n)
+        return n
+    }
+
+    /// Adds a drawing as the notebook's last page (save the drawing too).
+    func addPage(_ page: UUID, to notebookID: UUID) {
+        guard var n = notebook(notebookID), !n.pages.contains(page) else { return }
+        n.pages.append(page)
+        n.currentPage = page
+        n.modified = Date()
+        writeNotebook(n)
+    }
+
+    /// Remembers the page a notebook was last open at.
+    func setCurrentPage(_ page: UUID) {
+        guard var n = notebook(ofPage: page), n.currentPage != page else { return }
+        n.currentPage = page
+        writeNotebook(n)
+    }
+
+    /// Deletes one page of a notebook.
+    func deletePage(_ page: UUID) {
+        if var n = notebook(ofPage: page) {
+            n.pages.removeAll { $0 == page }
+            if n.currentPage == page { n.currentPage = nil }
+            writeNotebook(n)
+        }
+        delete(page)
+    }
+
+    /// Deletes a notebook and all its pages.
+    func deleteNotebook(_ id: UUID) {
+        guard let n = notebook(id) else { return }
+        for page in n.pages { delete(page) }
+        notebooks.removeAll { $0.id == id }
+        rebuildItems()
+        let target = url(id, "notebook")
+        queue.async { try? FileManager.default.removeItem(at: target) }
+    }
+
+    func renameNotebook(_ id: UUID, to name: String) {
+        guard var n = notebook(id) else { return }
+        n.name = name
+        writeNotebook(n)
     }
 
     func contains(_ id: UUID) -> Bool { entries.contains { $0.id == id } }
@@ -75,6 +199,12 @@ final class DocumentLibrary {
         if let i = entries.firstIndex(where: { $0.id == doc.id }) { entries.remove(at: i) }
         entries.insert(entry, at: 0)
         entries.sort { $0.modified > $1.modified }
+        if var n = notebook(ofPage: doc.id), doc.modified > n.modified {
+            n.modified = doc.modified
+            writeNotebook(n)
+        } else {
+            rebuildItems()
+        }
         let strokesURL = url(doc.id, "splat"), infoURL = url(doc.id, "json")
         queue.async {
             try? data.write(to: strokesURL, options: .atomic)
@@ -104,12 +234,39 @@ final class DocumentLibrary {
     }
 
     /// Saves the canvas as it stands (Renderer.snapshot) beside its strokes.
+    /// The canvas is compressed as it is written, a few megabytes at a
+    /// time, so a large one is never held twice.
     func saveCanvas(_ id: UUID, _ snapshot: CanvasSnapshot) {
         let target = url(id, "canvas")
         canvasQueue.async {
-            let raw = snapshot.encoded() as NSData
-            guard let packed = try? raw.compressed(using: .lzfse) else { return }
-            try? (packed as Data).write(to: target, options: .atomic)
+            let files = FileManager.default
+            let partial = target.deletingPathExtension().appendingPathExtension("canvas-partial")
+            files.createFile(atPath: partial.path, contents: nil)
+            guard let handle = try? FileHandle(forWritingTo: partial) else { return }
+            var written = false
+            do {
+                let filter = try OutputFilter(.compress, using: .lzfse, bufferCapacity: 1 << 20) { chunk in
+                    if let chunk = chunk { try handle.write(contentsOf: chunk) }
+                }
+                try filter.write(snapshot.header())
+                let payload = snapshot.payload
+                let piece = 8 << 20
+                var at = payload.startIndex
+                while at < payload.endIndex {
+                    let next = min(at + piece, payload.endIndex)
+                    try filter.write(payload[at..<next])
+                    at = next
+                }
+                try filter.finalize()
+                written = true
+            } catch {}
+            try? handle.close()
+            guard written else { try? files.removeItem(at: partial); return }
+            if files.fileExists(atPath: target.path) {
+                if (try? files.replaceItemAt(target, withItemAt: partial)) == nil { try? files.removeItem(at: partial) }
+            } else if (try? files.moveItem(at: partial, to: target)) == nil {
+                try? files.removeItem(at: partial)
+            }
         }
     }
 
@@ -120,9 +277,26 @@ final class DocumentLibrary {
 
     /// The saved canvas, if there is one and it can be read (background).
     private func readCanvas(_ id: UUID) -> CanvasSnapshot? {
-        guard let packed = try? Data(contentsOf: url(id, "canvas"), options: .mappedIfSafe),
-              let raw = try? (packed as NSData).decompressed(using: .lzfse) else { return nil }
+        guard let packed = try? Data(contentsOf: url(id, "canvas"), options: .mappedIfSafe) else { return nil }
+        // Decompressed as a stream (as it is written); NSData's one-shot
+        // form is kept for canvases it wrote.
+        if let raw = Self.decompress(packed), let snap = CanvasSnapshot.decode(raw) { return snap }
+        guard let raw = try? (packed as NSData).decompressed(using: .lzfse) else { return nil }
         return CanvasSnapshot.decode(raw as Data)
+    }
+
+    private static func decompress(_ packed: Data) -> Data? {
+        var at = packed.startIndex
+        guard let filter = try? InputFilter(.decompress, using: .lzfse, bufferCapacity: 1 << 20, readingFrom: { length in
+            let end = min(at + length, packed.endIndex)
+            defer { at = end }
+            return end > at ? packed[at..<end] : nil
+        }) else { return nil }
+        var out = Data()
+        do {
+            while let page = try filter.readData(ofLength: 8 << 20) { out.append(page) }
+        } catch { return nil }
+        return out.isEmpty ? nil : out
     }
 
     /// Reads a drawing's strokes, and its saved canvas, in the background.
@@ -159,6 +333,7 @@ final class DocumentLibrary {
         guard let i = entries.firstIndex(where: { $0.id == id }) else { return }
         entries[i].name = name
         let entry = entries[i]
+        rebuildItems()
         let infoURL = url(id, "json")
         queue.async {
             if let info = try? JSONEncoder().encode(entry) { try? info.write(to: infoURL, options: .atomic) }
@@ -167,19 +342,23 @@ final class DocumentLibrary {
 
     func delete(_ id: UUID) {
         entries.removeAll { $0.id == id }
+        rebuildItems()
         let urls = ["splat", "json", "jpg"].map { url(id, $0) }
         let canvas = url(id, "canvas")
         queue.async { for u in urls { try? FileManager.default.removeItem(at: u) } }
         canvasQueue.async { try? FileManager.default.removeItem(at: canvas) }
     }
 
-    /// "Document N", one more than the highest N in use.
-    func nextName() -> String {
-        let used = entries.compactMap { e -> Int? in
-            guard e.name.hasPrefix("Document ") else { return nil }
-            return Int(e.name.dropFirst("Document ".count))
+    /// "Scrap N" (or another word), one more than the highest N in use
+    /// among scraps and notebooks.
+    func nextName(_ word: String = "Scrap") -> String {
+        let prefix = word + " "
+        let names = entries.map(\.name) + notebooks.map(\.name)
+        let used = names.compactMap { name -> Int? in
+            guard name.hasPrefix(prefix) else { return nil }
+            return Int(name.dropFirst(prefix.count))
         }
-        return "Document \((used.max() ?? 0) + 1)"
+        return "\(prefix)\((used.max() ?? 0) + 1)"
     }
 
     /// Waits for every queued write (when the app is about to be suspended).
