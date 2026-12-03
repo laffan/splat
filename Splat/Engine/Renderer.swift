@@ -204,8 +204,11 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// Redraw progress 0...1, then nil when it has finished (main thread).
     var onRedrawProgress: ((Double?) -> Void)?
     // View transform: zoom relative to fit; centre in canvas pixels.
-    private var viewZoom: Float = 1
-    private var viewCenter: SIMD2<Float>?
+    private var viewZoom: Float = 1 { didSet { if viewZoom != oldValue { onViewChanged?() } } }
+    private var viewCenter: SIMD2<Float>? { didSet { if viewCenter != oldValue { onViewChanged?() } } }
+    /// The canvas moved on screen (zoom, pan, a new size): views that
+    /// follow something on it (a guide's menu) lay themselves out again.
+    var onViewChanged: (() -> Void)?
 
     /// Message for the UI if Metal setup failed.
     private(set) var setupError: String?
@@ -345,6 +348,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         case place(Piece, at: PiecePose, torn: Bool)
         case pieceAbort(Piece)
         case tear(Piece, from: SIMD3<Float>, to: SIMD3<Float>, scale: Float)
+        /// Cut marks as a picture, for a guide (k_pieceRaster).
+        case pieceRaster(Piece, completion: (CGImage?) -> Void)
     }
     private var edits: [Edit] = [.surface(.flat), .clear]
     private var needsFullComposite = true
@@ -369,6 +374,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         let i = SIMD4<Float>(Float(top), Float(left), Float(bottom), Float(right)) * Float(scale)
         guard i != displayInsets else { return }
         displayInsets = i
+        onViewChanged?()
         if viewCenter != nil { viewCenter = clampCenter(viewCenter!) }
         needsPresent = true
     }
@@ -383,7 +389,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         w = max(w, 1); h = max(h, 1)
         return (SIMD2<Float>(i.y, i.x), SIMD2<Float>(w, h))
     }
-    private var drawableSize = CGSize.zero
+    private var drawableSize = CGSize.zero { didSet { if drawableSize != oldValue { onViewChanged?() } } }
 
     // MARK: Undo
 
@@ -441,7 +447,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         let names = ["k_paperInit", "k_canvasClear", "k_coarsePaper", "k_coarseClear", "k_pencil", "k_inkDeposit",
                      "k_inkFine", "k_inkCopy", "k_inkCoarse", "k_coarseCopy", "k_oilBrushLoad",
                      "k_oilBrush", "k_oilCanvas", "k_solvent", "k_dryAll", "k_composite", "k_shiftLayer",
-                     "k_liftPiece", "k_pieceFromImage", "k_placePiece", "k_tear"]
+                     "k_liftPiece", "k_pieceFromImage", "k_placePiece", "k_tear", "k_pieceRaster"]
         for n in names {
             guard let f = lib.makeFunction(name: n) else {
                 throw NSError(domain: "Splat", code: 2,
@@ -590,6 +596,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         guard replay == nil else { return }
         if strokes.isActive { strokeEnded(nil) }
         cancelPiece()
+        dropGuide()
         document.clear()
         documentEpoch = CACurrentMediaTime()
         enqueue(.clear)
@@ -830,6 +837,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         var tearOrigin: SIMD2<Float> { SIMD2<Float>(Float(origin.x), Float(origin.y)) }
 
         var isImage: Bool { if case .image = source { return true } else { return false } }
+        /// Held as the guide, or taken from it to be moved (Edit Guide).
+        var isGuide = false
 
         init(source: Source, base: MTLTexture, surf: MTLTexture?, stain: MTLTexture?, lead: MTLTexture?,
              mask: MTLTexture?, size: SIMD2<Float>, origin: SIMD2<Int>, pose: PiecePose) {
@@ -862,6 +871,148 @@ final class Renderer: NSObject, MTKViewDelegate {
     var pieceIsCut: Bool { piece.map { !$0.isImage } ?? false }
     /// Copy was used on the floating piece.
     var pieceIsCopied: Bool { piece?.copied ?? false }
+    /// The floating piece is the guide, taken up to be moved (Edit Guide).
+    var pieceIsGuide: Bool { piece?.isGuide ?? false }
+
+    // MARK: Guides
+
+    /// A pasted image or cut marks held over the canvas to work from: shown
+    /// (tinted, at an opacity) but not part of the drawing, which goes on
+    /// under it as usual, until it is released (placed on the page as an
+    /// image) or, taken up again with Edit Guide, cancelled. Cut marks
+    /// become a picture of themselves for it, and the marks stay where
+    /// they were. One at a time. Not saved with the drawing.
+    private var guide: Piece? {
+        didSet { needsPresent = true; onGuideChanged?() }
+    }
+    var hasGuide: Bool { guide != nil }
+    /// A guide was made, taken up or released (main thread).
+    var onGuideChanged: (() -> Void)?
+    /// The guide's tint (sRGB 0...1; nil: its own colours).
+    var guideTint: SIMD3<Float>? { didSet { needsPresent = true } }
+    /// How strongly the guide shows (0...1).
+    var guideOpacity: Float = 0.5 { didSet { needsPresent = true } }
+
+    /// The guide's corners in view points, clockwise from its top left.
+    func guideCorners(scale: CGFloat) -> [CGPoint]? {
+        guard let g = guide else { return nil }
+        return Renderer.corners(of: g).map { viewPoint(fromCanvasPoint: $0, scale: scale) }
+    }
+
+    /// Create Guide: the floating piece becomes the guide (a guide already
+    /// there is released first). A pasted image is the guide as it is; cut
+    /// marks go back where they were and a picture of them, as they float
+    /// (torn, turned, scaled), becomes the guide. `completion` (main queue)
+    /// says whether it was made; the piece is gone then either way but on
+    /// failure.
+    func makeGuide(completion: @escaping (Bool) -> Void) {
+        guard let p = piece, p.ready else { completion(false); return }
+        tearEnded()
+        tearing = nil
+        if p.isImage {
+            releaseGuide()
+            p.isGuide = true
+            piece = nil
+            guide = p
+            completion(true)
+            return
+        }
+        edits.append(.pieceRaster(p, completion: { [weak self, weak p] picture in
+            guard let self = self, let p = p, self.piece === p, let cg = picture,
+                  let placed = Renderer.placedImage(cg, maxSide: max(cg.width, cg.height)),
+                  let made = self.makeImagePiece(placed) else {
+                completion(false)
+                return
+            }
+            let g = made.piece
+            g.pose = p.pose
+            g.ready = true
+            g.isGuide = true
+            self.edits.append(.pieceImage(g, image: made.texture))
+            // The marks go back as they were (a copy's original is back already).
+            self.piece = nil
+            self.edits.append(.pieceAbort(p))
+            self.releaseGuide()
+            self.guide = g
+            completion(true)
+        }))
+        needsPresent = true
+    }
+
+    /// Edit Guide: the guide floats again as a piece, to be moved, turned,
+    /// scaled or torn; Create Guide holds it again, Place releases it and
+    /// Cancel drops it. False when something else is under way.
+    @discardableResult
+    func editGuide() -> Bool {
+        guard let g = guide, piece == nil, replay == nil, moveShift == nil else { return false }
+        if strokes.isActive { strokeEnded(nil) }
+        guide = nil
+        piece = g
+        return true
+    }
+
+    /// Release Guide: the guide is placed on the page where it is, as an
+    /// image (one step Undo takes back), and is a guide no more.
+    func releaseGuide() {
+        guard let g = guide else { return }
+        if strokes.isActive { strokeEnded(nil) }
+        guide = nil
+        guard case .image(let image) = g.source else { return }
+        let k = document.scale
+        document.recordImage(image, at: Placement(center: g.pose.center / k, scale: g.pose.scale / k,
+                                                  rotation: g.pose.rotation),
+                             tears: g.tears, time: documentTime(CACurrentMediaTime()))
+        edits.append(.place(g, at: g.pose, torn: true))
+        needsPresent = true
+    }
+
+    /// Drops the guide unplaced.
+    func dropGuide() {
+        guide = nil
+    }
+
+    private func encodePieceRaster(_ cb: MTLCommandBuffer, piece p: Piece, completion: @escaping (CGImage?) -> Void) {
+        let w = Int(p.size.x), h = Int(p.size.y)
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: max(w, 1), height: max(h, 1),
+                                                         mipmapped: false)
+        d.usage = [.shaderRead, .shaderWrite]
+        #if os(macOS)
+        d.storageMode = .managed
+        #else
+        d.storageMode = .shared
+        #endif
+        guard w > 0, h > 0, !p.isImage, let target = device.makeTexture(descriptor: d),
+              let enc = cb.makeComputeCommandEncoder() else {
+            DispatchQueue.main.async { completion(nil) }
+            return
+        }
+        bindPiece(enc, p)
+        enc.setTexture(p.tear ?? untorn, index: Int(TEX_PIECE_TEAR))
+        enc.setTexture(target, index: Int(TEX_PIECE_IMAGE))
+        dispatchRect(enc, "k_pieceRaster", width: w, height: h)
+        enc.endEncoding()
+        #if os(macOS)
+        if let blit = cb.makeBlitCommandEncoder() {
+            blit.synchronize(resource: target)
+            blit.endEncoding()
+        }
+        #endif
+        cb.addCompletedHandler { _ in
+            var bytes = [UInt8](repeating: 0, count: w * h * 4)
+            bytes.withUnsafeMutableBytes { b in
+                target.getBytes(b.baseAddress!, bytesPerRow: w * 4, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+            }
+            var picture: CGImage?
+            if let space = CGColorSpace(name: CGColorSpace.sRGB),
+               let provider = CGDataProvider(data: Data(bytes) as CFData) {
+                picture = CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4,
+                                  space: space,
+                                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                                  provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+            }
+            DispatchQueue.main.async { completion(picture) }
+        }
+    }
 
     /// Cuts out the marks inside a closed outline drawn on the view (view
     /// points) and floats them. Everything wet dries first. `completion`
@@ -1338,6 +1489,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     func load(_ doc: StrokeDocument) {
         if strokes.isActive { strokeEnded(nil) }
         commitPiece()
+        releaseGuide()
         if replay == nil { document.elapsed = documentTime(CACurrentMediaTime()) }
         replay = nil
         enqueue(.load(doc))
@@ -1350,6 +1502,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         guard let snap = snapshot, canRestore(snap, for: doc) else { load(doc); return }
         if strokes.isActive { strokeEnded(nil) }
         commitPiece()
+        releaseGuide()
         if replay == nil { document.elapsed = documentTime(CACurrentMediaTime()) }
         replay = nil
         enqueue(.restore(doc, snap))
@@ -2045,6 +2198,10 @@ final class Renderer: NSObject, MTKViewDelegate {
                 encodeLift(cb, compute: &compute, piece: p, completion: completion)
             case .pieceImage(let p, let image):
                 encodePieceImage(encoder(), piece: p, image: image)
+            case .pieceRaster(let p, let completion):
+                compute?.endEncoding()
+                compute = nil
+                encodePieceRaster(cb, piece: p, completion: completion)
             case .tear(let p, let a, let b, let scale):
                 encodeTear(encoder(), piece: p, from: a, to: b, scale: scale)
             case .place(let p, let pose, let torn):
@@ -2163,6 +2320,16 @@ final class Renderer: NSObject, MTKViewDelegate {
                     du.wellRadius = max(w.radius, 0.5)
                 }
                 let floating = piece.flatMap { p in emptyPiece.map { (p, $0) } }
+                if let g = guide {
+                    let G = pieceUniforms(g)
+                    du.guide = 1
+                    du.guideCenter = G.center
+                    du.guideAxisX = G.axisX
+                    du.guideAxisY = G.axisY
+                    du.guideSize = G.size
+                    du.guideOpacity = guideOpacity
+                    if let t = guideTint { du.guideTint = SIMD4<Float>(Renderer.linear(t), 1) }
+                }
                 if let f = floating {
                     let P = pieceUniforms(f.0)
                     du.floating = 1
@@ -2185,6 +2352,8 @@ final class Renderer: NSObject, MTKViewDelegate {
                 re.setFragmentTexture(floating?.0.lead ?? empty, index: 6)
                 re.setFragmentTexture(backdrop ?? display, index: 7)
                 re.setFragmentTexture(floating?.0.tear ?? untorn, index: 8)
+                re.setFragmentTexture(guide?.base ?? empty, index: 9)
+                re.setFragmentTexture(guide?.tear ?? untorn, index: 10)
                 du.backdrop = backdrop == nil ? 0 : 1
                 if backdrop != nil {
                     re.setFragmentBytes(&du, length: MemoryLayout<SplatDisplayUniforms>.stride, index: 0)
@@ -2754,7 +2923,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         du.scale = Float(tw) / Float(w)
         re.setRenderPipelineState(pipe)
         re.setFragmentBytes(&du, length: MemoryLayout<SplatDisplayUniforms>.stride, index: 0)
-        for i in 0...8 { re.setFragmentTexture(display, index: i) }
+        for i in 0...10 { re.setFragmentTexture(display, index: i) }
         re.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         re.endEncoding()
         let blit = cb.makeBlitCommandEncoder()!

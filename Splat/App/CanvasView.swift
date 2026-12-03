@@ -6,7 +6,8 @@
 // mouse/finger input is accepted so the app can be clicked through.
 //
 // PieceOverlay, below, is the frame and handles around a cut-out or pasted
-// piece while it is moved, turned and scaled into place.
+// piece while it is moved, turned and scaled into place. GuideOverlay is
+// the menu button that rides a guide's corner, and its menu.
 
 import MetalKit
 import UIKit
@@ -281,7 +282,15 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
     var onRemove: (() -> Void)?
     /// Tear or Finish Tearing was pressed.
     var onTear: (() -> Void)?
+    /// Create Guide (or, for a guide being moved, Done) was pressed, or,
+    /// for a guide, the canvas outside the frame was tapped.
+    var onGuide: (() -> Void)?
     private let copyButton: UIButton
+    private let cancelButton: UIButton
+    private let guideButton: UIButton
+    private let placeButton: UIButton
+    /// The piece is the guide, taken up to be moved (Edit Guide).
+    private var editingGuide = false
     private let tearButton: UIButton
     private let removeButton: UIButton
     /// Over Finish Tearing while tearing: the tear's Size and Scale.
@@ -325,6 +334,18 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         remove.cornerStyle = .capsule
         remove.baseForegroundColor = .systemRed
         removeButton = UIButton(configuration: remove)
+        var cancel = UIButton.Configuration.gray()
+        cancel.title = "Cancel"
+        cancel.cornerStyle = .capsule
+        cancelButton = UIButton(configuration: cancel)
+        var guide = UIButton.Configuration.gray()
+        guide.title = "Create Guide"
+        guide.cornerStyle = .capsule
+        guideButton = UIButton(configuration: guide)
+        var place = UIButton.Configuration.filled()
+        place.title = "Place"
+        place.cornerStyle = .capsule
+        placeButton = UIButton(configuration: place)
         super.init(frame: frame)
         backgroundColor = .clear
         frameShade.strokeColor = UIColor(white: 0, alpha: 0.45).cgColor
@@ -351,20 +372,14 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         }
         gestures = [drag, pinch, twist, tap]
 
-        var cancel = UIButton.Configuration.gray()
-        cancel.title = "Cancel"
-        cancel.cornerStyle = .capsule
-        let cancelButton = UIButton(configuration: cancel)
         cancelButton.addAction(UIAction { [weak self] _ in self?.onCancel?() }, for: .touchUpInside)
-        var place = UIButton.Configuration.filled()
-        place.title = "Place"
-        place.cornerStyle = .capsule
-        let placeButton = UIButton(configuration: place)
+        guideButton.addAction(UIAction { [weak self] _ in self?.onGuide?() }, for: .touchUpInside)
         placeButton.addAction(UIAction { [weak self] _ in self?.onPlace?() }, for: .touchUpInside)
         copyButton.addAction(UIAction { [weak self] _ in self?.onCopy?() }, for: .touchUpInside)
         removeButton.addAction(UIAction { [weak self] _ in self?.onRemove?() }, for: .touchUpInside)
         tearButton.addAction(UIAction { [weak self] _ in self?.onTear?() }, for: .touchUpInside)
-        let bar = UIStackView(arrangedSubviews: [cancelButton, copyButton, tearButton, removeButton, placeButton])
+        let bar = UIStackView(arrangedSubviews: [cancelButton, copyButton, tearButton, removeButton, guideButton,
+                                              placeButton])
         bar.axis = .horizontal
         bar.spacing = 12
         bar.translatesAutoresizingMaskIntoConstraints = false
@@ -451,12 +466,24 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
     /// used once (after it, the frame holds the copy). Tear shows for
     /// both; while tearing it reads Finish Tearing, and Copy and Remove
     /// wait.
-    func update(cut: Bool, copied: Bool, tearing: Bool) {
-        copyButton.isHidden = !cut
-        removeButton.isHidden = !cut
+    ///
+    /// For the guide taken up to be moved (`guide`), the bar is Tear,
+    /// Delete Guide, Done (back to a guide, as a tap outside the frame
+    /// does) and Release Guide (placed on the page). Otherwise Create Guide
+    /// sits before Place.
+    func update(cut: Bool, copied: Bool, tearing: Bool, guide: Bool = false) {
+        editingGuide = guide
+        cancelButton.isHidden = guide
+        copyButton.isHidden = !cut || guide
+        removeButton.isHidden = !cut && !guide
         copyButton.isEnabled = !copied && !tearing
         removeButton.isEnabled = !tearing
+        guideButton.isEnabled = !tearing
+        placeButton.isEnabled = !tearing
         copyButton.configuration?.title = copied ? "Copied" : "Copy"
+        removeButton.configuration?.title = guide ? "Delete Guide" : "Remove"
+        guideButton.configuration = Self.barButton(guide ? "Done" : "Create Guide", filled: guide)
+        placeButton.configuration = Self.barButton(guide ? "Release Guide" : "Place", filled: !guide)
         tearButton.configuration?.title = tearing ? "Finish Tearing" : "Tear"
         tearButton.configuration?.baseForegroundColor = tearing ? .white : nil
         tearButton.configuration?.baseBackgroundColor = tearing ? .tintColor : nil
@@ -473,6 +500,13 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
             tearPanel.isHidden = !tearing
             refresh()
         }
+    }
+
+    private static func barButton(_ title: String, filled: Bool) -> UIButton.Configuration {
+        var c = filled ? UIButton.Configuration.filled() : UIButton.Configuration.gray()
+        c.title = title
+        c.cornerStyle = .capsule
+        return c
     }
 
     // Touches stop here: none reach the canvas view to draw or cut. While
@@ -649,7 +683,7 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
 
     @objc private func tapped(_ g: UITapGestureRecognizer) {
         let p = g.location(in: self)
-        if grabKind(at: p) == nil { onPlace?() }
+        if grabKind(at: p) == nil { if editingGuide { onGuide?() } else { onPlace?() } }
     }
 
     func gestureRecognizer(_ g: UIGestureRecognizer,
@@ -660,5 +694,266 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
     func gestureRecognizer(_ g: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
         // The buttons take their own taps.
         !(touch.view is UIControl) && !(touch.view?.superview is UIControl)
+    }
+}
+
+/// The guide's menu: a button at the guide's top right corner and, when it
+/// is tapped, a panel with the guide's tint (none, or a hue), its opacity,
+/// Edit Guide and Release Guide. Everywhere else, touches go through to the
+/// canvas, which is drawn on as usual under the guide.
+final class GuideOverlay: UIView {
+    weak var renderer: Renderer?
+    var onEdit: (() -> Void)?
+    var onRelease: (() -> Void)?
+
+    private let menuButton = UIButton(type: .system)
+    private let panel = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterial))
+    private let noTint = UIButton(type: .system)
+    private let hues = HueStrip()
+    private let opacity = UISlider()
+    private let opacityValue = UILabel()
+    private var corners: [CGPoint] = []
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        var menu = UIButton.Configuration.filled()
+        menu.image = UIImage(systemName: "line.3.horizontal")
+        menu.cornerStyle = .capsule
+        menuButton.configuration = menu
+        menuButton.accessibilityLabel = "Guide"
+        menuButton.frame = CGRect(x: 0, y: 0, width: 36, height: 36)
+        menuButton.addAction(UIAction { [weak self] _ in self?.togglePanel() }, for: .touchUpInside)
+        addSubview(menuButton)
+        buildPanel()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not used")
+    }
+
+    private func buildPanel() {
+        panel.layer.cornerRadius = 14
+        panel.clipsToBounds = true
+        panel.isHidden = true
+
+        var none = UIButton.Configuration.gray()
+        none.title = "None"
+        none.cornerStyle = .capsule
+        noTint.configuration = none
+        noTint.addAction(UIAction { [weak self] _ in self?.setTint(nil) }, for: .touchUpInside)
+        hues.accessibilityLabel = "Tint"
+        hues.addAction(UIAction { [weak self] _ in
+            guard let self = self else { return }
+            self.setTint(self.hues.hue)
+        }, for: .valueChanged)
+        let tintLabel = Self.label("Tint")
+        let tintRow = UIStackView(arrangedSubviews: [tintLabel, noTint, hues])
+        tintRow.spacing = 10
+        tintRow.alignment = .center
+        hues.heightAnchor.constraint(equalToConstant: 28).isActive = true
+
+        opacity.minimumValue = 0.05
+        opacity.maximumValue = 1
+        opacity.accessibilityLabel = "Guide opacity"
+        opacity.addAction(UIAction { [weak self] _ in self?.opacitySlid() }, for: .valueChanged)
+        opacityValue.font = .monospacedDigitSystemFont(ofSize: 15, weight: .regular)
+        opacityValue.textAlignment = .right
+        opacityValue.widthAnchor.constraint(equalToConstant: 48).isActive = true
+        let opacityRow = UIStackView(arrangedSubviews: [Self.label("Opacity"), opacity, opacityValue])
+        opacityRow.spacing = 10
+        opacityRow.alignment = .center
+
+        var edit = UIButton.Configuration.gray()
+        edit.title = "Edit Guide"
+        edit.cornerStyle = .capsule
+        let editButton = UIButton(configuration: edit)
+        editButton.addAction(UIAction { [weak self] _ in self?.closePanel(); self?.onEdit?() }, for: .touchUpInside)
+        var release = UIButton.Configuration.filled()
+        release.title = "Release Guide"
+        release.cornerStyle = .capsule
+        let releaseButton = UIButton(configuration: release)
+        releaseButton.addAction(UIAction { [weak self] _ in self?.closePanel(); self?.onRelease?() },
+                                for: .touchUpInside)
+        let buttons = UIStackView(arrangedSubviews: [editButton, releaseButton])
+        buttons.spacing = 12
+        buttons.distribution = .fillEqually
+
+        let column = UIStackView(arrangedSubviews: [tintRow, opacityRow, buttons])
+        column.axis = .vertical
+        column.spacing = 12
+        column.translatesAutoresizingMaskIntoConstraints = false
+        panel.contentView.addSubview(column)
+        NSLayoutConstraint.activate([
+            column.leadingAnchor.constraint(equalTo: panel.contentView.leadingAnchor, constant: 14),
+            column.trailingAnchor.constraint(equalTo: panel.contentView.trailingAnchor, constant: -14),
+            column.topAnchor.constraint(equalTo: panel.contentView.topAnchor, constant: 12),
+            column.bottomAnchor.constraint(equalTo: panel.contentView.bottomAnchor, constant: -12),
+        ])
+        addSubview(panel)
+    }
+
+    private static func label(_ text: String) -> UILabel {
+        let l = UILabel()
+        l.text = text
+        l.font = .preferredFont(forTextStyle: .subheadline)
+        l.widthAnchor.constraint(equalToConstant: 60).isActive = true
+        return l
+    }
+
+    private func setTint(_ hue: CGFloat?) {
+        if let h = hue {
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0
+            UIColor(hue: h, saturation: 1, brightness: 1, alpha: 1).getRed(&r, green: &g, blue: &b, alpha: nil)
+            renderer?.guideTint = SIMD3<Float>(Float(r), Float(g), Float(b))
+        } else {
+            renderer?.guideTint = nil
+        }
+        showValues()
+    }
+
+    private func opacitySlid() {
+        renderer?.guideOpacity = opacity.value
+        showValues()
+    }
+
+    private func showValues() {
+        let tinted = renderer?.guideTint != nil
+        hues.showsThumb = tinted
+        noTint.configuration?.baseForegroundColor = tinted ? nil : .white
+        noTint.configuration?.baseBackgroundColor = tinted ? nil : .tintColor
+        opacityValue.text = "\(Int((opacity.value * 100).rounded()))%"
+    }
+
+    private func togglePanel() {
+        if panel.isHidden {
+            opacity.value = renderer?.guideOpacity ?? opacity.value
+            showValues()
+            panel.isHidden = false
+            layoutPanel()
+        } else {
+            closePanel()
+        }
+    }
+
+    func closePanel() {
+        panel.isHidden = true
+    }
+
+    // Only the button and the open panel take touches; a touch anywhere
+    // else closes the panel and goes on to the canvas.
+    override func point(inside p: CGPoint, with event: UIEvent?) -> Bool {
+        guard !isHidden else { return false }
+        if !menuButton.isHidden, menuButton.frame.insetBy(dx: -6, dy: -6).contains(p) { return true }
+        if !panel.isHidden {
+            if panel.frame.contains(p) { return true }
+            DispatchQueue.main.async { [weak self] in self?.closePanel() }
+        }
+        return false
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        refresh()
+    }
+
+    /// Moves the button (and the panel with it) to where the guide now sits
+    /// on screen; hides them when there is no guide.
+    func refresh() {
+        corners = renderer?.guideCorners(scale: (superview ?? self).contentScaleFactor) ?? []
+        guard corners.count == 4 else {
+            menuButton.isHidden = true
+            closePanel()
+            return
+        }
+        menuButton.isHidden = false
+        // Off the top right corner, away from the centre, kept on screen.
+        let c = CGPoint(x: corners.map(\.x).reduce(0, +) / 4, y: corners.map(\.y).reduce(0, +) / 4)
+        let k = corners[1]
+        var n = CGPoint(x: k.x - c.x, y: k.y - c.y)
+        let len = hypot(n.x, n.y)
+        n = len > 0.01 ? CGPoint(x: n.x / len, y: n.y / len) : CGPoint(x: 0.7, y: -0.7)
+        let half = menuButton.bounds.width / 2
+        let area = bounds.inset(by: safeAreaInsets).insetBy(dx: half + 8, dy: half + 8)
+        var at = CGPoint(x: k.x + n.x * 26, y: k.y + n.y * 26)
+        if area.width > 0, area.height > 0 {
+            at.x = min(max(at.x, area.minX), area.maxX)
+            at.y = min(max(at.y, area.minY), area.maxY)
+        }
+        menuButton.center = at
+        if !panel.isHidden { layoutPanel() }
+    }
+
+    /// The panel hangs below the button (above it near the bottom), inside
+    /// the screen.
+    private func layoutPanel() {
+        let size = panel.systemLayoutSizeFitting(CGSize(width: 340, height: UIView.layoutFittingCompressedSize.height),
+                                                 withHorizontalFittingPriority: .required,
+                                                 verticalFittingPriority: .fittingSizeLevel)
+        let area = bounds.inset(by: safeAreaInsets).insetBy(dx: 12, dy: 12)
+        let b = menuButton.frame
+        var origin = CGPoint(x: b.maxX - size.width, y: b.maxY + 8)
+        if origin.y + size.height > area.maxY { origin.y = b.minY - 8 - size.height }
+        origin.x = min(max(origin.x, area.minX), max(area.minX, area.maxX - size.width))
+        origin.y = min(max(origin.y, area.minY), max(area.minY, area.maxY - size.height))
+        panel.frame = CGRect(origin: origin, size: size)
+    }
+}
+
+/// A strip of every hue, left to right; dragging along it picks one.
+final class HueStrip: UIControl {
+    private(set) var hue: CGFloat = 0
+    var showsThumb = false { didSet { thumb.isHidden = !showsThumb } }
+    private let strip = CAGradientLayer()
+    private let thumb = CALayer()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        strip.startPoint = CGPoint(x: 0, y: 0.5)
+        strip.endPoint = CGPoint(x: 1, y: 0.5)
+        strip.colors = (0...6).map { UIColor(hue: CGFloat($0) / 6, saturation: 1, brightness: 1, alpha: 1).cgColor }
+        strip.cornerRadius = 6
+        layer.addSublayer(strip)
+        thumb.borderColor = UIColor.white.cgColor
+        thumb.borderWidth = 3
+        thumb.shadowOpacity = 0.4
+        thumb.shadowRadius = 2
+        thumb.shadowOffset = .zero
+        thumb.isHidden = true
+        layer.addSublayer(thumb)
+        widthAnchor.constraint(greaterThanOrEqualToConstant: 140).isActive = true
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not used")
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        strip.frame = bounds.insetBy(dx: 0, dy: 4)
+        let d = bounds.height
+        thumb.frame = CGRect(x: hue * bounds.width - d / 2, y: 0, width: d, height: d)
+        thumb.cornerRadius = d / 2
+        thumb.backgroundColor = UIColor(hue: hue, saturation: 1, brightness: 1, alpha: 1).cgColor
+        CATransaction.commit()
+    }
+
+    private func pick(_ t: UITouch) {
+        hue = min(max(t.location(in: self).x / max(bounds.width, 1), 0), 0.999)
+        showsThumb = true
+        setNeedsLayout()
+        sendActions(for: .valueChanged)
+    }
+
+    override func beginTracking(_ t: UITouch, with event: UIEvent?) -> Bool {
+        pick(t)
+        return true
+    }
+
+    override func continueTracking(_ t: UITouch, with event: UIEvent?) -> Bool {
+        pick(t)
+        return true
     }
 }

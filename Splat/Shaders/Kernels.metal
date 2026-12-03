@@ -1050,6 +1050,34 @@ kernel void k_pieceFromImage(constant SplatPieceUniforms& P        [[buffer(BUF_
     pBase.write(splat::pieceImageBase(image.read(gid)), gid);
 }
 
+// Cut marks as a picture (for a guide, see Renderer.makeGuide): each
+// piece pixel as it looks over white, less what tearing took, as sRGB
+// with premultiplied alpha (what k_pieceFromImage reads back). Over the
+// piece's pixels.
+kernel void k_pieceRaster(constant SplatPieceUniforms& P            [[buffer(BUF_PIECE)]],
+                          texture2d<float, access::read> pBase       [[texture(TEX_PIECE_BASE)]],
+                          texture2d<float, access::read> pSurf       [[texture(TEX_PIECE_SURF)]],
+                          texture2d<float, access::read> pStain      [[texture(TEX_PIECE_STAIN)]],
+                          texture2d<float, access::read> pLead       [[texture(TEX_PIECE_LEAD)]],
+                          texture2d<float, access::sample> pTear     [[texture(TEX_PIECE_TEAR)]],
+                          texture2d<float, access::write> image      [[texture(TEX_PIECE_IMAGE)]],
+                          uint2 gid [[thread_position_in_grid]])
+{
+    if (float(gid.x) >= P.size.x || float(gid.y) >= P.size.y) return;
+    // The tear may be the 1 x 1 untorn texture: sampled, not read.
+    constexpr sampler e(filter::linear, address::clamp_to_edge);
+    float left = pTear.sample(e, (splat::toF2(gid) + 0.5f) / P.size).x;
+    splat::Piece piece;
+    piece.base = pBase.read(gid) * left;
+    piece.surf = pSurf.read(gid) * left;
+    piece.stain = pStain.read(gid) * left;
+    piece.lead = pLead.read(gid) * left;
+    float4 look = splat::pieceLook(piece);
+    float a = saturate(1.0f - look.w);
+    float3 rgb = a > 1e-4f ? splat::linearToSrgb(saturate(max(look.xyz, float3(0.0f)) / a)) * a : float3(0.0f);
+    image.write(splat::f4(rgb, a), gid);
+}
+
 // The tear tool: one stretch of a pull taken out of a floating piece's
 // tear, keeping the least of what was left and what it leaves. Over the
 // piece pixels in its reach (T.rect).
@@ -1281,7 +1309,9 @@ fragment float4 f_display(DisplayVertexOut in                     [[stage_in]],
                           texture2d<float, access::sample> pStain [[texture(5)]],
                           texture2d<float, access::sample> pLead  [[texture(6)]],
                           texture2d<float, access::sample> under  [[texture(7)]],
-                          texture2d<float, access::sample> pTear  [[texture(8)]])
+                          texture2d<float, access::sample> pTear  [[texture(8)]],
+                          texture2d<float, access::sample> gBase  [[texture(9)]],
+                          texture2d<float, access::sample> gTear  [[texture(10)]])
 {
     const float4 gutter = splat::f4(0.17f, 0.17f, 0.18f, 1.0f);
     float2 cp = (in.position.xy - D.offset) / D.scale;
@@ -1322,6 +1352,30 @@ fragment float4 f_display(DisplayVertexOut in                     [[stage_in]],
         if (q.x >= 0.0f && q.y >= 0.0f && q.x < D.canvasSize.x && q.y < D.canvasSize.y) {
             float4 m = displayTap(marks, q, D.canvasSize, footprint, n);
             c = splat::f4(splat::lerp(c.xyz * m.xyz, m.xyz, saturate(m.w)), 1.0f);
+        }
+    }
+    if (D.guide > 0.5f) {
+        // The guide, over the canvas and under a floating piece: an image
+        // laid at its opacity, its colours or (tinted) its darks in the
+        // tint and its lights white. Shown only, never drawn into the
+        // canvas or an export.
+        constexpr sampler s(filter::linear, address::clamp_to_zero);
+        constexpr sampler e(filter::linear, address::clamp_to_edge);
+        float2 d = cp - D.guideCenter;
+        float2 q = splat::f2(dot(D.guideAxisX, d), dot(D.guideAxisY, d)) + D.guideSize * 0.5f;
+        if (q.x > -2.0f && q.y > -2.0f && q.x < D.guideSize.x + 2.0f && q.y < D.guideSize.y + 2.0f) {
+            float2 uv = q / D.guideSize;
+            float4 b = gBase.sample(s, uv) * gTear.sample(e, uv).x;
+            float a = saturate(b.w) * saturate(D.guideOpacity);
+            if (a > 0.0f) {
+                float3 col = max(b.xyz, float3(0.0f)) / max(b.w, 1e-4f);
+                if (D.guideTint.w > 0.5f) {
+                    float L = saturate(dot(col, splat::f3(0.2126f, 0.7152f, 0.0722f)));
+                    col = splat::lerp(D.guideTint.xyz, splat::f3(1.0f, 1.0f, 1.0f), L);
+                }
+                float3 under = splat::srgbToLinear(c.xyz);
+                c = splat::f4(splat::linearToSrgb(splat::lerp(under, col, a)), c.w);
+            }
         }
     }
     if (D.floating > 0.5f) {

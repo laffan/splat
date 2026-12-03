@@ -230,7 +230,22 @@ typedef struct {
     // x1, y1). Zoomed in, the canvas is shown only inside it, so its edge
     // stays where it was. Off when x1 <= x0.
     simd_float4 frame;
-} SplatDisplayUniforms;      // 128 bytes
+    // A guide (a pasted image or cut marks held over the canvas to work
+    // from, see Renderer.makeGuide): canvas pixel -> guide pixel as for
+    // the floating piece; textures 9 (its base, as an image piece's) and
+    // 10 (what tearing left of it). Shown at guideOpacity, and when
+    // guideTint.w is 1 coloured: its darks in guideTint.rgb (linear), its
+    // lights white.
+    simd_float2 guideCenter;
+    simd_float2 guideAxisX;
+    simd_float2 guideAxisY;
+    simd_float2 guideSize;
+    simd_float4 guideTint;
+    float guide;             // 1: a guide is shown
+    float guideOpacity;
+    float guidePad0;
+    float guidePad1;
+} SplatDisplayUniforms;      // 192 bytes
 
 // ---------------------------------------------------------------------------
 // A piece being lifted or placed (k_liftPiece, k_pieceFromImage,

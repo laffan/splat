@@ -205,6 +205,7 @@ final class CanvasViewController: UIViewController {
     private var cutMode = false
     private var cutButton = UIButton()
     private let pieceOverlay = PieceOverlay()
+    private let guideOverlay = GuideOverlay()
     /// A piece floats over the canvas with its frame shown.
     private var placing = false
     /// The canvas's own finger gestures (zoom, pan, undo, eyedropper),
@@ -301,11 +302,25 @@ final class CanvasViewController: UIViewController {
         pieceOverlay.frame = cv.bounds
         pieceOverlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         pieceOverlay.isHidden = true
-        pieceOverlay.onPlace = { [weak self] in self?.finishPlacing(apply: true) }
+        pieceOverlay.onPlace = { [weak self] in self?.placeTapped() }
         pieceOverlay.onCancel = { [weak self] in self?.finishPlacing(apply: false) }
         pieceOverlay.onCopy = { [weak self] in self?.copyPiece() }
         pieceOverlay.onRemove = { [weak self] in self?.removePiece() }
         pieceOverlay.onTear = { [weak self] in self?.toggleTearing() }
+        pieceOverlay.onGuide = { [weak self] in self?.createGuide() }
+        guideOverlay.renderer = r
+        guideOverlay.frame = cv.bounds
+        guideOverlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        guideOverlay.onEdit = { [weak self] in self?.editGuide() }
+        guideOverlay.onRelease = { [weak self] in self?.renderer?.releaseGuide() }
+        r.onGuideChanged = { [weak self] in self?.guideOverlay.refresh() }
+        r.onViewChanged = { [weak self] in
+            if Thread.isMainThread { self?.guideOverlay.refresh() } else {
+                DispatchQueue.main.async { self?.guideOverlay.refresh() }
+            }
+        }
+        // Under the piece's frame, which takes every touch while it is up.
+        cv.addSubview(guideOverlay)
         cv.addSubview(pieceOverlay)
         // Images dragged in from another app float to be placed.
         cv.addInteraction(UIDropInteraction(delegate: self))
@@ -1696,7 +1711,8 @@ final class CanvasViewController: UIViewController {
         guard let r = renderer, r.isPlacing, r.pieceIsReady else { return }
         placing = true
         for g in canvasGestures { g.isEnabled = false }
-        pieceOverlay.update(cut: r.pieceIsCut, copied: r.pieceIsCopied, tearing: false)
+        guideOverlay.closePanel()
+        pieceOverlay.update(cut: r.pieceIsCut, copied: r.pieceIsCopied, tearing: false, guide: r.pieceIsGuide)
         pieceOverlay.isHidden = false
         pieceOverlay.refresh()
     }
@@ -1705,7 +1721,7 @@ final class CanvasViewController: UIViewController {
     private func copyPiece() {
         guard let r = renderer, placing, !r.isTearing else { return }
         r.copyPiece()
-        pieceOverlay.update(cut: r.pieceIsCut, copied: r.pieceIsCopied, tearing: false)
+        pieceOverlay.update(cut: r.pieceIsCut, copied: r.pieceIsCopied, tearing: false, guide: r.pieceIsGuide)
     }
 
     /// Tear: the handles go and the Pencil (or a finger) tears the piece;
@@ -1713,22 +1729,84 @@ final class CanvasViewController: UIViewController {
     private func toggleTearing() {
         guard let r = renderer, placing else { return }
         if r.isTearing { r.endTearing() } else { r.beginTearing() }
-        pieceOverlay.update(cut: r.pieceIsCut, copied: r.pieceIsCopied, tearing: r.isTearing)
+        pieceOverlay.update(cut: r.pieceIsCut, copied: r.pieceIsCopied, tearing: r.isTearing, guide: r.pieceIsGuide)
     }
 
     /// Remove: the cut marks come off the page (after Copy, the copy goes).
+    /// For the guide taken up to be moved, Delete Guide, once confirmed.
     private func removePiece() {
         guard let r = renderer, placing else { return }
+        if r.pieceIsGuide {
+            let alert = UIAlertController(title: "Delete Guide?",
+                                          message: "The guide goes without being placed on the drawing.",
+                                          preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+            alert.addAction(UIAlertAction(title: "Delete", style: .destructive) { [weak self] _ in
+                guard let self = self, let r = self.renderer, self.placing, r.pieceIsGuide else { return }
+                r.cancelPiece()
+                self.pieceEnded()
+            })
+            present(alert, animated: true)
+            return
+        }
         r.removePiece()
         pieceEnded()
     }
 
-    /// Places the floating piece (`apply`) or drops it.
+    /// Place, or for the guide taken up to be moved, Release Guide.
+    private func placeTapped() {
+        guard let r = renderer, placing, !r.isTearing else { return }
+        if r.pieceIsGuide {
+            r.commitPiece()
+            pieceEnded()
+        } else {
+            finishPlacing(apply: true)
+        }
+    }
+
+    /// Places the floating piece (`apply`) or drops it. The guide, taken up
+    /// to be moved, is held as the guide again either way.
     private func finishPlacing(apply: Bool) {
         if let r = renderer, r.isPlacing {
-            if apply { r.commitPiece() } else { r.cancelPiece() }
+            if r.pieceIsGuide {
+                r.makeGuide { _ in }
+            } else if apply {
+                r.commitPiece()
+            } else {
+                r.cancelPiece()
+            }
         }
         pieceEnded()
+    }
+
+    /// Create Guide (Done, for the guide taken up to be moved): the floating
+    /// piece becomes the guide. Cut marks go back and a picture of them is
+    /// made first, so the frame waits for it.
+    private func createGuide() {
+        guard let r = renderer, placing, !r.isTearing else { return }
+        pieceOverlay.isUserInteractionEnabled = false
+        r.makeGuide { [weak self] made in
+            guard let self = self else { return }
+            self.pieceOverlay.isUserInteractionEnabled = true
+            if made {
+                self.pieceEnded()
+                self.guideOverlay.refresh()
+            } else if self.renderer?.isPlacing == true {
+                self.showMessage("Can't Make Guide", "These marks could not be made into a guide.")
+            } else {
+                self.pieceEnded()
+            }
+        }
+    }
+
+    /// Edit Guide: the guide floats in the frame again, to be moved, turned,
+    /// scaled or torn.
+    private func editGuide() {
+        guard let r = renderer, let cv = canvasView, editsEnabled, canvasShowing, presentedViewController == nil,
+              !cv.isDrawing, !r.isRedrawing else { return }
+        finishPlacing(apply: true)
+        guard r.editGuide() else { return }
+        startPlacing()
     }
 
     /// The piece is down (or dropped): the frame goes and the canvas's
@@ -1739,6 +1817,7 @@ final class CanvasViewController: UIViewController {
         for g in canvasGestures { g.isEnabled = true }
         pieceOverlay.update(cut: false, copied: false, tearing: false)
         pieceOverlay.isHidden = true
+        pieceOverlay.isUserInteractionEnabled = true
     }
 
     /// The canvas is on screen (the grid of drawings is not over it).
