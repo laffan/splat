@@ -206,6 +206,11 @@ final class CanvasViewController: UIViewController {
     private var cutButton = UIButton()
     private let pieceOverlay = PieceOverlay()
     private let guideOverlay = GuideOverlay()
+    /// The ruler (the sidebar's Ruler shows and hides it).
+    private let rulerOverlay = RulerOverlay()
+    private var rulerButton = UIButton()
+    /// Zoom and pan: off while the ruler shows (two fingers move it).
+    private var zoomGestures: [UIGestureRecognizer] = []
     /// A piece floats over the canvas with its frame shown.
     private var placing = false
     /// The canvas's own finger gestures (zoom, pan, undo, eyedropper),
@@ -296,6 +301,7 @@ final class CanvasViewController: UIViewController {
             cv.addGestureRecognizer(g)
         }
         canvasGestures = [pinch, pan, undoTap, hold]
+        zoomGestures = [pinch, pan]
         cv.onCut = { [weak self] outline in self?.cut(outline) }
         pieceOverlay.renderer = r
         r.onPieceDone = { [weak self] in self?.pieceEnded() }
@@ -319,8 +325,17 @@ final class CanvasViewController: UIViewController {
                 DispatchQueue.main.async { self?.guideOverlay.refresh() }
             }
         }
+        rulerOverlay.frame = cv.bounds
+        rulerOverlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        rulerOverlay.install(on: cv, undoTap: undoTap)
+        rulerOverlay.onShownChanged = { [weak self] _ in
+            self?.updateCanvasGestures()
+            self?.updateToolPalette()
+        }
+        cv.strokeSnap = { [weak self] p in self?.rulerOverlay.snap(startingAt: p) }
         // Under the piece's frame, which takes every touch while it is up.
         cv.addSubview(guideOverlay)
+        cv.addSubview(rulerOverlay)
         cv.addSubview(pieceOverlay)
         // Images dragged in from another app float to be placed.
         cv.addInteraction(UIDropInteraction(delegate: self))
@@ -799,6 +814,14 @@ final class CanvasViewController: UIViewController {
         cutB.addAction(UIAction { [weak self] _ in self?.selectCut() }, for: .touchUpInside)
         cutButton = cutB
         sidebarButtons["cut"] = cutB
+        let rulerB = makeArtButton(label: "Ruler")
+        rulerB.accessibilityHint = "Shows or hides the ruler: two fingers move and turn it, one slides its markings"
+        rulerB.addAction(UIAction { [weak self] _ in
+            guard let self = self else { return }
+            self.rulerOverlay.setShown(!self.rulerOverlay.isShown)
+        }, for: .touchUpInside)
+        rulerButton = rulerB
+        sidebarButtons["ruler"] = rulerB
         // Icons only; the name is the button's accessibility label.
         for kind in Self.toolOrder {
             // A picture of the tool, at its size, its tip in its colour.
@@ -811,7 +834,11 @@ final class CanvasViewController: UIViewController {
         // In the saved order; any button it doesn't name goes at the end.
         var order = ToolSettings.load()?.order ?? []
         order = order.filter { sidebarButtons[$0] != nil }
-        let defaults = ["move", "cut"] + Self.toolOrder.map { Self.sidebarID($0) }
+        // The ruler came later: under Cut in an order saved before it.
+        if !order.isEmpty, !order.contains("ruler") {
+            order.insert("ruler", at: order.firstIndex(of: "cut").map { $0 + 1 } ?? order.count)
+        }
+        let defaults = ["move", "cut", "ruler"] + Self.toolOrder.map { Self.sidebarID($0) }
         for id in defaults where !order.contains(id) { order.append(id) }
         for id in Array(NSOrderedSet(array: order)) as? [String] ?? defaults {
             if let b = sidebarButtons[id] { toolColumn.addArrangedSubview(b) }
@@ -1133,6 +1160,7 @@ final class CanvasViewController: UIViewController {
                           flipped, on, pick.scale))
         }
         items.append((cutButton, "tool-cut", nil, false, cutMode, 1))
+        items.append((rulerButton, "tool-ruler", nil, false, rulerOverlay.isShown, 1))
         for (b, name, color, flipped, on, scale) in items {
             let c = color.map { "\(Int(($0.x * 63).rounded())),\(Int(($0.y * 63).rounded())),\(Int(($0.z * 63).rounded()))" } ?? "-"
             let key = "\(name) \(c) \(flipped) \(on) \(Int((scale * 100).rounded()))"
@@ -1710,11 +1738,20 @@ final class CanvasViewController: UIViewController {
     private func startPlacing() {
         guard let r = renderer, r.isPlacing, r.pieceIsReady else { return }
         placing = true
-        for g in canvasGestures { g.isEnabled = false }
+        updateCanvasGestures()
         guideOverlay.closePanel()
         pieceOverlay.update(cut: r.pieceIsCut, copied: r.pieceIsCopied, tearing: false, guide: r.pieceIsGuide)
         pieceOverlay.isHidden = false
         pieceOverlay.refresh()
+    }
+
+    /// The canvas's finger gestures: none while a piece floats (its frame
+    /// takes the touches), and no zoom or pan while the ruler shows.
+    private func updateCanvasGestures() {
+        for g in canvasGestures {
+            g.isEnabled = !placing && !(rulerOverlay.isShown && zoomGestures.contains(where: { $0 === g }))
+        }
+        rulerOverlay.gesturesAllowed = !placing
     }
 
     /// Copy: the cut marks go back and a copy floats in the frame.
@@ -1757,7 +1794,7 @@ final class CanvasViewController: UIViewController {
     private func placeTapped() {
         guard let r = renderer, placing, !r.isTearing else { return }
         if r.pieceIsGuide {
-            r.commitPiece()
+            r.releaseFloatingGuide()
             pieceEnded()
         } else {
             finishPlacing(apply: true)
@@ -1814,7 +1851,7 @@ final class CanvasViewController: UIViewController {
     private func pieceEnded() {
         guard placing else { return }
         placing = false
-        for g in canvasGestures { g.isEnabled = true }
+        updateCanvasGestures()
         pieceOverlay.update(cut: false, copied: false, tearing: false)
         pieceOverlay.isHidden = true
         pieceOverlay.isUserInteractionEnabled = true
@@ -1930,6 +1967,7 @@ final class CanvasViewController: UIViewController {
     private func updateToolPalette() {
         let buttons: [(ToolKind?, UIButton)] = paletteButtons.map { ($0.key, $0.value) } +
             [(nil, moveButton), (nil, cutButton)]
+        rulerButton.accessibilityTraits = rulerOverlay.isShown ? [.button, .selected] : .button
         for (kind, b) in buttons {
             let on = b === moveButton ? moveMode : b === cutButton ? cutMode
                 : (!moveMode && !cutMode && kind == currentTool)

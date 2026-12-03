@@ -13,7 +13,7 @@ from PIL import Image
 HERE = os.path.dirname(os.path.abspath(__file__))
 # Points on screen per pixel of the sheet, per tool: the sizes keep their
 # proportions to each other. Saved at 3 pixels a point (the @3x image).
-SCALE = {"pencil": 0.2, "ink": 0.26, "oil": 0.2, "sponge": 0.17, "cut": 0.23}
+SCALE = {"pencil": 0.2, "ink": 0.26, "oil": 0.2, "sponge": 0.17, "cut": 0.23, "ruler": 0.1}
 # Every picture but the sponge is at least this long (points), its far end
 # made straight and long enough that the screen's edge always cuts through
 # the body, never shows its rounded end, even drawn smaller (see
@@ -102,6 +102,9 @@ def lengthen(p, mask, kind, need):
     sheet pixels long. The sponge is cut where its far end is thickest and
     not lengthened (ToolArt.pick keeps it long enough to reach the edge)."""
     h, w = p.shape[:2]
+    if kind == "ruler":
+        # Long enough as it is; repeating a column would repeat a tick.
+        return p, None
     hs = heights(p)
     if kind == "sponge":
         a = int(np.argmax(hs[: int(0.4 * w)]))
@@ -166,11 +169,11 @@ def main():
     summary, tips = {}, {}
     for kind, sheet, tip in [("pencil", "pencil-sizes.png", "lead"), ("ink", "ink-sizes.png", "bristles"),
                              ("oil", "oil-sizes.png", "bristles"), ("sponge", "sponge-sizes.png", None),
-                             ("cut", "cut-tool.png", None)]:
+                             ("cut", "cut-tool.png", None), ("ruler", "ruler-tool.png", None)]:
         ps = pieces(os.path.join(SHEETS, sheet))
         sizes = []
         for i, p in enumerate(ps):
-            name = f"tool-{kind}-{i}" if kind != "cut" else "tool-cut"
+            name = f"tool-{kind}-{i}" if kind not in ("cut", "ruler") else f"tool-{kind}"
             mask, ferrule = None, 0
             if tip == "lead": mask = lead_mask(p)
             elif tip == "bristles": mask, ferrule = bristle_mask(p)

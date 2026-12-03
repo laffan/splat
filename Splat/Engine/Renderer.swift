@@ -839,6 +839,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         var isImage: Bool { if case .image = source { return true } else { return false } }
         /// Held as the guide, or taken from it to be moved (Edit Guide).
         var isGuide = false
+        /// A guide made from cut marks: a picture of marks still on the
+        /// page, so releasing it only takes it away.
+        var guideOfMarks = false
 
         init(source: Source, base: MTLTexture, surf: MTLTexture?, stain: MTLTexture?, lead: MTLTexture?,
              mask: MTLTexture?, size: SIMD2<Float>, origin: SIMD2<Int>, pose: PiecePose) {
@@ -936,6 +939,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             g.pose = p.pose
             g.ready = true
             g.isGuide = true
+            g.guideOfMarks = true
             self.edits.append(.pieceImage(g, image: made.texture))
             // The marks go back as they were (a copy's original is back already).
             self.piece = nil
@@ -959,19 +963,27 @@ final class Renderer: NSObject, MTKViewDelegate {
         return true
     }
 
-    /// Release Guide: the guide is placed on the page where it is, as an
-    /// image (one step Undo takes back), and is a guide no more.
+    /// Release Guide: a guide made from cut marks goes (the marks are
+    /// still on the page under it); a pasted image's guide is placed on the
+    /// page where it is, as an image (one step Undo takes back). Either
+    /// way it is a guide no more.
     func releaseGuide() {
         guard let g = guide else { return }
         if strokes.isActive { strokeEnded(nil) }
         guide = nil
-        guard case .image(let image) = g.source else { return }
+        guard !g.guideOfMarks, case .image(let image) = g.source else { return }
         let k = document.scale
         document.recordImage(image, at: Placement(center: g.pose.center / k, scale: g.pose.scale / k,
                                                   rotation: g.pose.rotation),
                              tears: g.tears, time: documentTime(CACurrentMediaTime()))
         edits.append(.place(g, at: g.pose, torn: true))
         needsPresent = true
+    }
+
+    /// Release Guide for the guide taken up to be moved: as releaseGuide.
+    func releaseFloatingGuide() {
+        guard let p = piece, p.isGuide else { return }
+        if p.guideOfMarks { cancelPiece() } else { commitPiece() }
     }
 
     /// Drops the guide unplaced.
