@@ -11,7 +11,10 @@
 //   <id>.canvas the canvas as it was left (CanvasSnapshot, LZFSE), so the
 //               drawing opens without being redrawn
 // and each notebook one more, <id>.notebook (JSON: name, page size and its
-// pages in order). A drawing in no notebook is a scrap, so drawings saved
+// pages in order), and two more once its cover is decorated:
+//   <id>.cover.png   the paint on the cover alone (transparent PNG)
+//   <id>.cover       its strokes, so Decorate can carry on with them.
+// A drawing in no notebook is a scrap, so drawings saved
 // before notebooks existed are scraps.
 // Writes go through one background queue, in order, atomically; saved
 // canvases through a second one, so compressing them never holds up the
@@ -43,8 +46,16 @@ final class DocumentLibrary {
         /// The page last open, which the notebook opens to.
         var currentPage: UUID?
         var modified: Date
+        /// Dots per inch, for a notebook made to a print size (New >
+        /// Print): its folded page is width / 2 / dpi by height / dpi
+        /// inches. Nil for one made to the screen's size.
+        var dpi: Float? = nil
+        /// When the cover was last decorated (nil: never).
+        var cover: Date? = nil
 
         var size: SIMD2<Float> { SIMD2<Float>(width, height) }
+        /// The closed notebook's shape: one folded page, width over height.
+        var foldedAspect: CGFloat { height > 0 ? CGFloat(width / 2 / height) : 0.75 }
         var canvasSize: (width: Int, height: Int) { StrokeDocument.canvasSize(size: size, scale: scale) }
         /// The page it opens to.
         var openPage: UUID? { currentPage.flatMap { pages.contains($0) ? $0 : nil } ?? pages.first }
@@ -129,9 +140,9 @@ final class DocumentLibrary {
     }
 
     /// A new notebook with no pages yet (the first is added at once).
-    func createNotebook(name: String, size: SIMD2<Float>, scale: Float) -> Notebook {
+    func createNotebook(name: String, size: SIMD2<Float>, scale: Float, dpi: Float? = nil) -> Notebook {
         let n = Notebook(id: UUID(), name: name, width: size.x, height: size.y, scale: scale, pages: [],
-                         currentPage: nil, modified: Date())
+                         currentPage: nil, modified: Date(), dpi: dpi)
         writeNotebook(n)
         return n
     }
@@ -168,8 +179,31 @@ final class DocumentLibrary {
         for page in n.pages { delete(page) }
         notebooks.removeAll { $0.id == id }
         rebuildItems()
-        let target = url(id, "notebook")
-        queue.async { try? FileManager.default.removeItem(at: target) }
+        let targets = ["notebook", "cover.png", "cover"].map { url(id, $0) }
+        queue.async { for t in targets { try? FileManager.default.removeItem(at: t) } }
+    }
+
+    /// The paint on a notebook's cover (nil if it was never decorated).
+    func coverImage(_ id: UUID) -> UIImage? {
+        guard notebook(id)?.cover != nil else { return nil }
+        return UIImage(contentsOfFile: url(id, "cover.png").path)
+    }
+
+    /// The strokes on a notebook's cover, to carry on decorating.
+    func coverStrokes(_ id: UUID) -> StrokeDocument? {
+        guard notebook(id)?.cover != nil, let data = try? Data(contentsOf: url(id, "cover")) else { return nil }
+        return try? StrokeDocument.decode(data)
+    }
+
+    /// Saves a decorated cover: its paint (a transparent PNG) and strokes.
+    func saveCover(_ id: UUID, png: Data, strokes: Data) {
+        guard var n = notebook(id) else { return }
+        let image = url(id, "cover.png"), doc = url(id, "cover")
+        // The picture lands before the notebook says it has one.
+        try? png.write(to: image, options: .atomic)
+        queue.async { try? strokes.write(to: doc, options: .atomic) }
+        n.cover = Date()
+        writeNotebook(n)
     }
 
     func renameNotebook(_ id: UUID, to name: String) {

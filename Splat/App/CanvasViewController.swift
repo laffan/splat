@@ -2257,6 +2257,7 @@ final class CanvasViewController: UIViewController {
             b.onOpenNotebook = { [weak self] id in self?.openNotebook(id) }
             b.onNew = { [weak self] notebook in self?.askNew(notebook: notebook) }
             b.onDeleteNotebook = { [weak self] id in self?.deleteNotebook(id) }
+            b.onDecorate = { [weak self] id in self?.decorateNotebook(id) }
             b.onRename = { [weak self] id, name in
                 if let doc = self?.renderer?.document, doc.id == id { doc.name = name }
             }
@@ -2276,6 +2277,29 @@ final class CanvasViewController: UIViewController {
         b.view.isHidden = false
         b.view.alpha = animated ? 0 : 1
         if animated { UIView.animate(withDuration: 0.2) { b.view.alpha = 1 } }
+    }
+
+    /// Decorate: the notebook's cover to paint on, with the oil brush as
+    /// it is on the canvas; the brush comes back as it was left.
+    private func decorateNotebook(_ id: UUID) {
+        guard let r = renderer, let n = library.notebook(id), let p = prefs[.oil], presentedViewController == nil else {
+            return
+        }
+        let start = CoverDecoratorViewController.Oil(radius: p.radius, load: p.load, density: p.paintDensity, color: p.color)
+        let vc = CoverDecoratorViewController(library: library, notebook: n, device: r.device, oil: start)
+        vc.onBrushChanged = { [weak self] oil in
+            guard let self = self, var p = self.prefs[.oil] else { return }
+            p.radius = oil.radius
+            p.load = oil.load
+            p.paintDensity = oil.density
+            p.color = oil.color
+            self.prefs[.oil] = p
+        }
+        vc.onDone = { [weak self] in
+            self?.browser?.refresh()
+            if let self = self, self.currentTool == .oil, !self.moveMode, !self.cutMode { self.selectTool(.oil) }
+        }
+        present(vc, animated: true)
     }
 
     private func hideBrowser() {
@@ -2440,22 +2464,22 @@ final class CanvasViewController: UIViewController {
                                             base: base) { [weak self] w, h in
             self?.canvasFits(width: w, height: h) ?? false
         }
-        sheet.onCreate = { [weak self] name, size, scale in
-            self?.create(notebook: notebook, name: name, size: size, scale: scale)
+        sheet.onCreate = { [weak self] name, size, scale, dpi in
+            self?.create(notebook: notebook, name: name, size: size, scale: scale, dpi: dpi)
         }
         let nav = UINavigationController(rootViewController: sheet)
         nav.modalPresentationStyle = .formSheet
         present(nav, animated: true)
     }
 
-    private func create(notebook: Bool, name: String, size: SIMD2<Float>, scale: Float) {
+    private func create(notebook: Bool, name: String, size: SIMD2<Float>, scale: Float, dpi: Float?) {
         guard let r = renderer, !opening else { return }
         hideBrowser()
         finishPlacing(apply: true)
         autosave(force: true)
         if notebook {
             let n = library.createNotebook(name: name.isEmpty ? library.nextName("Notebook") : name,
-                                           size: size, scale: scale)
+                                           size: size, scale: scale, dpi: dpi)
             addPage(to: n)
         } else {
             let doc = r.newDocument(scale: scale, name: name.isEmpty ? library.nextName() : name, size: size)
