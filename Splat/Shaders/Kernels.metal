@@ -227,7 +227,9 @@ kernel void k_inkDeposit(constant SplatUniforms& U                [[buffer(BUF_U
     if (U.tool.kind == SPLAT_TOOL_SPONGE) {
         // The sponge only takes: its walls lift wet ink out of the paper
         // into the film, and it drinks the water and the pigment in it.
-        if (wet.w <= splat::INK_SPONGE_WALL) return;
+        // On the mixing tray it takes nothing: it only smears and mixes
+        // (the exchange that follows).
+        if (U.surface.tray > 0.5f || wet.w <= splat::INK_SPONGE_WALL) return;
         float4 left = wet;
         float4 st = stain.read(c);
         bool lifted = false;
@@ -271,9 +273,11 @@ kernel void k_inkDeposit(constant SplatUniforms& U                [[buffer(BUF_U
     // A light ink's scattering pigment stays where the brush lays it.
     float body = splat::inkScatter(U.tool.color.xyz) * (addedPigment + pressed);
     uint seed = ditherSeed(p, U);
+    // On the mixing tray a full pool overflows, mix and all.
+    float keep = U.surface.tray > 0.5f ? splat::inkTrayKeep(water, U.tool.water) : 1.0f;
     if (addedPigment > 0.0f || water > wet.w) {
-        float3 pigment = wet.xyz + density * addedPigment;
-        ink.write(splat::halfDither(splat::f4(pigment, water), seed), c);
+        float3 pigment = (wet.xyz + density * addedPigment) * keep;
+        ink.write(splat::halfDither(splat::f4(pigment, water * keep), seed), c);
     }
     // Ink poured into standing water stirs the puddle (every pixel of a
     // coarse cell that writes, writes the same value), but only in tiles
@@ -287,7 +291,7 @@ kernel void k_inkDeposit(constant SplatUniforms& U                [[buffer(BUF_U
     if (pressed > 0.0f || body > 0.0f) {
         float4 st = stain.read(c);
         float3 add = density * pressed;
-        stain.write(splat::halfDither(splat::f4(st.xyz + add, st.w + body), seed + 7U), c);
+        stain.write(splat::halfDither(splat::f4(st.xyz + add, (st.w + body) * keep), seed + 7U), c);
         // Hairs press their marks into the fibres: fixed, unlike a drying edge.
         float4 ld = lead.read(c);
         if (ld.w > 0.0f) {

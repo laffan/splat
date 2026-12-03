@@ -560,6 +560,7 @@ final class CanvasViewController: UIViewController {
     private func buildMixingTray() {
         guard let device = canvasView?.device, let tray = MixingTray(device: device) else { return }
         tray.onCollect = { [weak self] colors in self?.addCollectedColors(colors) }
+        tray.onSampleTapped = { [weak self] c in self?.applyColor(c) }
         tray.onHold = { [weak self, weak tray] g in
             guard let self = self, let tray = tray else { return }
             self.eyedropper(g, on: tray.canvas, renderer: tray.renderer)
@@ -1425,8 +1426,31 @@ final class CanvasViewController: UIViewController {
                             attributes: colorPresets.isEmpty ? .disabled : []) { [weak self] _ in
             self?.askSaveColorGroup()
         }
-        items.append(UIMenu(title: "", options: .displayInline, children: [save]))
+        let clear = UIAction(title: "Clear Palette", image: UIImage(systemName: "xmark.circle"),
+                             attributes: colorPresets.isEmpty ? [.disabled, .destructive] : .destructive) { [weak self] _ in
+            self?.askClearPalette()
+        }
+        items.append(UIMenu(title: "", options: .displayInline, children: [save, clear]))
         return items
+    }
+
+    /// Clear Palette: after asking, the saved colours all go (saved groups
+    /// stay, and one can bring them back).
+    private func askClearPalette() {
+        guard !colorPresets.isEmpty, presentedViewController == nil else { return }
+        let n = colorPresets.count
+        let alert = UIAlertController(title: "Clear Palette?",
+                                      message: "Removes the \(n) saved colour\(n == 1 ? "" : "s"). Saved groups are kept.",
+                                      preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Clear", style: .destructive) { [weak self] _ in
+            guard let self = self else { return }
+            self.endReorder()
+            self.colorPresets = []
+            ColorPresets.save(self.colorPresets)
+            self.rebuildColorPresets()
+        })
+        present(alert, animated: true)
     }
 
     private func useColorGroup(at i: Int) {
@@ -1471,9 +1495,14 @@ final class CanvasViewController: UIViewController {
     }
 
     private func applyColorPreset(_ rgb: [Float]) {
+        applyColor(ColorPresets.uiColor(rgb))
+    }
+
+    /// The colour for the current tool (the last colour tool's, for the
+    /// sponge), as a saved colour gives it.
+    private func applyColor(_ c: UIColor) {
         let target = colorTarget
         guard var p = prefs[target] else { return }
-        let c = ColorPresets.uiColor(rgb)
         p.color = c
         prefs[target] = p
         if target == currentTool { showColor(c) }
@@ -2854,7 +2883,7 @@ final class CanvasViewController: UIViewController {
         let target = colorTarget
         guard let c = pickedColor, var p = prefs[target] else { return }
         // On the tray, a faint ring stays where it was taken from.
-        if let tray = mixingTray, pickView === tray.canvas, let at = pickedPoint { tray.markSample(at: at) }
+        if let tray = mixingTray, pickView === tray.canvas, let at = pickedPoint { tray.markSample(at: at, color: c) }
         p.color = c
         prefs[target] = p
         if target == currentTool { showColor(c) }
@@ -2999,6 +3028,14 @@ final class EyedropperLoupe: UIView {
         picked.strokeColor = new.cgColor
         current.strokeColor = old.cgColor
         CATransaction.commit()
+    }
+}
+
+/// The mixing tray's ring around the last sampled spot: taps inside the
+/// circle (a little past its line) are its own.
+final class SampleRing: UIView {
+    override func point(inside p: CGPoint, with event: UIEvent?) -> Bool {
+        hypot(p.x - bounds.midX, p.y - bounds.midY) <= bounds.width / 2 + 6
     }
 }
 
@@ -3196,8 +3233,10 @@ final class MixingTray: UIView, UIGestureRecognizerDelegate {
             addSubview(b)
         }
         addSubview(canvas)
-        sampleRing.isUserInteractionEnabled = false
         sampleRing.isHidden = true
+        // A tap on it (finger or Pencil) takes that colour again; touches
+        // there don't reach the canvas, so it doesn't paint.
+        sampleRing.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(sampleTapped)))
         sampleRing.backgroundColor = .clear
         sampleRing.layer.cornerRadius = 14
         sampleRing.layer.borderWidth = 1.5
@@ -3304,9 +3343,17 @@ final class MixingTray: UIView, UIGestureRecognizerDelegate {
             let p = t < lo ? lo - sqrt(lo - t) : t > hi ? hi + sqrt(t - hi) : t
             setPull(p)
         default:
-            // Stays where it is let go, back inside the ends after the give.
             let p = min(max(pull, pushLimit), maxPull)
-            if p != pull { settle(at: p) }
+            if p < 0 {
+                // Pushed up into the buttons: all the way or not at all,
+                // whichever it is headed for.
+                let aim = pull + g.velocity(in: superview).y * 0.15
+                settle(at: aim < -Self.reveal / 2 ? -Self.reveal : 0)
+            } else if p != pull {
+                // Pulled down: stays where it is let go, back inside the
+                // ends after the give.
+                settle(at: p)
+            }
         }
     }
 
@@ -3324,7 +3371,10 @@ final class MixingTray: UIView, UIGestureRecognizerDelegate {
     }
 
     func gestureRecognizer(_ g: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        !(touch.view is UIControl) && !(touch.view?.superview is UIControl)
+        // A tap on the sample ring is the ring's (it holds still for the
+        // eyedropper all the same).
+        if g is UITapGestureRecognizer, touch.view is SampleRing { return false }
+        return !(touch.view is UIControl) && !(touch.view?.superview is UIControl)
     }
 
     /// Back in the bar (the drawings' grid opens, say).
@@ -3355,13 +3405,30 @@ final class MixingTray: UIView, UIGestureRecognizerDelegate {
 
     /// A faint white ring around the spot the eyedropper last took a colour
     /// from (a point in the tray's canvas view), until another or Clean.
-    private let sampleRing = UIView()
+    private let sampleRing = SampleRing()
+    private var sampleColor: UIColor?
+    /// The ring was tapped: its colour again.
+    var onSampleTapped: ((UIColor) -> Void)?
 
-    func markSample(at p: CGPoint) {
+    func markSample(at p: CGPoint, color: UIColor) {
         let d: CGFloat = 28
         sampleRing.bounds = CGRect(x: 0, y: 0, width: d, height: d)
         sampleRing.center = p
         sampleRing.isHidden = false
+        sampleColor = color
+    }
+
+    @objc private func sampleTapped() {
+        guard !sampleRing.isHidden, let c = sampleColor else { return }
+        onSampleTapped?(c)
+        // A brief brightening says it took.
+        sampleRing.layer.borderColor = UIColor.white.cgColor
+        UIView.animate(withDuration: 0.35) {
+            self.sampleRing.transform = CGAffineTransform(scaleX: 1.25, y: 1.25)
+        } completion: { _ in
+            UIView.animate(withDuration: 0.25) { self.sampleRing.transform = .identity }
+            self.sampleRing.layer.borderColor = UIColor(white: 1, alpha: 0.7).cgColor
+        }
     }
 
     /// Collect: the tray's main colours (up to five) go to the saved colours.
