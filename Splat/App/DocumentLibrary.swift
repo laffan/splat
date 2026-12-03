@@ -15,7 +15,8 @@
 //   <id>.cover.png   the paint on the cover alone (transparent PNG)
 //   <id>.cover       its strokes, so Decorate can carry on with them.
 // A drawing in no notebook is a scrap, so drawings saved
-// before notebooks existed are scraps.
+// before notebooks existed are scraps. order.json keeps the order the
+// desk was put in by hand (ids, front first); anything new comes first.
 // Writes go through one background queue, in order, atomically; saved
 // canvases through a second one, so compressing them never holds up the
 // strokes.
@@ -61,10 +62,18 @@ final class DocumentLibrary {
         var openPage: UUID? { currentPage.flatMap { pages.contains($0) ? $0 : nil } ?? pages.first }
     }
 
-    /// What the main page lists: notebooks and scraps, most recent first.
+    /// What the main page lists: notebooks and scraps, in the order they
+    /// were put in, anything not yet put in order first, newest first.
     enum Item {
         case notebook(Notebook)
         case scrap(Entry)
+
+        var id: UUID {
+            switch self {
+            case .notebook(let n): return n.id
+            case .scrap(let e): return e.id
+            }
+        }
 
         var modified: Date {
             switch self {
@@ -75,8 +84,10 @@ final class DocumentLibrary {
     }
 
     private(set) var notebooks: [Notebook] = []
-    /// Notebooks and scraps, most recently edited first.
+    /// Notebooks and scraps, in the desk's order (see Item).
     private(set) var items: [Item] = []
+    /// The order the desk was put in by hand, front first.
+    private var order: [UUID] = []
 
     private let folder: URL
     private let queue = DispatchQueue(label: "splat.documents", qos: .utility)
@@ -89,8 +100,13 @@ final class DocumentLibrary {
             ?? FileManager.default.temporaryDirectory
         folder = base.appendingPathComponent("Drawings", isDirectory: true)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        if let data = try? Data(contentsOf: orderURL), let ids = try? JSONDecoder().decode([UUID].self, from: data) {
+            order = ids
+        }
         reload()
     }
+
+    private var orderURL: URL { folder.appendingPathComponent("order.json") }
 
     private func url(_ id: UUID, _ ext: String) -> URL {
         folder.appendingPathComponent("\(id.uuidString).\(ext)")
@@ -120,7 +136,26 @@ final class DocumentLibrary {
     private func rebuildItems() {
         let paged = Set(notebooks.flatMap(\.pages))
         items = notebooks.map { Item.notebook($0) } + entries.filter { !paged.contains($0.id) }.map { Item.scrap($0) }
-        items.sort { $0.modified > $1.modified }
+        let rank = Dictionary(order.enumerated().map { ($1, $0) }, uniquingKeysWith: { a, _ in a })
+        items.sort { a, b in
+            switch (rank[a.id], rank[b.id]) {
+            case let (x?, y?): return x < y
+            case (nil, _?): return true
+            case (_?, nil): return false
+            case (nil, nil): return a.modified > b.modified
+            }
+        }
+    }
+
+    /// Puts the desk in this order (ids front first; notebooks and scraps
+    /// are kept apart on the desk, so their order among each other only
+    /// matters within each).
+    func setOrder(_ ids: [UUID]) {
+        let known = Set(items.map(\.id))
+        order = ids.filter { known.contains($0) }
+        rebuildItems()
+        let data = try? JSONEncoder().encode(order), target = orderURL
+        queue.async { try? data?.write(to: target, options: .atomic) }
     }
 
     func notebook(_ id: UUID) -> Notebook? { notebooks.first { $0.id == id } }

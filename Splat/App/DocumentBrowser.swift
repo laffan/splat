@@ -4,19 +4,26 @@
 // Drawings returns to. Notebooks lie closed at the top, each drawn as a
 // leather notebook the shape of its folded page (NotebookCover, from three
 // pictures in Assets.xcassets/Notebook); the scraps lie in a loose pile
-// under them, newest on top. Tap one to open it (a notebook at the page
-// last open); hold a scrap for Export, Rename and Delete, a notebook for
-// Decorate (paint its cover in oils, CoverDecoratorViewController), Rename
-// and Delete. New starts a notebook or a scrap.
+// under them. The covers and pictures alone show; a pointer or a hovering
+// Pencil over one shows its name and size, and on a notebook a Pages
+// link that turns the cover into a list of its pages to open one at.
+// Tap one to open it (a notebook at the page last open), with its cover
+// or picture and the progress shown over the desk until it is ready.
+// Hold a scrap for Export, Rename and Delete, a notebook for Decorate
+// (paint its cover in oils, CoverDecoratorViewController), Rename and
+// Delete; move the finger while holding to put the desk in order, as the
+// brush presets are: everything jiggles, each with a delete badge, and a
+// tap on the desk ends it. New starts a notebook or a scrap.
 
 import MetalKit
 import UIKit
 
-final class DocumentBrowserViewController: UIViewController, UIContextMenuInteractionDelegate {
+final class DocumentBrowserViewController: UIViewController, UIContextMenuInteractionDelegate,
+    UIDragInteractionDelegate, UIDropInteractionDelegate, UIGestureRecognizerDelegate {
 
     private let library: DocumentLibrary
     private let currentID: () -> UUID?
-    /// Opens a scrap.
+    /// Opens a scrap, or a notebook's page.
     var onOpen: ((UUID) -> Void)?
     var onOpenNotebook: ((UUID) -> Void)?
     /// New: true for a notebook, false for a scrap.
@@ -41,8 +48,30 @@ final class DocumentBrowserViewController: UIViewController, UIContextMenuIntera
     /// Covers drawn so far, by notebook, shape, size and decoration.
     private let covers = NSCache<NSString, UIImage>()
 
-    /// The desk: a dark, warm brown.
-    static let background = UIColor(red: 0.2, green: 0.155, blue: 0.12, alpha: 1)
+    /// The notebook whose list of pages is showing in place of its cover.
+    private var pagesOpen: UUID?
+    /// A page opened from a list of pages: its picture shows while it opens.
+    private var openingPage: UUID?
+
+    /// Putting the desk in order: the items jiggle, a hold and a drag moves
+    /// one, a tap on the desk ends it.
+    private(set) var isArranging = false
+    private var dragged: DeskItemView?
+    private var refreshAfterDrag = false
+    private let deskTap = UITapGestureRecognizer()
+    /// Each group's rows from the last layout (their vertical middles and
+    /// items), to work out where a dragged item would go.
+    private var notebookRows: [(mid: CGFloat, views: [DeskItemView])] = []
+    private var scrapRows: [(mid: CGFloat, views: [DeskItemView])] = []
+
+    /// Over the desk while a drawing opens: its cover or picture, the
+    /// progress under it.
+    private let loadingView = UIView()
+    private let loadingImage = UIImageView()
+    private let loadingBar = UIProgressView(progressViewStyle: .default)
+
+    /// The desk: nearly black.
+    static let background = UIColor(white: 0.085, alpha: 1)
     /// A closed notebook's long edge, and a scrap's, in points.
     static let notebookLongEdge: CGFloat = 500
     static let scrapLongEdge: CGFloat = 300
@@ -68,24 +97,25 @@ final class DocumentBrowserViewController: UIViewController, UIContextMenuIntera
         overrideUserInterfaceStyle = .dark
         view.backgroundColor = Self.background
 
-        let title = UILabel()
-        title.text = "Drawings"
-        title.font = .systemFont(ofSize: 30, weight: .bold)
-        title.textColor = .white
-
         var newConfig = UIButton.Configuration.filled()
         newConfig.title = "New"
         newConfig.image = UIImage(systemName: "plus")
         newConfig.imagePadding = 6
         newConfig.cornerStyle = .capsule
-        newConfig.baseBackgroundColor = UIColor(white: 1, alpha: 0.18)
+        newConfig.baseBackgroundColor = UIColor(white: 0.22, alpha: 0.92)
         newConfig.baseForegroundColor = .white
         let newButton = UIButton(configuration: newConfig)
         newButton.menu = UIMenu(children: [
             UIAction(title: "New Notebook", subtitle: "Pages of one size",
-                     image: UIImage(systemName: "book.closed")) { [weak self] _ in self?.onNew?(true) },
+                     image: UIImage(systemName: "book.closed")) { [weak self] _ in
+                self?.endArranging()
+                self?.onNew?(true)
+            },
             UIAction(title: "New Scrap", subtitle: "One drawing, any size",
-                     image: UIImage(systemName: "doc")) { [weak self] _ in self?.onNew?(false) },
+                     image: UIImage(systemName: "doc")) { [weak self] _ in
+                self?.endArranging()
+                self?.onNew?(false)
+            },
         ])
         newButton.showsMenuAsPrimaryAction = true
         newButton.accessibilityLabel = "New notebook or scrap"
@@ -94,21 +124,23 @@ final class DocumentBrowserViewController: UIViewController, UIContextMenuIntera
         busyLabel.textColor = UIColor(white: 0.75, alpha: 1)
         spinner.color = UIColor(white: 0.75, alpha: 1)
         spinner.hidesWhenStopped = true
-        let busy = UIStackView(arrangedSubviews: [spinner, busyLabel])
-        busy.spacing = 8
-        busy.alignment = .center
+        let top = UIStackView(arrangedSubviews: [spinner, busyLabel, newButton])
+        top.spacing = 12
+        top.alignment = .center
+        top.translatesAutoresizingMaskIntoConstraints = false
 
-        let header = UIStackView(arrangedSubviews: [title, UIView(), busy, newButton])
-        header.axis = .horizontal
-        header.alignment = .center
-        header.spacing = 16
-        header.translatesAutoresizingMaskIntoConstraints = false
-
+        // The desk runs under the New button to the top of the screen, so
+        // nothing on it is cut off there.
         scroll.alwaysBounceVertical = true
+        scroll.contentInset.top = 56
         scroll.translatesAutoresizingMaskIntoConstraints = false
         scroll.addSubview(desk)
+        scroll.addInteraction(UIDropInteraction(delegate: self))
+        deskTap.addTarget(self, action: #selector(deskTapped(_:)))
+        deskTap.isEnabled = false
+        scroll.addGestureRecognizer(deskTap)
         view.addSubview(scroll)
-        view.addSubview(header)
+        view.addSubview(top)
 
         emptyLabel.text = "Nothing here yet. New starts a notebook or a scrap."
         emptyLabel.textColor = UIColor(white: 0.7, alpha: 1)
@@ -116,12 +148,27 @@ final class DocumentBrowserViewController: UIViewController, UIContextMenuIntera
         emptyLabel.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(emptyLabel)
 
+        loadingView.backgroundColor = Self.background
+        loadingView.isHidden = true
+        loadingView.frame = view.bounds
+        loadingView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        loadingImage.contentMode = .scaleAspectFit
+        loadingImage.layer.shadowColor = UIColor.black.cgColor
+        loadingImage.layer.shadowOpacity = 0.6
+        loadingImage.layer.shadowRadius = 14
+        loadingImage.layer.shadowOffset = CGSize(width: 0, height: 10)
+        loadingBar.progressTintColor = UIColor(white: 0.9, alpha: 1)
+        loadingBar.trackTintColor = UIColor(white: 1, alpha: 0.15)
+        loadingBar.accessibilityLabel = "Opening"
+        loadingView.addSubview(loadingImage)
+        loadingView.addSubview(loadingBar)
+        view.addSubview(loadingView)
+
         let g = view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
-            header.topAnchor.constraint(equalTo: g.topAnchor, constant: 16),
-            header.leadingAnchor.constraint(equalTo: g.leadingAnchor, constant: 24),
-            header.trailingAnchor.constraint(equalTo: g.trailingAnchor, constant: -24),
-            scroll.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 4),
+            top.topAnchor.constraint(equalTo: g.topAnchor, constant: 12),
+            top.trailingAnchor.constraint(equalTo: g.trailingAnchor, constant: -24),
+            scroll.topAnchor.constraint(equalTo: view.topAnchor),
             scroll.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             scroll.bottomAnchor.constraint(equalTo: view.bottomAnchor),
@@ -133,39 +180,72 @@ final class DocumentBrowserViewController: UIViewController, UIContextMenuIntera
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        if scroll.bounds.width != laidOutWidth { layoutDesk() }
+        if scroll.bounds.width != laidOutWidth && dragged == nil { layoutDesk() }
+        layoutLoading()
     }
 
     func refresh() {
         guard isViewLoaded else { return }
+        // Not under a drag: it carries on, and the desk catches up after.
+        if dragged != nil { refreshAfterDrag = true; return }
         for v in notebookViews + scrapViews { v.removeFromSuperview() }
-        let current = currentID()
         notebookViews = []
         scrapViews = []
+        let current = currentID()
         for item in library.items {
+            let v = DeskItemView(item: item)
             switch item {
             case .notebook(let n):
-                let v = DeskItemView(item: item)
                 let pages = n.pages.count == 1 ? "1 page" : "\(n.pages.count) pages"
-                v.showNotebook(name: n.name, detail: "\(pages) · \(Self.sizeText(n)) · \(Self.dateFormat.string(from: n.modified))",
-                               current: current.map { n.pages.contains($0) } ?? false)
+                v.showNotebook(name: n.name, detail: "\(pages) · \(Self.sizeText(n))")
+                v.onPages = { [weak self, weak v] in
+                    guard let self = self, let v = v else { return }
+                    self.togglePages(v)
+                }
                 notebookViews.append(v)
             case .scrap(let e):
-                let v = DeskItemView(item: item)
                 v.showScrap(name: e.name, detail: "\(e.width) × \(e.height) · \(Self.dateFormat.string(from: e.modified))",
-                            image: library.thumbnail(e.id), aspect: CGFloat(e.width) / CGFloat(max(e.height, 1)),
-                            current: e.id == current)
+                            image: library.thumbnail(e.id), aspect: CGFloat(e.width) / CGFloat(max(e.height, 1)))
                 scrapViews.append(v)
             }
-        }
-        // Older scraps first, so the newer ones lie on top of them.
-        for v in notebookViews + scrapViews.reversed() {
-            v.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(itemTapped(_:))))
+            let isOpen: Bool
+            switch item {
+            case .notebook(let n): isOpen = current.map { n.pages.contains($0) } ?? false
+            case .scrap(let e): isOpen = e.id == current
+            }
+            if isOpen { v.accessibilityValue = (v.accessibilityValue ?? "") + ", open" }
+            v.onDelete = { [weak self, weak v] in
+                guard let self = self, let v = v else { return }
+                self.askDelete(v.item)
+            }
+            v.onHoverChanged = { [weak self, weak v] on in
+                guard let self = self, let v = v else { return }
+                // A scrap comes up off the pile while it is pointed at.
+                if on && !v.isNotebook { self.desk.bringSubviewToFront(v) } else if !on { self.restack() }
+            }
+            let tap = UITapGestureRecognizer(target: self, action: #selector(itemTapped(_:)))
+            tap.delegate = self
+            v.addGestureRecognizer(tap)
+            v.addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(itemHovered(_:))))
             v.addInteraction(UIContextMenuInteraction(delegate: self))
+            v.addInteraction(UIDragInteraction(delegate: self))
             desk.addSubview(v)
         }
+        restack()
         emptyLabel.isHidden = !library.items.isEmpty
+        if library.items.isEmpty { setArranging(false) }
         layoutDesk()
+        for v in notebookViews + scrapViews where isArranging { v.setArranging(true) }
+        if let id = pagesOpen, let v = notebookViews.first(where: { $0.item.id == id }) {
+            showPages(v)
+        } else {
+            pagesOpen = nil
+        }
+    }
+
+    /// Older scraps under newer ones, all over the notebooks.
+    private func restack() {
+        for v in notebookViews + scrapViews.reversed() { desk.bringSubviewToFront(v) }
     }
 
     /// A notebook's page size: inches at its dpi when it was made to a
@@ -190,6 +270,53 @@ final class DocumentBrowserViewController: UIViewController, UIContextMenuIntera
         if text == nil { spinner.stopAnimating() } else { spinner.startAnimating() }
     }
 
+    // MARK: Opening
+
+    /// Covers the desk with the drawing's cover (a notebook's, or a page's
+    /// picture when it was picked from the list of pages) or a scrap's
+    /// picture, and the progress under it, until `endLoading`.
+    func beginLoading(_ id: UUID) {
+        guard isViewLoaded else { return }
+        endArranging()
+        let scale = view.window?.screen.scale ?? traitCollection.displayScale
+        if let n = library.notebook(ofPage: id), openingPage != id {
+            loadingImage.image = coverImage(n, longEdge: Self.notebookLongEdge, scale: scale)
+        } else {
+            loadingImage.image = library.thumbnail(id)
+        }
+        openingPage = nil
+        loadingBar.setProgress(0, animated: false)
+        view.bringSubviewToFront(loadingView)
+        loadingView.isHidden = false
+        loadingView.alpha = 0
+        layoutLoading()
+        UIView.animate(withDuration: 0.15) { self.loadingView.alpha = 1 }
+    }
+
+    /// How far the drawing has opened, 0...1.
+    func setLoadingProgress(_ p: Double) {
+        guard isViewLoaded, !loadingView.isHidden else { return }
+        loadingBar.setProgress(Float(min(max(p, 0), 1)), animated: false)
+    }
+
+    func endLoading() {
+        guard isViewLoaded else { return }
+        loadingView.isHidden = true
+        loadingImage.image = nil
+    }
+
+    private func layoutLoading() {
+        let b = loadingView.bounds
+        guard b.width > 0 else { return }
+        let size = loadingImage.image?.size ?? CGSize(width: 300, height: 400)
+        let box = CGSize(width: b.width * 0.6, height: b.height * 0.55)
+        let f = min(box.width / max(size.width, 1), box.height / max(size.height, 1), 1.4)
+        let w = size.width * f, h = size.height * f
+        loadingImage.frame = CGRect(x: (b.width - w) / 2, y: b.midY - h / 2 - 24, width: w, height: h)
+        let barWidth = min(320, max(w, 200))
+        loadingBar.frame = CGRect(x: (b.width - barWidth) / 2, y: loadingImage.frame.maxY + 28, width: barWidth, height: 4)
+    }
+
     // MARK: The desk
 
     /// Notebooks in centred rows at the top; under them the scraps, in
@@ -198,10 +325,12 @@ final class DocumentBrowserViewController: UIViewController, UIContextMenuIntera
         let width = scroll.bounds.width
         guard width > 0 else { return }
         laidOutWidth = width
-        let margin: CGFloat = 32, gap: CGFloat = 40
+        let margin: CGFloat = 32, gap: CGFloat = 44
         let usable = width - 2 * margin
         var y: CGFloat = 24
         let scale = view.window?.screen.scale ?? traitCollection.displayScale
+        notebookRows = []
+        scrapRows = []
 
         // Notebooks.
         let longEdge = min(Self.notebookLongEdge, usable)
@@ -212,9 +341,10 @@ final class DocumentBrowserViewController: UIViewController, UIContextMenuIntera
             var x = (width - total) / 2
             let height = row.map { $0.1.height }.max() ?? 0
             for (v, size) in row {
-                v.frame = CGRect(x: x, y: y + height - size.height, width: size.width, height: size.height)
+                v.place(size: size, center: CGPoint(x: x + size.width / 2, y: y + height - size.height / 2), angle: 0)
                 x += size.width + gap
             }
+            notebookRows.append((mid: y + height / 2, views: row.map { $0.0 }))
             y += height + gap
             row = []
         }
@@ -222,7 +352,8 @@ final class DocumentBrowserViewController: UIViewController, UIContextMenuIntera
         for v in notebookViews {
             guard case .notebook(let n) = v.item else { continue }
             let cover = coverImage(n, longEdge: longEdge, scale: scale)
-            let size = v.setCover(cover)
+            let face = NotebookCover.layout(aspect: n.foldedAspect, longEdge: longEdge).face
+            let size = v.setCover(cover, face: face)
             if !row.isEmpty && rowWidth + gap + size.width > usable { placeRow(); rowWidth = 0 }
             rowWidth += (row.isEmpty ? 0 : gap) + size.width
             row.append((v, size))
@@ -230,7 +361,7 @@ final class DocumentBrowserViewController: UIViewController, UIContextMenuIntera
         placeRow()
 
         // Scraps: rows from the left, each card over the right of the one
-        // before it, the rows overlapping too; the newest first.
+        // before it, the rows overlapping too; the first in order on top.
         if !notebookViews.isEmpty && !scrapViews.isEmpty { y += 8 }
         var pile: [[(DeskItemView, CGSize)]] = [[]]
         var x: CGFloat = 0
@@ -249,12 +380,10 @@ final class DocumentBrowserViewController: UIViewController, UIContextMenuIntera
             let height = cards.map { $0.1.height }.max() ?? 0
             for (v, size) in cards {
                 let j = v.jitter
-                v.transform = .identity
-                v.bounds = CGRect(origin: .zero, size: size)
-                v.center = CGPoint(x: cx + size.width / 2 + j.x, y: y + height / 2 + j.y)
-                v.transform = CGAffineTransform(rotationAngle: j.angle)
+                v.place(size: size, center: CGPoint(x: cx + size.width / 2 + j.x, y: y + height / 2 + j.y), angle: j.angle)
                 cx += size.width * 0.74
             }
+            scrapRows.append((mid: y + height / 2, views: cards.map { $0.0 }))
             y += height * 0.78
         }
         if !scrapViews.isEmpty { y += Self.scrapLongEdge * 0.22 + 24 }
@@ -275,18 +404,203 @@ final class DocumentBrowserViewController: UIViewController, UIContextMenuIntera
     }
 
     @objc private func itemTapped(_ g: UITapGestureRecognizer) {
-        guard let v = g.view as? DeskItemView else { return }
+        guard let v = g.view as? DeskItemView, !isArranging, loadingView.isHidden else { return }
         switch v.item {
         case .notebook(let n): onOpenNotebook?(n.id)
         case .scrap(let e): onOpen?(e.id)
         }
     }
 
+    /// An item's own tap leaves its name tag and list of pages alone.
+    func gestureRecognizer(_ g: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        guard let v = g.view as? DeskItemView else { return true }
+        return !v.ownsTouch(at: touch.location(in: v))
+    }
+
+    @objc private func itemHovered(_ g: UIHoverGestureRecognizer) {
+        guard let v = g.view as? DeskItemView else { return }
+        switch g.state {
+        case .began, .changed: v.setHovering(!isArranging && dragged == nil)
+        default: v.setHovering(false)
+        }
+    }
+
+    // MARK: Pages
+
+    private func togglePages(_ v: DeskItemView) {
+        if pagesOpen == v.item.id {
+            pagesOpen = nil
+            v.hidePages()
+        } else {
+            if let id = pagesOpen, let other = notebookViews.first(where: { $0.item.id == id }) { other.hidePages() }
+            showPages(v)
+        }
+    }
+
+    /// Turns a notebook's cover into a list of its pages; a tap on one
+    /// opens the notebook there.
+    private func showPages(_ v: DeskItemView) {
+        guard case .notebook(let n) = v.item else { return }
+        pagesOpen = n.id
+        v.showPages(n.pages, current: n.openPage, spreadAspect: CGFloat(n.width / max(n.height, 1)),
+                    library: library) { [weak self] page in
+            guard let self = self, self.loadingView.isHidden, !self.isArranging else { return }
+            self.openingPage = page
+            self.onOpen?(page)
+            // Opened at once (it was open already): nothing to show.
+            if self.openingPage == page { self.openingPage = nil }
+        }
+    }
+
+    private func closePages() {
+        if let id = pagesOpen, let v = notebookViews.first(where: { $0.item.id == id }) { v.hidePages() }
+        pagesOpen = nil
+    }
+
+    // MARK: Putting the desk in order
+
+    private func setArranging(_ on: Bool) {
+        guard on != isArranging, !(on && library.items.isEmpty) else { return }
+        isArranging = on
+        deskTap.isEnabled = on
+        if on {
+            closePages()
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        }
+        for v in notebookViews + scrapViews { v.setArranging(on) }
+    }
+
+    /// Stops the jiggling (the desk is going away, or something else began).
+    func endArranging() {
+        setArranging(false)
+    }
+
+    /// A tap on the desk itself, not on anything on it, ends putting it in order.
+    @objc private func deskTapped(_ g: UITapGestureRecognizer) {
+        let hit = (notebookViews + scrapViews).contains { v in
+            v.point(inside: g.location(in: v), with: nil)
+        }
+        if !hit { setArranging(false) }
+    }
+
+    func dragInteraction(_ interaction: UIDragInteraction, itemsForBeginning session: UIDragSession) -> [UIDragItem] {
+        guard let v = interaction.view as? DeskItemView, dragged == nil, loadingView.isHidden,
+              !v.ownsTouch(at: session.location(in: v)) else { return [] }
+        let item = UIDragItem(itemProvider: NSItemProvider())
+        item.localObject = v
+        return [item]
+    }
+
+    func dragInteraction(_ interaction: UIDragInteraction, previewForLifting item: UIDragItem,
+                         session: UIDragSession) -> UITargetedDragPreview? {
+        guard let v = item.localObject as? DeskItemView else { return nil }
+        return UITargetedDragPreview(view: v, parameters: v.liftParameters())
+    }
+
+    func dragInteraction(_ interaction: UIDragInteraction, sessionIsRestrictedToDraggingApplication session: UIDragSession) -> Bool {
+        true
+    }
+
+    func dragInteraction(_ interaction: UIDragInteraction, sessionWillBegin session: UIDragSession) {
+        guard let v = session.items.first?.localObject as? DeskItemView else { return }
+        dragged = v
+        setArranging(true)
+        v.setHovering(false)
+        v.setDragging(true)
+        UISelectionFeedbackGenerator().selectionChanged()
+    }
+
+    func dragInteraction(_ interaction: UIDragInteraction, previewForCancelling item: UIDragItem,
+                         withDefault defaultPreview: UITargetedDragPreview) -> UITargetedDragPreview? {
+        settlePreview(item, defaultPreview)
+    }
+
+    func dragInteraction(_ interaction: UIDragInteraction, item: UIDragItem,
+                         willAnimateCancelWith animator: UIDragAnimating) {
+        let v = item.localObject as? DeskItemView
+        animator.addCompletion { _ in v?.setDragging(false) }
+    }
+
+    func dragInteraction(_ interaction: UIDragInteraction, session: UIDragSession,
+                         didEndWith operation: UIDropOperation) {
+        guard let v = dragged else { return }
+        dragged = nil
+        // The order the drag left (as the presets keep theirs).
+        library.setOrder((notebookViews + scrapViews).map(\.item.id))
+        // The picture settles first, then the item shows in its place.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self, weak v] in
+            v?.setDragging(false)
+            guard let self = self, self.refreshAfterDrag else { return }
+            self.refreshAfterDrag = false
+            self.refresh()
+        }
+    }
+
+    func dropInteraction(_ interaction: UIDropInteraction, canHandle session: UIDropSession) -> Bool {
+        session.localDragSession != nil && dragged != nil
+    }
+
+    func dropInteraction(_ interaction: UIDropInteraction, sessionDidUpdate session: UIDropSession) -> UIDropProposal {
+        guard let v = dragged else { return UIDropProposal(operation: .cancel) }
+        autoscroll(to: session.location(in: view))
+        move(v, to: session.location(in: desk))
+        return UIDropProposal(operation: .move)
+    }
+
+    func dropInteraction(_ interaction: UIDropInteraction, performDrop session: UIDropSession) {}
+
+    func dropInteraction(_ interaction: UIDropInteraction, previewForDropping item: UIDragItem,
+                         withDefault defaultPreview: UITargetedDragPreview) -> UITargetedDragPreview? {
+        settlePreview(item, defaultPreview)
+    }
+
+    func dropInteraction(_ interaction: UIDropInteraction, item: UIDragItem, willAnimateDropWith animator: UIDragAnimating) {
+        let v = item.localObject as? DeskItemView
+        animator.addCompletion { _ in v?.setDragging(false) }
+    }
+
+    /// The dragged picture lands where its item now lies.
+    private func settlePreview(_ item: UIDragItem, _ preview: UITargetedDragPreview) -> UITargetedDragPreview? {
+        guard let v = item.localObject as? DeskItemView, v.superview === desk else { return nil }
+        return preview.retargetedPreview(with: UIDragPreviewTarget(container: desk, center: v.center, transform: v.transform))
+    }
+
+    /// Moves a dragged item to the place under the touch among its own
+    /// kind (notebooks among notebooks, scraps among scraps); the rest
+    /// make room for it.
+    private func move(_ v: DeskItemView, to p: CGPoint) {
+        let rows = v.isNotebook ? notebookRows : scrapRows
+        guard let nearest = rows.indices.min(by: { abs(rows[$0].mid - p.y) < abs(rows[$1].mid - p.y) }) else { return }
+        var target = 0
+        for i in 0..<nearest { target += rows[i].views.filter { $0 !== v }.count }
+        target += rows[nearest].views.filter { $0 !== v && $0.center.x < p.x }.count
+        var group = v.isNotebook ? notebookViews : scrapViews
+        guard let from = group.firstIndex(of: v), target != from else { return }
+        group.remove(at: from)
+        group.insert(v, at: min(target, group.count))
+        if v.isNotebook { notebookViews = group } else { scrapViews = group }
+        UISelectionFeedbackGenerator().selectionChanged()
+        UIView.animate(withDuration: 0.25) { self.layoutDesk() }
+        restack()
+    }
+
+    /// Near the top or bottom of the screen, a drag scrolls the desk.
+    private func autoscroll(to p: CGPoint) {
+        let edge: CGFloat = 80
+        var dy: CGFloat = 0
+        if p.y < view.safeAreaInsets.top + edge { dy = -18 } else if p.y > view.bounds.height - edge { dy = 18 }
+        guard dy != 0 else { return }
+        let inset = scroll.adjustedContentInset
+        let lowest = -inset.top, highest = max(lowest, scroll.contentSize.height + inset.bottom - scroll.bounds.height)
+        scroll.contentOffset.y = min(max(scroll.contentOffset.y + dy, lowest), highest)
+    }
+
     // MARK: Menus
 
     func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
                                 configurationForMenuAtLocation location: CGPoint) -> UIContextMenuConfiguration? {
-        guard let v = interaction.view as? DeskItemView else { return nil }
+        guard let v = interaction.view as? DeskItemView, !isArranging, loadingView.isHidden,
+              !v.ownsTouch(at: location) else { return nil }
         switch v.item {
         case .notebook(let n):
             return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
@@ -315,6 +629,27 @@ final class DocumentBrowserViewController: UIViewController, UIContextMenuIntera
                     },
                 ])
             }
+        }
+    }
+
+    /// The item lifts with its shadow (it has room for it all round), on
+    /// nothing: the menu's preview isn't cut to a box.
+    func contextMenuInteraction(_ interaction: UIContextMenuInteraction, configuration: UIContextMenuConfiguration,
+                                highlightPreviewForItemWithIdentifier identifier: any NSCopying) -> UITargetedPreview? {
+        guard let v = interaction.view as? DeskItemView, v.window != nil else { return nil }
+        return UITargetedPreview(view: v, parameters: v.menuParameters())
+    }
+
+    func contextMenuInteraction(_ interaction: UIContextMenuInteraction, configuration: UIContextMenuConfiguration,
+                                dismissalPreviewForItemWithIdentifier identifier: any NSCopying) -> UITargetedPreview? {
+        guard let v = interaction.view as? DeskItemView, v.window != nil else { return nil }
+        return UITargetedPreview(view: v, parameters: v.menuParameters())
+    }
+
+    private func askDelete(_ item: DocumentLibrary.Item) {
+        switch item {
+        case .notebook(let n): confirmDeleteNotebook(n)
+        case .scrap(let e): confirmDelete(e)
         }
     }
 
@@ -369,113 +704,378 @@ final class DocumentBrowserViewController: UIViewController, UIContextMenuIntera
     }
 }
 
-/// One thing on the desk. A notebook is its cover with its name and
-/// details under it; a scrap is its picture on a card of paper with a
-/// wide bottom margin that holds its name, like an instant photo.
+/// One thing on the desk: a notebook's cover, or a scrap's picture on a
+/// card of paper. Its view has room all round its `body` for the shadow,
+/// so a glow or a lifted preview is never cut off; only the body takes
+/// touches. Pointed at, it shows a tag with its name and size (and on a
+/// notebook the Pages link); a notebook's cover glows, a scrap's card is
+/// edged.
 private final class DeskItemView: UIView {
     let item: DocumentLibrary.Item
+    var isNotebook: Bool { if case .notebook = item { return true } else { return false } }
+    var onPages: (() -> Void)?
+    var onDelete: (() -> Void)?
+    /// The name tag came or went.
+    var onHoverChanged: ((Bool) -> Void)?
+
+    private let body = UIView()
     private let imageView = UIImageView()
+    private let nameTag = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterialDark))
     private let nameLabel = UILabel()
     private let detailLabel = UILabel()
+    private let pagesButton = UIButton(type: .system)
+    private var pagesList: UIScrollView?
+    private var badge: UIButton?
+    private var face: CGRect = .zero
     private var aspect: CGFloat = 1
-    private var current = false
+    private var hovering = false
+    private var tagShown = false
+    private var hideTimer: Timer?
 
-    /// A scrap card's margins: the sides and top, and the bottom.
+    /// Room round the body for its shadow or glow.
+    static let pad: CGFloat = 40
+    /// A scrap card's margin round its picture.
     private static let border: CGFloat = 10
-    private static let caption: CGFloat = 50
-    /// Room under a notebook for its name and details.
-    private static let labels: CGFloat = 48
+    private static let glow = UIColor(red: 1, green: 0.93, blue: 0.75, alpha: 1)
+    private static let edge = UIColor(red: 1, green: 0.8, blue: 0.35, alpha: 1)
 
     init(item: DocumentLibrary.Item) {
         self.item = item
         super.init(frame: .zero)
-        addSubview(imageView)
-        addSubview(nameLabel)
-        addSubview(detailLabel)
+        addSubview(body)
+        body.addSubview(imageView)
+        nameLabel.font = .systemFont(ofSize: 15, weight: .semibold)
+        nameLabel.textColor = .white
+        detailLabel.font = .systemFont(ofSize: 12)
+        detailLabel.textColor = UIColor(white: 1, alpha: 0.7)
+        detailLabel.numberOfLines = 2
+        nameTag.contentView.addSubview(nameLabel)
+        nameTag.contentView.addSubview(detailLabel)
+        nameTag.layer.cornerRadius = 10
+        nameTag.layer.cornerCurve = .continuous
+        nameTag.clipsToBounds = true
+        nameTag.alpha = 0
+        nameTag.isUserInteractionEnabled = false
+        body.addSubview(nameTag)
         isAccessibilityElement = true
         accessibilityTraits = .button
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
-    func showNotebook(name: String, detail: String, current: Bool) {
-        self.current = current
+    func showNotebook(name: String, detail: String) {
         nameLabel.text = name
-        nameLabel.font = .systemFont(ofSize: 17, weight: .semibold)
-        nameLabel.textColor = .white
-        nameLabel.textAlignment = .center
         detailLabel.text = detail
-        detailLabel.font = .systemFont(ofSize: 13)
-        detailLabel.textColor = UIColor(white: 1, alpha: 0.6)
-        detailLabel.textAlignment = .center
         imageView.contentMode = .scaleToFill
-        // The open notebook's cover glows a little.
-        imageView.layer.shadowColor = current ? UIColor(red: 1, green: 0.93, blue: 0.75, alpha: 1).cgColor
-            : UIColor.black.cgColor
-        imageView.layer.shadowOpacity = current ? 0.55 : 0.6
-        imageView.layer.shadowRadius = current ? 18 : 14
-        imageView.layer.shadowOffset = current ? .zero : CGSize(width: 0, height: 10)
+        setGlow(false)
+        var config = UIButton.Configuration.plain()
+        config.title = "Pages"
+        config.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 8)
+        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { a in
+            var a = a
+            a.font = .systemFont(ofSize: 14, weight: .semibold)
+            return a
+        }
+        pagesButton.configuration = config
+        pagesButton.contentHorizontalAlignment = .leading
+        pagesButton.addAction(UIAction { [weak self] _ in self?.onPages?() }, for: .touchUpInside)
+        nameTag.contentView.addSubview(pagesButton)
+        nameTag.isUserInteractionEnabled = true
         accessibilityLabel = "Notebook " + name
-        accessibilityValue = current ? "Open" : nil
+        accessibilityValue = detail
+        accessibilityCustomActions = [UIAccessibilityCustomAction(name: "Pages") { [weak self] _ in
+            self?.onPages?()
+            return true
+        }]
     }
 
-    /// Lays a notebook out around its cover; returns its whole size.
-    func setCover(_ image: UIImage?) -> CGSize {
-        imageView.image = image
-        let size = image?.size ?? CGSize(width: 300, height: 400)
-        imageView.frame = CGRect(origin: .zero, size: size)
-        nameLabel.frame = CGRect(x: 0, y: size.height + 8, width: size.width, height: 22)
-        detailLabel.frame = CGRect(x: 0, y: size.height + 30, width: size.width, height: 18)
-        return CGSize(width: size.width, height: size.height + Self.labels)
-    }
-
-    func showScrap(name: String, detail: String, image: UIImage?, aspect: CGFloat, current: Bool) {
+    func showScrap(name: String, detail: String, image: UIImage?, aspect: CGFloat) {
         self.aspect = aspect > 0 ? aspect : 1
-        self.current = current
-        backgroundColor = UIColor(red: 0.98, green: 0.97, blue: 0.94, alpha: 1)
-        layer.shadowColor = UIColor.black.cgColor
-        layer.shadowOpacity = 0.45
-        layer.shadowRadius = 6
-        layer.shadowOffset = CGSize(width: 0, height: 4)
-        layer.borderWidth = current ? 3 : 0
-        layer.borderColor = UIColor(red: 1, green: 0.8, blue: 0.35, alpha: 1).cgColor
+        nameLabel.text = name
+        detailLabel.text = detail
+        body.backgroundColor = UIColor(red: 0.98, green: 0.97, blue: 0.94, alpha: 1)
+        body.layer.shadowColor = UIColor.black.cgColor
+        body.layer.shadowOpacity = 0.55
+        body.layer.shadowRadius = 6
+        body.layer.shadowOffset = CGSize(width: 0, height: 4)
+        body.layer.borderColor = Self.edge.cgColor
         imageView.image = image ?? UIImage(systemName: "scribble")
         imageView.contentMode = image == nil ? .center : .scaleAspectFill
         imageView.tintColor = UIColor(white: 0.6, alpha: 1)
         imageView.backgroundColor = UIColor(white: 0.93, alpha: 1)
         imageView.clipsToBounds = true
-        nameLabel.text = name
-        nameLabel.font = UIFont(name: "Noteworthy-Bold", size: 17) ?? .systemFont(ofSize: 16, weight: .semibold)
-        nameLabel.textColor = UIColor(white: 0.18, alpha: 1)
-        // At the right: the newer card beside it lies over its left.
-        nameLabel.textAlignment = .right
-        detailLabel.text = detail
-        detailLabel.font = .systemFont(ofSize: 11)
-        detailLabel.textColor = UIColor(white: 0.45, alpha: 1)
-        detailLabel.textAlignment = .right
         accessibilityLabel = "Scrap " + name
-        accessibilityValue = current ? "Open" : nil
+        accessibilityValue = detail
+    }
+
+    /// Fits a notebook to its cover (its face, the leather a list of
+    /// pages lies on, in the cover's points); returns the body's size.
+    func setCover(_ image: UIImage?, face: CGRect) -> CGSize {
+        imageView.image = image
+        self.face = face
+        let size = image?.size ?? CGSize(width: 300, height: 400)
+        imageView.frame = CGRect(origin: .zero, size: size)
+        return size
     }
 
     /// A scrap card's size: its long edge `longEdge`, the picture inside
-    /// keeping the scrap's shape.
+    /// keeping the scrap's shape, an even margin round it.
     func cardSize(longEdge: CGFloat) -> CGSize {
-        let b = Self.border, c = Self.caption
-        var picture: CGSize
-        if aspect >= 1 {
-            let w = longEdge - 2 * b
-            picture = CGSize(width: w, height: w / aspect)
-            if picture.height + b + c > longEdge { picture = CGSize(width: (longEdge - b - c) * aspect, height: longEdge - b - c) }
-        } else {
-            let h = longEdge - b - c
-            picture = CGSize(width: h * aspect, height: h)
-        }
-        // A very thin scrap still gets room for its name.
+        let b = Self.border
+        let inner = longEdge - 2 * b
+        var picture = aspect >= 1 ? CGSize(width: inner, height: inner / aspect) : CGSize(width: inner * aspect, height: inner)
+        // A very thin scrap still gets room for its tag.
         picture.width = max(picture.width, 120)
+        picture.height = max(picture.height, 64)
         imageView.frame = CGRect(x: b, y: b, width: picture.width, height: picture.height)
-        nameLabel.frame = CGRect(x: b + 2, y: b + picture.height + 6, width: picture.width - 4, height: 24)
-        detailLabel.frame = CGRect(x: b + 2, y: b + picture.height + 29, width: picture.width - 4, height: 14)
-        return CGSize(width: picture.width + 2 * b, height: picture.height + b + c)
+        face = imageView.frame
+        return CGSize(width: picture.width + 2 * b, height: picture.height + 2 * b)
+    }
+
+    /// Puts the body, `size`, with its centre at `center` (the desk's
+    /// points), turned by `angle`.
+    func place(size: CGSize, center: CGPoint, angle: CGFloat) {
+        transform = .identity
+        bounds = CGRect(origin: .zero, size: CGSize(width: size.width + 2 * Self.pad, height: size.height + 2 * Self.pad))
+        self.center = center
+        body.frame = CGRect(x: Self.pad, y: Self.pad, width: size.width, height: size.height)
+        transform = CGAffineTransform(rotationAngle: angle)
+        layoutTag()
+        layoutPages()
+    }
+
+    private func layoutTag() {
+        let inset: CGFloat = isNotebook ? 14 : 8
+        let width = max(face.width - 2 * inset, 60)
+        let textWidth = width - 24
+        nameLabel.frame = CGRect(x: 12, y: 8, width: textWidth, height: 20)
+        let detailHeight = ceil(detailLabel.sizeThatFits(CGSize(width: textWidth, height: 40)).height)
+        detailLabel.frame = CGRect(x: 12, y: 28, width: textWidth, height: min(detailHeight, 32))
+        var height = detailLabel.frame.maxY + 8
+        if isNotebook {
+            pagesButton.frame = CGRect(x: 12, y: height - 4, width: textWidth, height: 30)
+            height = pagesButton.frame.maxY + 2
+        }
+        nameTag.frame = CGRect(x: face.minX + inset, y: face.maxY - inset - height, width: width, height: height)
+    }
+
+    // MARK: Pointing
+
+    /// Shows the tag at once; hides it a moment after the pointer leaves
+    /// (a Pencil stops hovering as it touches down, and the tap on Pages
+    /// must still land), unless the list of pages is open.
+    func setHovering(_ on: Bool) {
+        hovering = on
+        hideTimer?.invalidate()
+        if on {
+            showTag(true)
+        } else {
+            hideTimer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: false) { [weak self] _ in
+                guard let self = self, !self.hovering, self.pagesList == nil else { return }
+                self.showTag(false)
+            }
+        }
+    }
+
+    private func showTag(_ on: Bool) {
+        guard on != tagShown else { return }
+        tagShown = on
+        UIView.animate(withDuration: 0.15) {
+            self.nameTag.alpha = on ? 1 : 0
+            if self.isNotebook { self.setGlow(on) } else { self.body.layer.borderWidth = on ? 3 : 0 }
+        }
+        onHoverChanged?(on)
+    }
+
+    private func setGlow(_ on: Bool) {
+        let l = imageView.layer
+        l.shadowColor = on ? Self.glow.cgColor : UIColor.black.cgColor
+        l.shadowOpacity = on ? 0.6 : 0.6
+        l.shadowRadius = on ? 20 : 14
+        l.shadowOffset = on ? .zero : CGSize(width: 0, height: 10)
+    }
+
+    /// A touch on the tag or the list of pages is theirs, not the item's.
+    func ownsTouch(at p: CGPoint) -> Bool {
+        if tagShown, nameTag.isUserInteractionEnabled, nameTag.frame.contains(convert(p, to: body)) { return true }
+        if let list = pagesList, list.frame.contains(convert(p, to: body)) { return true }
+        return false
+    }
+
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        if let b = badge, !b.isHidden, b.frame.insetBy(dx: -8, dy: -8).contains(point) { return true }
+        return body.frame.contains(point)
+    }
+
+    // MARK: Previews
+
+    /// The context menu's preview: the whole view (body and shadow) on nothing.
+    func menuParameters() -> UIPreviewParameters {
+        let p = UIPreviewParameters()
+        p.backgroundColor = .clear
+        p.visiblePath = UIBezierPath(rect: bounds)
+        return p
+    }
+
+    /// A drag's picture: the body alone.
+    func liftParameters() -> UIDragPreviewParameters {
+        let p = UIDragPreviewParameters()
+        p.backgroundColor = .clear
+        p.visiblePath = UIBezierPath(rect: body.frame)
+        return p
+    }
+
+    // MARK: Pages
+
+    /// Lays a list of the notebook's pages over its face, each a picture
+    /// of the spread; `pick` gets the page tapped.
+    func showPages(_ pages: [UUID], current: UUID?, spreadAspect: CGFloat, library: DocumentLibrary,
+                   pick: @escaping (UUID) -> Void) {
+        pagesList?.removeFromSuperview()
+        let list = UIScrollView()
+        list.backgroundColor = UIColor(white: 0, alpha: 0.6)
+        list.layer.cornerRadius = 12
+        list.layer.cornerCurve = .continuous
+        list.alwaysBounceVertical = true
+        list.indicatorStyle = .white
+        let stack = UIStackView()
+        stack.axis = .vertical
+        stack.spacing = 12
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        list.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: list.contentLayoutGuide.topAnchor, constant: 12),
+            stack.bottomAnchor.constraint(equalTo: list.contentLayoutGuide.bottomAnchor, constant: -12),
+            stack.leadingAnchor.constraint(equalTo: list.frameLayoutGuide.leadingAnchor, constant: 12),
+            stack.trailingAnchor.constraint(equalTo: list.frameLayoutGuide.trailingAnchor, constant: -12),
+        ])
+        let aspect = max(spreadAspect, 0.2)
+        for (i, page) in pages.enumerated() {
+            let button = UIButton(type: .custom)
+            button.backgroundColor = UIColor(white: 0.93, alpha: 1)
+            button.imageView?.contentMode = .scaleAspectFill
+            button.contentHorizontalAlignment = .fill
+            button.contentVerticalAlignment = .fill
+            button.clipsToBounds = true
+            button.layer.cornerRadius = 4
+            if page == current {
+                button.layer.borderWidth = 3
+                button.layer.borderColor = Self.edge.cgColor
+            }
+            button.accessibilityLabel = "Page \(i + 1)"
+            button.addAction(UIAction { _ in pick(page) }, for: .touchUpInside)
+            button.heightAnchor.constraint(equalTo: button.widthAnchor, multiplier: 1 / aspect).isActive = true
+            let number = UILabel()
+            number.text = "\(i + 1)"
+            number.font = .systemFont(ofSize: 12, weight: .medium)
+            number.textColor = UIColor(white: 1, alpha: 0.75)
+            let cell = UIStackView(arrangedSubviews: [button, number])
+            cell.axis = .vertical
+            cell.spacing = 4
+            cell.alignment = .fill
+            stack.addArrangedSubview(cell)
+            DispatchQueue.global(qos: .userInitiated).async { [weak button] in
+                let image = library.thumbnail(page)?.preparingForDisplay()
+                DispatchQueue.main.async { button?.setImage(image, for: .normal) }
+            }
+        }
+        body.insertSubview(list, belowSubview: nameTag)
+        pagesList = list
+        // VoiceOver reaches the pages one by one while the list is open.
+        isAccessibilityElement = false
+        var config = pagesButton.configuration
+        config?.title = "Cover"
+        pagesButton.configuration = config
+        layoutPages()
+        showTag(true)
+        list.alpha = 0
+        UIView.animate(withDuration: 0.2) { list.alpha = 1 }
+        // Scrolled to the page it opens at.
+        if let current = current, let i = pages.firstIndex(of: current) {
+            list.layoutIfNeeded()
+            let cell = stack.arrangedSubviews[i]
+            let y = min(max(cell.frame.minY - 12, 0), max(list.contentSize.height - list.bounds.height, 0))
+            list.contentOffset.y = y
+        }
+    }
+
+    func hidePages() {
+        guard let list = pagesList else { return }
+        pagesList = nil
+        isAccessibilityElement = true
+        var config = pagesButton.configuration
+        config?.title = "Pages"
+        pagesButton.configuration = config
+        UIView.animate(withDuration: 0.2, animations: { list.alpha = 0 }) { _ in list.removeFromSuperview() }
+        if !hovering { setHovering(false) }
+    }
+
+    private func layoutPages() {
+        guard let list = pagesList else { return }
+        let inset: CGFloat = 14
+        list.frame = CGRect(x: face.minX + inset, y: face.minY + inset, width: face.width - 2 * inset,
+                            height: max(nameTag.frame.minY - 8 - face.minY - inset, 60))
+    }
+
+    // MARK: Putting in order
+
+    /// Jiggles, with a delete badge at the upper left; or stops.
+    func setArranging(_ on: Bool) {
+        if on {
+            hideTimer?.invalidate()
+            hovering = false
+            showTag(false)
+            if badge == nil {
+                var config = UIButton.Configuration.filled()
+                config.image = UIImage(systemName: "xmark",
+                                       withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .bold))
+                config.baseBackgroundColor = UIColor(white: 0.36, alpha: 1)
+                config.baseForegroundColor = .white
+                config.cornerStyle = .capsule
+                config.contentInsets = .zero
+                let b = UIButton(configuration: config)
+                b.accessibilityLabel = "Delete"
+                b.addAction(UIAction { [weak self] _ in self?.onDelete?() }, for: .touchUpInside)
+                b.frame = CGRect(x: body.frame.minX - 9, y: body.frame.minY - 9, width: 26, height: 26)
+                addSubview(b)
+                badge = b
+                b.transform = CGAffineTransform(scaleX: 0.2, y: 0.2)
+                UIView.animate(withDuration: 0.2) { b.transform = .identity }
+            }
+            wobble()
+        } else {
+            layer.removeAnimation(forKey: "jiggle")
+            if let b = badge {
+                badge = nil
+                UIView.animate(withDuration: 0.15, animations: {
+                    b.alpha = 0
+                    b.transform = CGAffineTransform(scaleX: 0.2, y: 0.2)
+                }, completion: { _ in b.removeFromSuperview() })
+            }
+        }
+    }
+
+    /// A small rocking on top of the item's own turn, out of step from
+    /// item to item; less for a large one.
+    private func wobble() {
+        let angle = min(0.03, 4 / max(body.bounds.width, 1))
+        let a = CAKeyframeAnimation(keyPath: "transform.rotation.z")
+        a.values = [-angle, angle, -angle]
+        a.isAdditive = true
+        a.duration = 0.28 + Double.random(in: 0...0.05)
+        a.timeOffset = Double.random(in: 0..<a.duration)
+        a.repeatCount = .infinity
+        layer.add(a, forKey: "jiggle")
+    }
+
+    /// Hidden while its picture is carried, leaving the gap it will drop into.
+    func setDragging(_ on: Bool) {
+        alpha = on ? 0 : 1
+        if on {
+            layer.removeAnimation(forKey: "jiggle")
+        } else if badge != nil {
+            wobble()
+        }
     }
 
     /// How far this scrap lies off its place in the pile, and its turn:
@@ -486,7 +1086,6 @@ private final class DeskItemView: UIView {
         func unit(_ b: UInt8) -> CGFloat { CGFloat(b) / 255 * 2 - 1 }
         return (unit(u.0) * 10, unit(u.1) * 8, unit(u.2) * 3.5 * .pi / 180)
     }
-
 }
 
 /// Where the parts of one notebook picture are, in its pixels (generated
@@ -644,10 +1243,14 @@ enum NotebookCover {
 /// Decorate: a notebook's cover, closed, to paint on in oils, with the oil
 /// brush's settings at the left (Size, Paint, Density and the Solvent) and
 /// the colour across the top, as on the canvas. The face of the cover is a
-/// small canvas of its own over the leather; the band lies over it. Done
-/// keeps the paint (a transparent picture, and its strokes so it can be
-/// carried on later); Cancel leaves the cover as it was.
-final class CoverDecoratorViewController: UIViewController {
+/// canvas of its own over the leather, as many pixels across as half a
+/// page of the notebook (the closed cover is the size of one folded page),
+/// so a brush is the size on it it is on a page; the band lies over it.
+/// A double tap on the Pencil turns to the Solvent and back, as on the
+/// canvas. Clear wipes the paint; Export shares the paint alone (a
+/// transparent PNG). Done keeps the paint (a transparent picture, and its
+/// strokes so it can be carried on later); Cancel leaves the cover as it was.
+final class CoverDecoratorViewController: UIViewController, UIPencilInteractionDelegate {
     /// The oil brush to start with: radius (px), paint, density, colour.
     struct Oil {
         var radius: Float
@@ -673,6 +1276,10 @@ final class CoverDecoratorViewController: UIViewController {
     private let stage = UIView()
     private let faceMask = CAShapeLayer()
     private var startedAt = Date()
+    /// Canvas pixels per point of the cover laid out at `longEdge`.
+    private let canvasScale: Float
+    private var lastPencilTap: TimeInterval = 0
+    private let exportButton = UIButton(type: .system)
 
     private let sizeScrub = ScrubControl(title: "Size")
     private let paintScrub = ScrubControl(title: "Paint")
@@ -683,16 +1290,31 @@ final class CoverDecoratorViewController: UIViewController {
     private let saturationScrub = ScrubControl(title: "Sat")
 
     private static let sizeRange: ClosedRange<Float> = 3...400
-    /// The cover's long edge in the decorator's own pixels: the face's
-    /// canvas is the face at this size, whatever the screen.
+    /// The cover laid out with this long edge is the face's document's
+    /// size (its reference pixels); the canvas is `canvasScale` times that.
     private static let longEdge: CGFloat = 1000
 
-    init(library: DocumentLibrary, notebook: DocumentLibrary.Notebook, device: MTLDevice, oil: Oil) {
+    /// `fits` says whether a canvas of so many pixels fits beside the open
+    /// drawing; the face's canvas is made smaller until it does.
+    init(library: DocumentLibrary, notebook: DocumentLibrary.Notebook, device: MTLDevice, oil: Oil,
+         fits: (Int, Int) -> Bool) {
         self.library = library
         self.notebook = notebook
         self.device = device
         self.oil = oil
-        layout = NotebookCover.layout(aspect: notebook.foldedAspect, longEdge: Self.longEdge)
+        let l = NotebookCover.layout(aspect: notebook.foldedAspect, longEdge: Self.longEdge)
+        layout = l
+        // The cover is one folded page: its long edge, in a page's canvas
+        // pixels, is half the spread's width or its height.
+        let halfPage = max(notebook.width / 2, notebook.height) * notebook.scale
+        var scale = max(halfPage / Float(Self.longEdge), 0.05)
+        let face = Self.faceSize(l)
+        while scale > 0.1 {
+            let c = StrokeDocument.canvasSize(size: face, scale: scale)
+            if fits(c.width, c.height) { break }
+            scale *= 0.8
+        }
+        canvasScale = scale
         super.init(nibName: nil, bundle: nil)
         modalPresentationStyle = .fullScreen
     }
@@ -723,7 +1345,7 @@ final class CoverDecoratorViewController: UIViewController {
         })
         undo.accessibilityLabel = "Undo"
         let title = UILabel()
-        title.text = "Decorate \(notebook.name)"
+        title.text = notebook.name
         title.font = .systemFont(ofSize: 17, weight: .semibold)
         title.textColor = .white
         title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -785,10 +1407,24 @@ final class CoverDecoratorViewController: UIViewController {
         tools.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(tools)
 
-        let hint = UILabel()
-        hint.text = "Paint on the cover with Apple Pencil."
-        hint.font = .preferredFont(forTextStyle: .footnote)
-        hint.textColor = UIColor(white: 1, alpha: 0.55)
+        // Clear and Export, under the cover.
+        var clearConfig = UIButton.Configuration.gray()
+        clearConfig.title = "Clear"
+        clearConfig.image = UIImage(systemName: "trash")
+        clearConfig.imagePadding = 6
+        clearConfig.cornerStyle = .capsule
+        let clear = UIButton(configuration: clearConfig, primaryAction: UIAction { [weak self] _ in
+            self?.clearTapped()
+        })
+        var exportConfig = UIButton.Configuration.gray()
+        exportConfig.title = "Export"
+        exportConfig.image = UIImage(systemName: "square.and.arrow.up")
+        exportConfig.imagePadding = 6
+        exportConfig.cornerStyle = .capsule
+        exportButton.configuration = exportConfig
+        exportButton.addAction(UIAction { [weak self] _ in self?.exportTapped() }, for: .touchUpInside)
+        let hint = UIStackView(arrangedSubviews: [clear, exportButton])
+        hint.spacing = 16
         hint.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(hint)
 
@@ -810,7 +1446,8 @@ final class CoverDecoratorViewController: UIViewController {
         ])
 
         // The cover, the face's canvas over it, the band over that.
-        let faceSize = (width: max(Int(layout.face.width.rounded()), 16), height: max(Int(layout.face.height.rounded()), 16))
+        let faceSize = Self.faceSize(layout)
+        let pixels = StrokeDocument.canvasSize(size: faceSize, scale: canvasScale)
         coverView.image = NotebookCover.image(aspect: notebook.foldedAspect, longEdge: Self.longEdge,
                                               decoration: nil, scale: 1)
         coverView.layer.shadowColor = UIColor.black.cgColor
@@ -827,14 +1464,20 @@ final class CoverDecoratorViewController: UIViewController {
             c.backgroundColor = .clear
             c.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
             c.layer.mask = faceMask
+            // A double tap on the Pencil turns to the Solvent and back.
+            let pencilTap = UIPencilInteraction()
+            pencilTap.delegate = self
+            c.addInteraction(pencilTap)
             // The leather under the paint, as the canvas's paper.
-            if let leather = faceLeather(width: faceSize.width, height: faceSize.height) {
-                r.setBackdrop(leather, width: faceSize.width, height: faceSize.height)
+            if let leather = faceLeather(width: pixels.width, height: pixels.height) {
+                r.setBackdrop(leather, width: pixels.width, height: pixels.height)
             }
-            if let saved = library.coverStrokes(notebook.id) {
+            if let saved = library.coverStrokes(notebook.id), saved.size == faceSize {
+                // Painted at another resolution: redrawn at this one.
+                if abs(saved.scale - canvasScale) > 0.0001 { saved.setScale(canvasScale) }
                 r.load(saved)
             } else {
-                _ = r.newDocument(scale: 1, name: "Cover", size: SIMD2<Float>(Float(faceSize.width), Float(faceSize.height)))
+                _ = r.newDocument(scale: canvasScale, name: "Cover", size: faceSize)
             }
             startedAt = r.latestDocument.modified
             stage.addSubview(c)
@@ -871,12 +1514,19 @@ final class CoverDecoratorViewController: UIViewController {
         faceMask.path = outline.cgPath
     }
 
+    /// The face's size in the document's reference pixels.
+    private static func faceSize(_ l: NotebookCover.Layout) -> SIMD2<Float> {
+        SIMD2<Float>(Float(max(l.face.width.rounded(), 16)), Float(max(l.face.height.rounded(), 16)))
+    }
+
     /// The leather of the face, undecorated, as RGBA (straight alpha):
-    /// the canvas's backdrop.
+    /// the canvas's backdrop, drawn at the canvas's resolution.
     private func faceLeather(width: Int, height: Int) -> [UInt8]? {
+        let s = CGFloat(canvasScale)
         guard let cover = NotebookCover.image(aspect: notebook.foldedAspect, longEdge: Self.longEdge,
-                                              decoration: nil, scale: 1)?.cgImage,
-              let face = cover.cropping(to: layout.face.integral),
+                                              decoration: nil, scale: s)?.cgImage,
+              let face = cover.cropping(to: CGRect(x: layout.face.minX * s, y: layout.face.minY * s,
+                                                   width: layout.face.width * s, height: layout.face.height * s).integral),
               let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
         var px = [UInt8](repeating: 0, count: width * height * 4)
         let drawn: Bool = px.withUnsafeMutableBytes { b in
@@ -938,6 +1588,24 @@ final class CoverDecoratorViewController: UIViewController {
         pushTool()
     }
 
+    func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
+        pencilDoubleTapped()
+    }
+
+    @available(iOS 17.5, *)
+    func pencilInteraction(_ interaction: UIPencilInteraction, didReceiveTap tap: UIPencilInteraction.Tap) {
+        pencilDoubleTapped()
+    }
+
+    /// As on the canvas: one tap is reported twice on some systems, and
+    /// the system setting can say to ignore it.
+    private func pencilDoubleTapped() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastPencilTap > 0.2, UIPencilInteraction.preferredTapAction != .ignore else { return }
+        lastPencilTap = now
+        toggleSolvent()
+    }
+
     private func updateSolvent() {
         solventButton.backgroundColor = solvent ? UIColor.tintColor.withAlphaComponent(0.3) : .clear
         solventButton.accessibilityTraits = solvent ? [.button, .selected] : .button
@@ -990,6 +1658,38 @@ final class CoverDecoratorViewController: UIViewController {
         oil.color = c
         colorWell.selectedColor = c
         pushTool()
+    }
+
+    // MARK: Clear and Export
+
+    private func clearTapped() {
+        guard let r = renderer, !r.latestDocument.isEmpty else { return }
+        let alert = UIAlertController(title: "Clear the cover?", message: "All the paint on it is wiped off. This can't be undone.",
+                                      preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Clear", style: .destructive) { [weak self] _ in
+            self?.renderer?.clear()
+        })
+        present(alert, animated: true)
+    }
+
+    /// The paint alone, as a transparent PNG the size of the face's canvas.
+    private func exportTapped() {
+        guard let r = renderer, !r.latestDocument.isEmpty else { return }
+        exportButton.isEnabled = false
+        let name = notebook.name
+        r.export(transparent: true) { [weak self] png in
+            guard let self = self else { return }
+            self.exportButton.isEnabled = true
+            guard let png = png else { return }
+            let safe = name.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
+            let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(safe) cover.png")
+            guard (try? png.write(to: file, options: .atomic)) != nil else { return }
+            let share = UIActivityViewController(activityItems: [file], applicationActivities: nil)
+            share.popoverPresentationController?.sourceView = self.exportButton
+            share.popoverPresentationController?.sourceRect = self.exportButton.bounds
+            self.present(share, animated: true)
+        }
     }
 
     // MARK: Done and Cancel

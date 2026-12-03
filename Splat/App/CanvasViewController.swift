@@ -189,6 +189,9 @@ final class CanvasViewController: UIViewController {
     private var afterOpen: (() -> Void)?
     /// A document is being read from disk.
     private var opening = false
+    /// The drawing being opened was picked on the desk, which stays up
+    /// (its cover and the progress over it) until the canvas is ready.
+    private var revealOnOpen = false
 
     private var currentTool: ToolKind = .ink
     private var currentSurface: SurfaceKind = .flat
@@ -2218,6 +2221,7 @@ final class CanvasViewController: UIViewController {
         progressLabel.text = p.map { String(format: "\(verb) %.0f%%", $0 * 100) }
         progressBar.isHidden = !busy
         if let p = p { progressBar.setProgress(Float(p), animated: false) }
+        if revealOnOpen, let p = p { browser?.setLoadingProgress(p) }
         pageStrip.isUserInteractionEnabled = !busy
         applyPageLimits()
     }
@@ -2273,6 +2277,7 @@ final class CanvasViewController: UIViewController {
             browser = b
         }
         view.bringSubviewToFront(b.view)
+        b.endLoading()
         b.refresh()
         b.view.isHidden = false
         b.view.alpha = animated ? 0 : 1
@@ -2286,7 +2291,11 @@ final class CanvasViewController: UIViewController {
             return
         }
         let start = CoverDecoratorViewController.Oil(radius: p.radius, load: p.load, density: p.paintDensity, color: p.color)
-        let vc = CoverDecoratorViewController(library: library, notebook: n, device: r.device, oil: start)
+        // The cover's canvas sits beside the open drawing's.
+        let vc = CoverDecoratorViewController(library: library, notebook: n, device: r.device, oil: start) { [weak self] w, h in
+            guard let self = self, let r = self.renderer, w <= r.maxTextureSide, h <= r.maxTextureSide else { return false }
+            return Renderer.canvasBytes(width: w, height: h) * 5 / 4 <= self.availableMemory
+        }
         vc.onBrushChanged = { [weak self] oil in
             guard let self = self, var p = self.prefs[.oil] else { return }
             p.radius = oil.radius
@@ -2303,18 +2312,33 @@ final class CanvasViewController: UIViewController {
     }
 
     private func hideBrowser() {
-        guard let b = browser, !b.view.isHidden else { return }
+        guard let b = browser else { return }
+        b.endArranging()
+        guard !b.view.isHidden else { b.endLoading(); return }
         b.setBusy(nil)
         UIView.animate(withDuration: 0.2, animations: { b.view.alpha = 0 }) { _ in
-            if b.view.alpha == 0 { b.view.isHidden = true }
+            if b.view.alpha == 0 {
+                b.view.isHidden = true
+                b.endLoading()
+            }
         }
     }
 
+    /// Opens a drawing picked on the desk. The desk stays up, covered by
+    /// the drawing's cover or picture and the progress, until the canvas
+    /// shows it, so the drawing left is never seen in the meantime.
     private func browserOpen(_ id: UUID) {
         guard let r = renderer, !opening else { return }
         afterOpen = nil
-        hideBrowser()
-        if id != r.latestDocument.id { openDocument(id) }
+        guard id != r.latestDocument.id else { hideBrowser(); return }
+        revealOnOpen = true
+        browser?.beginLoading(id)
+        openDocument(id)
+        if !opening {
+            // It did not start.
+            revealOnOpen = false
+            browser?.endLoading()
+        }
     }
 
     /// Deletes a drawing; the open one gives way to a blank canvas.
@@ -2384,8 +2408,11 @@ final class CanvasViewController: UIViewController {
     private func finishOpen() {
         let next = afterOpen
         afterOpen = nil
+        let reveal = revealOnOpen
+        revealOnOpen = false
         next?()
         browser?.refresh()
+        if reveal { hideBrowser() }
     }
 
     /// Saves the current drawing, then reads the chosen one and redraws it.
@@ -2410,7 +2437,9 @@ final class CanvasViewController: UIViewController {
             guard let doc = doc else {
                 self.opening = false
                 self.afterOpen = nil
+                self.revealOnOpen = false
                 self.browser?.setBusy(nil)
+                self.browser?.endLoading()
                 self.showBusy(nil, "")
                 self.showMessage("Could not open", "The drawing could not be read.")
                 return
