@@ -72,6 +72,9 @@ final class DocumentBrowserViewController: UIViewController, UIContextMenuIntera
 
     /// The desk: nearly black.
     static let background = UIColor(white: 0.085, alpha: 1)
+    /// New's +, and its glow while pointed at.
+    private static let newGray = UIColor(white: 0.5, alpha: 1)
+    private static let newGlow = UIColor(red: 1, green: 0.82, blue: 0.3, alpha: 1)
     /// A closed notebook's long edge, and a scrap's, in points.
     static let notebookLongEdge: CGFloat = 500
     static let scrapLongEdge: CGFloat = 300
@@ -97,14 +100,19 @@ final class DocumentBrowserViewController: UIViewController, UIContextMenuIntera
         overrideUserInterfaceStyle = .dark
         view.backgroundColor = Self.background
 
-        var newConfig = UIButton.Configuration.filled()
-        newConfig.title = "New"
-        newConfig.image = UIImage(systemName: "plus")
-        newConfig.imagePadding = 6
-        newConfig.cornerStyle = .capsule
-        newConfig.baseBackgroundColor = UIColor(white: 0.22, alpha: 0.92)
-        newConfig.baseForegroundColor = .white
+        // New: a large plain +, gray, glowing yellow while pointed at.
+        var newConfig = UIButton.Configuration.plain()
+        newConfig.image = UIImage(systemName: "plus",
+                                  withConfiguration: UIImage.SymbolConfiguration(pointSize: 40, weight: .bold))
+        newConfig.baseForegroundColor = Self.newGray
+        newConfig.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 6, bottom: 6, trailing: 6)
+        newConfig.background.backgroundColor = .clear
         let newButton = UIButton(configuration: newConfig)
+        newButton.layer.shadowColor = Self.newGlow.cgColor
+        newButton.layer.shadowOffset = .zero
+        newButton.layer.shadowRadius = 10
+        newButton.layer.shadowOpacity = 0
+        newButton.addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(newHovered(_:))))
         newButton.menu = UIMenu(children: [
             UIAction(title: "New Notebook", subtitle: "Pages of one size",
                      image: UIImage(systemName: "book.closed")) { [weak self] _ in
@@ -132,7 +140,7 @@ final class DocumentBrowserViewController: UIViewController, UIContextMenuIntera
         // The desk runs under the New button to the top of the screen, so
         // nothing on it is cut off there.
         scroll.alwaysBounceVertical = true
-        scroll.contentInset.top = 56
+        scroll.contentInset.top = 72
         scroll.translatesAutoresizingMaskIntoConstraints = false
         scroll.addSubview(desk)
         scroll.addInteraction(UIDropInteraction(delegate: self))
@@ -142,7 +150,7 @@ final class DocumentBrowserViewController: UIViewController, UIContextMenuIntera
         view.addSubview(scroll)
         view.addSubview(top)
 
-        emptyLabel.text = "Nothing here yet. New starts a notebook or a scrap."
+        emptyLabel.text = "Nothing here yet. + starts a notebook or a scrap."
         emptyLabel.textColor = UIColor(white: 0.7, alpha: 1)
         emptyLabel.font = .systemFont(ofSize: 17)
         emptyLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -417,10 +425,22 @@ final class DocumentBrowserViewController: UIViewController, UIContextMenuIntera
         return !v.ownsTouch(at: touch.location(in: v))
     }
 
+    @objc private func newHovered(_ g: UIHoverGestureRecognizer) {
+        guard let b = g.view as? UIButton else { return }
+        let on = g.state == .began || g.state == .changed
+        b.configuration?.baseForegroundColor = on ? Self.newGlow : Self.newGray
+        b.layer.shadowOpacity = on ? 0.9 : 0
+    }
+
     @objc private func itemHovered(_ g: UIHoverGestureRecognizer) {
         guard let v = g.view as? DeskItemView else { return }
         switch g.state {
-        case .began, .changed: v.setHovering(!isArranging && dragged == nil)
+        case .began, .changed:
+            v.setHovering(!isArranging && dragged == nil)
+            // Only the item under the pointer shows as pointed at.
+            if g.state == .began {
+                for other in notebookViews + scrapViews where other !== v { other.dismissTag() }
+            }
         default: v.setHovering(false)
         }
     }
@@ -864,9 +884,11 @@ private final class DeskItemView: UIView {
     /// Shows the tag at once; hides it a moment after the pointer leaves
     /// (a Pencil stops hovering as it touches down, and the tap on Pages
     /// must still land), unless the list of pages is open.
+    /// The glow (or a scrap's edge) follows the pointer exactly.
     func setHovering(_ on: Bool) {
         hovering = on
         hideTimer?.invalidate()
+        setHighlight(on)
         if on {
             showTag(true)
         } else {
@@ -877,14 +899,31 @@ private final class DeskItemView: UIView {
         }
     }
 
+    /// Takes the tag away at once (the pointer has moved on to another
+    /// item), unless the list of pages is open.
+    func dismissTag() {
+        guard !hovering, pagesList == nil else { return }
+        hideTimer?.invalidate()
+        showTag(false)
+    }
+
     private func showTag(_ on: Bool) {
         guard on != tagShown else { return }
         tagShown = on
-        UIView.animate(withDuration: 0.15) {
-            self.nameTag.alpha = on ? 1 : 0
-            if self.isNotebook { self.setGlow(on) } else { self.body.layer.borderWidth = on ? 3 : 0 }
-        }
+        UIView.animate(withDuration: 0.15) { self.nameTag.alpha = on ? 1 : 0 }
         onHoverChanged?(on)
+    }
+
+    private var highlighted = false
+
+    private func setHighlight(_ on: Bool) {
+        guard on != highlighted else { return }
+        highlighted = on
+        if isNotebook {
+            setGlow(on)
+        } else {
+            body.layer.borderWidth = on ? 3 : 0
+        }
     }
 
     private func setGlow(_ on: Bool) {
@@ -1024,6 +1063,7 @@ private final class DeskItemView: UIView {
         if on {
             hideTimer?.invalidate()
             hovering = false
+            setHighlight(false)
             showTag(false)
             if badge == nil {
                 var config = UIButton.Configuration.filled()
