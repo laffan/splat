@@ -889,9 +889,12 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// A guide was made, taken up or released (main thread).
     var onGuideChanged: (() -> Void)?
     /// The guide's tint (sRGB 0...1; nil: its own colours).
-    var guideTint: SIMD3<Float>? { didSet { needsPresent = true } }
+    var guideTint: SIMD3<Float>? = Renderer.defaultGuideTint { didSet { needsPresent = true } }
     /// How strongly the guide shows (0...1).
-    var guideOpacity: Float = 0.5 { didSet { needsPresent = true } }
+    var guideOpacity: Float = Renderer.defaultGuideOpacity { didSet { needsPresent = true } }
+    /// A new guide starts light blue (the hue strip's sky blue) at 25%.
+    static let defaultGuideTint = SIMD3<Float>(0, 0.64, 1)
+    static let defaultGuideOpacity: Float = 0.25
 
     /// The guide's corners in view points, clockwise from its top left.
     func guideCorners(scale: CGFloat) -> [CGPoint]? {
@@ -909,6 +912,11 @@ final class Renderer: NSObject, MTKViewDelegate {
         guard let p = piece, p.ready else { completion(false); return }
         tearEnded()
         tearing = nil
+        if !p.isGuide {
+            // A new guide (not one taken up with Edit Guide): the defaults.
+            guideTint = Renderer.defaultGuideTint
+            guideOpacity = Renderer.defaultGuideOpacity
+        }
         if p.isImage {
             releaseGuide()
             p.isGuide = true

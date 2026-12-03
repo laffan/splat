@@ -828,6 +828,12 @@ final class GuideOverlay: UIView {
     private func togglePanel() {
         if panel.isHidden {
             opacity.value = renderer?.guideOpacity ?? opacity.value
+            if let t = renderer?.guideTint {
+                var h: CGFloat = 0
+                UIColor(red: CGFloat(t.x), green: CGFloat(t.y), blue: CGFloat(t.z), alpha: 1)
+                    .getHue(&h, saturation: nil, brightness: nil, alpha: nil)
+                hues.hue = h
+            }
             showValues()
             panel.isHidden = false
             layoutPanel()
@@ -902,7 +908,7 @@ final class GuideOverlay: UIView {
 
 /// A strip of every hue, left to right; dragging along it picks one.
 final class HueStrip: UIControl {
-    private(set) var hue: CGFloat = 0
+    var hue: CGFloat = 0 { didSet { setNeedsLayout() } }
     var showsThumb = false { didSet { thumb.isHidden = !showsThumb } }
     private let strip = CAGradientLayer()
     private let thumb = CALayer()
