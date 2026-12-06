@@ -224,8 +224,10 @@ typedef struct {
     simd_float4 well;
     float wellRadius;
     float wellPad0;
-    float wellPad1;
-    float wellPad2;
+    // The page turned on screen (cos, sin of the clockwise turn) about
+    // turnPivot (drawable pixels): a drawable point is turned back by it
+    // before anything else. Off when turn is (0, 0).
+    simd_float2 turn;
     // The canvas's place in the view at zoom 1 (drawable pixels: x0, y0,
     // x1, y1). Zoomed in, the canvas is shown only inside it, so its edge
     // stays where it was. Off when x1 <= x0.
@@ -243,8 +245,7 @@ typedef struct {
     simd_float4 guideTint;
     float guide;             // 1: a guide is shown
     float guideOpacity;
-    float guidePad0;
-    float guidePad1;
+    simd_float2 turnPivot;
 } SplatDisplayUniforms;      // 192 bytes
 
 // ---------------------------------------------------------------------------

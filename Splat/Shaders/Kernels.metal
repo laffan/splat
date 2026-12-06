@@ -1314,7 +1314,14 @@ fragment float4 f_display(DisplayVertexOut in                     [[stage_in]],
                           texture2d<float, access::sample> gTear  [[texture(10)]])
 {
     const float4 gutter = splat::f4(0.17f, 0.17f, 0.18f, 1.0f);
-    float2 cp = (in.position.xy - D.offset) / D.scale;
+    // The page may be turned on screen: everything below works on the
+    // point as it would be with the page square to the screen.
+    float2 pos = in.position.xy;
+    if (D.turn.x != 0.0f || D.turn.y != 0.0f) {
+        float2 d = pos - D.turnPivot;
+        pos = D.turnPivot + splat::f2(D.turn.x * d.x + D.turn.y * d.y, -D.turn.y * d.x + D.turn.x * d.y);
+    }
+    float2 cp = (pos - D.offset) / D.scale;
     if (cp.x < 0.0f || cp.y < 0.0f || cp.x >= D.canvasSize.x || cp.y >= D.canvasSize.y) {
         return D.backdrop > 0.5f ? float4(0.0f) : gutter;
     }
@@ -1406,7 +1413,7 @@ fragment float4 f_display(DisplayVertexOut in                     [[stage_in]],
         // A notebook page's fold: a gray line down the middle, about 2.5
         // drawable pixels (a little over 1 point) wide with soft edges.
         // Shown only, never drawn into the canvas or an export.
-        float dx = abs(in.position.x - (D.offset.x + 0.5f * D.canvasSize.x * D.scale));
+        float dx = abs(pos.x - (D.offset.x + 0.5f * D.canvasSize.x * D.scale));
         float a = 0.5f * saturate(1.75f - dx);
         c = splat::f4(mix(c.xyz, float3(0.45f), a), c.w);
     }
@@ -1423,7 +1430,7 @@ fragment float4 f_display(DisplayVertexOut in                     [[stage_in]],
         float2 halfSize = max(0.5f * (hi - lo), float2(0.0f));
         float2 centre = 0.5f * (lo + hi);
         float r = min(max(D.radius, 0.0f), min(halfSize.x, halfSize.y));
-        float2 q = abs(in.position.xy - centre) - (halfSize - r);
+        float2 q = abs(pos - centre) - (halfSize - r);
         float d = length(max(q, float2(0.0f))) + min(max(q.x, q.y), 0.0f) - r;
         c = mix(c, gutter, saturate(d + 0.5f));
     }

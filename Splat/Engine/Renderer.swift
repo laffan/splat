@@ -203,8 +203,20 @@ final class Renderer: NSObject, MTKViewDelegate {
     var isWet: Bool { inkTiles?.isActive ?? false }
     /// Redraw progress 0...1, then nil when it has finished (main thread).
     var onRedrawProgress: ((Double?) -> Void)?
-    // View transform: zoom relative to fit; centre in canvas pixels.
+    // View transform: zoom relative to fit; centre in canvas pixels; the
+    // page's turn on screen (radians, clockwise), about the middle of the
+    // area it is fitted into.
     private var viewZoom: Float = 1 { didSet { if viewZoom != oldValue { onViewChanged?() } } }
+    /// The page turned on the screen, as a notebook turned on a desk
+    /// (radians, clockwise). Main thread.
+    var viewTurn: Float = 0 {
+        didSet {
+            guard viewTurn != oldValue else { return }
+            if viewCenter != nil { viewCenter = clampCenter(viewCenter!) }
+            onViewChanged?()
+            needsPresent = true
+        }
+    }
     private var viewCenter: SIMD2<Float>? { didSet { if viewCenter != oldValue { onViewChanged?() } } }
     /// The canvas moved on screen (zoom, pan, a new size): views that
     /// follow something on it (a guide's menu) lay themselves out again.
@@ -777,8 +789,8 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     private func moveDelta(_ t: CGPoint, scale: CGFloat) -> SIMD2<Float> {
         let m = displayMapping()
-        return (SIMD2<Float>(Float(t.x), Float(t.y)) * Float(scale) / max(m.scale, 1e-3))
-            .rounded(.toNearestOrAwayFromZero)
+        let d = canvasDirection(fromViewVector: SIMD2<Float>(Float(t.x), Float(t.y)) * Float(scale))
+        return (d / max(m.scale, 1e-3)).rounded(.toNearestOrAwayFromZero)
     }
 
     private func endMovePreview() {
@@ -1778,19 +1790,73 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     // MARK: - View transform (pinch zoom, two-finger pan)
 
+    /// The middle of the area the canvas is fitted into (drawable
+    /// pixels): what the page turns about.
+    private func turnPivot() -> SIMD2<Float> {
+        let a = fitArea()
+        return a.origin + a.size * 0.5
+    }
+
+    /// A drawable point as it would be with the page not turned.
+    private func unturned(_ p: SIMD2<Float>) -> SIMD2<Float> {
+        guard viewTurn != 0 else { return p }
+        let o = turnPivot(), d = p - o
+        let c = cos(viewTurn), s = sin(viewTurn)
+        return o + SIMD2<Float>(c * d.x + s * d.y, -s * d.x + c * d.y)
+    }
+
+    /// A drawable point of the unturned page, where the turn puts it.
+    private func turned(_ p: SIMD2<Float>) -> SIMD2<Float> {
+        guard viewTurn != 0 else { return p }
+        let o = turnPivot(), d = p - o
+        let c = cos(viewTurn), s = sin(viewTurn)
+        return o + SIMD2<Float>(c * d.x - s * d.y, s * d.x + c * d.y)
+    }
+
+    /// A direction on screen (the Pencil's azimuth) on the canvas.
+    func canvasDirection(fromViewVector v: SIMD2<Float>) -> SIMD2<Float> {
+        guard viewTurn != 0 else { return v }
+        let c = cos(viewTurn), s = sin(viewTurn)
+        return SIMD2<Float>(c * v.x + s * v.y, -s * v.x + c * v.y)
+    }
+
     /// View point (UIKit points) -> canvas pixel.
     func canvasPoint(fromViewPoint p: CGPoint, scale: CGFloat) -> SIMD2<Float> {
         let m = displayMapping()
-        let x = (Float(p.x * scale) - m.offset.x) / m.scale
-        let y = (Float(p.y * scale) - m.offset.y) / m.scale
-        return SIMD2<Float>(x, y)
+        let q = unturned(SIMD2<Float>(Float(p.x * scale), Float(p.y * scale)))
+        return (q - m.offset) / m.scale
     }
 
     /// Canvas pixel -> view point (UIKit points).
     func viewPoint(fromCanvasPoint c: SIMD2<Float>, scale: CGFloat) -> CGPoint {
         let m = displayMapping()
-        return CGPoint(x: CGFloat(c.x * m.scale + m.offset.x) / scale, y: CGFloat(c.y * m.scale + m.offset.y) / scale)
+        let q = turned(c * m.scale + m.offset)
+        return CGPoint(x: CGFloat(q.x) / scale, y: CGFloat(q.y) / scale)
     }
+
+    #if canImport(UIKit)
+    /// The page's outline on screen (UIKit points, the canvas view's
+    /// coordinates): where it lies at zoom 1, which zoomed marks are cut
+    /// to, turned with it, its corners rounded as shown. Nil before the
+    /// canvas is laid out.
+    func pageOutline(scale: CGFloat) -> UIBezierPath? {
+        let f = displayFrame()
+        guard f.z > f.x, f.w > f.y, scale > 0 else { return nil }
+        let k = 1 / Float(scale)
+        let rect = CGRect(x: CGFloat(f.x * k), y: CGFloat(f.y * k), width: CGFloat((f.z - f.x) * k),
+                          height: CGFloat((f.w - f.y) * k))
+        let r = min(CGFloat(cornerRadius * k), min(rect.width, rect.height) / 2)
+        let path = UIBezierPath(roundedRect: rect, cornerRadius: max(r, 0))
+        if viewTurn != 0 {
+            let o = turnPivot() * k
+            var t = CGAffineTransform(translationX: CGFloat(o.x), y: CGFloat(o.y))
+            t = t.rotated(by: CGFloat(viewTurn))
+            t = t.translatedBy(x: CGFloat(-o.x), y: CGFloat(-o.y))
+            path.apply(t)
+        }
+        return path
+    }
+    #endif
 
     /// Zoom by `factor` keeping the canvas point under `viewPoint` fixed.
     func zoom(by factor: Float, around viewPoint: CGPoint, scale: CGFloat) {
@@ -1800,7 +1866,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         viewZoom = min(max(viewZoom * factor, 1), 16)
         let m = displayMapping()
         // Keep `anchor` under the fingers: shift the centre by the difference.
-        let screen = SIMD2<Float>(Float(viewPoint.x * scale), Float(viewPoint.y * scale))
+        let screen = unturned(SIMD2<Float>(Float(viewPoint.x * scale), Float(viewPoint.y * scale)))
         let centre = currentViewCenter()
         let drift = (screen - (anchor * m.scale + m.offset)) / m.scale
         _ = before
@@ -1811,7 +1877,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     func pan(by delta: CGPoint, scale: CGFloat) {
         guard canvasWidth > 0 else { return }
         let m = displayMapping()
-        let d = SIMD2<Float>(Float(delta.x * scale), Float(delta.y * scale)) / m.scale
+        let d = canvasDirection(fromViewVector: SIMD2<Float>(Float(delta.x * scale), Float(delta.y * scale))) / m.scale
         viewCenter = clampCenter(currentViewCenter() - d)
         needsPresent = true
     }
@@ -1827,9 +1893,11 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
 
     private func clampCenter(_ c: SIMD2<Float>) -> SIMD2<Float> {
-        let m = displayMapping()
-        let half = fitArea().size * 0.5 / m.scale
+        // What shows is cut to the page's place at zoom 1, so the centre
+        // may go as far as keeps that place filled with canvas (the same
+        // turned or not).
         let size = SIMD2<Float>(Float(canvasWidth), Float(canvasHeight))
+        let half = size * 0.5 / max(viewZoom, 1)
         var out = c
         for i in 0..<2 {
             out[i] = size[i] <= 2 * half[i] ? size[i] * 0.5 : min(max(c[i], half[i]), size[i] - half[i])
@@ -1843,19 +1911,28 @@ final class Renderer: NSObject, MTKViewDelegate {
         let dw = Float(drawableSize.width), dh = Float(drawableSize.height)
         guard canvasWidth > 0, dw > 0, dh > 0 else { return (1, SIMD2<Float>(0, 0)) }
         let area = fitArea()
-        let s = min(area.size.x / Float(canvasWidth), area.size.y / Float(canvasHeight)) * viewZoom
+        let s = fitScale(area) * viewZoom
         let centre = viewCenter ?? SIMD2<Float>(Float(canvasWidth), Float(canvasHeight)) * 0.5
         let off = area.origin + area.size * 0.5 - centre * s
         return (s, off)
     }
 
-    /// Where the canvas sits in the drawable at zoom 1 (x0, y0, x1, y1):
+    /// Drawable pixels per canvas pixel at zoom 1: the whole page fits
+    /// the area, turned as it is.
+    private func fitScale(_ area: (origin: SIMD2<Float>, size: SIMD2<Float>)) -> Float {
+        let w = Float(canvasWidth), h = Float(canvasHeight)
+        let c = abs(cos(viewTurn)), s = abs(sin(viewTurn))
+        return min(area.size.x / max(w * c + h * s, 1), area.size.y / max(w * s + h * c, 1))
+    }
+
+    /// Where the canvas sits in the drawable at zoom 1 (x0, y0, x1, y1),
+    /// before the turn:
     /// the boundary it stays inside when zoomed.
     private func displayFrame() -> SIMD4<Float> {
         let dw = Float(drawableSize.width), dh = Float(drawableSize.height)
         guard canvasWidth > 0, canvasHeight > 0, dw > 0, dh > 0 else { return SIMD4<Float>(0, 0, 0, 0) }
         let area = fitArea()
-        let s = min(area.size.x / Float(canvasWidth), area.size.y / Float(canvasHeight))
+        let s = fitScale(area)
         let size = SIMD2<Float>(Float(canvasWidth), Float(canvasHeight)) * s
         let lo = area.origin + (area.size - size) * 0.5
         return SIMD4<Float>(lo.x, lo.y, lo.x + size.x, lo.y + size.y)
@@ -1866,8 +1943,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     func isInsideFrame(viewPoint p: CGPoint, scale: CGFloat) -> Bool {
         let f = displayFrame()
         guard f.z > f.x else { return true }
-        let x = Float(p.x * scale), y = Float(p.y * scale)
-        return x >= f.x && y >= f.y && x <= f.z && y <= f.w
+        let q = unturned(SIMD2<Float>(Float(p.x * scale), Float(p.y * scale)))
+        return q.x >= f.x && q.y >= f.y && q.x <= f.z && q.y <= f.w
     }
 
     // MARK: - MTKViewDelegate
@@ -2335,6 +2412,10 @@ final class Renderer: NSObject, MTKViewDelegate {
                 du.fold = showsFold ? 1 : 0
                 du.radius = cornerRadius
                 if backdrop == nil { du.frame = displayFrame() }
+                if viewTurn != 0 {
+                    du.turn = SIMD2<Float>(cos(viewTurn), sin(viewTurn))
+                    du.turnPivot = turnPivot()
+                }
                 if let w = well {
                     du.well = w.box
                     du.wellRadius = max(w.radius, 0.5)

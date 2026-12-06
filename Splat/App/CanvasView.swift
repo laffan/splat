@@ -124,6 +124,8 @@ final class CanvasView: MTKView {
             altitude = Float(t.altitudeAngle)
             let v = t.azimuthUnitVector(in: self)
             azimuth = SIMD2<Float>(Float(v.dx), Float(v.dy))
+            // On the page, which may be turned on screen.
+            if let r = renderer { azimuth = r.canvasDirection(fromViewVector: azimuth) }
         }
         return StylusSample(position: canvas, force: force, altitude: altitude,
                             azimuth: azimuth, timestamp: t.timestamp)

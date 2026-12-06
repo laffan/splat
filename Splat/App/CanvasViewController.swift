@@ -11,7 +11,8 @@
 // up or down to change it; the ink brush's include the dry time and Dry),
 // and below them the saved presets (+ saves the current tool). Hold a
 // preset or a saved colour to put them in order or delete them.
-// Two fingers zoom and pan the view; a two-finger tap undoes.
+// Two fingers zoom and pan the view, or twist to turn the page (as a
+// notebook turned on a desk); a two-finger tap undoes.
 // Drawings save themselves a moment after each change (DocumentLibrary).
 
 import ImageIO
@@ -120,6 +121,9 @@ final class CanvasViewController: UIViewController {
     private let colorGroupButton = UIButton(type: .system)
     private var colorGroups: [ColorGroup] = []
     private let colorPresetScroll = UIScrollView()
+    /// Holds the saved colours' scroll, cut to the part off the page.
+    private let colorPresetHolder = UIView()
+    private let chipMask = CAShapeLayer()
     private let colorPresetList = JiggleList(axis: .horizontal, inset: UIEdgeInsets(top: 6, left: 4, bottom: 0, right: 0))
     private static let maxColorPresets = 16
     // Presets: saved tools, below the tools.
@@ -296,15 +300,19 @@ final class CanvasViewController: UIViewController {
         hold.minimumPressDuration = 0.45
         hold.allowableMovement = 12
         hold.delegate = self
-        for g in [pinch, pan, undoTap, hold] as [UIGestureRecognizer] {
+        // Two fingers twisting: the page turns, as a notebook on a desk
+        // (it is not zoomed while it turns; see turned(_:)).
+        let twist = UIRotationGestureRecognizer(target: self, action: #selector(turned(_:)))
+        undoTap.require(toFail: twist)
+        for g in [pinch, pan, twist, undoTap, hold] as [UIGestureRecognizer] {
             g.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
             // A finger dragging with the move tool ends the move as it lifts,
             // not once these have given up on it.
             g.delaysTouchesEnded = false
             cv.addGestureRecognizer(g)
         }
-        canvasGestures = [pinch, pan, undoTap, hold]
-        zoomGestures = [pinch, pan]
+        canvasGestures = [pinch, pan, twist, undoTap, hold]
+        zoomGestures = [pinch, pan, twist]
         cv.onCut = { [weak self] outline in self?.cut(outline) }
         pieceOverlay.renderer = r
         r.onPieceDone = { [weak self] in self?.pieceEnded() }
@@ -324,8 +332,14 @@ final class CanvasViewController: UIViewController {
         guideOverlay.onRelease = { [weak self] in self?.renderer?.releaseGuide() }
         r.onGuideChanged = { [weak self] in self?.guideOverlay.refresh() }
         r.onViewChanged = { [weak self] in
-            if Thread.isMainThread { self?.guideOverlay.refresh() } else {
-                DispatchQueue.main.async { self?.guideOverlay.refresh() }
+            if Thread.isMainThread {
+                self?.guideOverlay.refresh()
+                self?.updateChipMask()
+            } else {
+                DispatchQueue.main.async {
+                    self?.guideOverlay.refresh()
+                    self?.updateChipMask()
+                }
             }
         }
         rulerOverlay.frame = cv.bounds
@@ -370,6 +384,10 @@ final class CanvasViewController: UIViewController {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        // The bar's buttons and colour first: the tray and the canvas are
+        // placed from where they are now, not where they were last time
+        // (a stale frame put the tray, shrunk, against the buttons).
+        topPanel?.layoutIfNeeded()
         updateCanvasInsets()
         // Centred, or kept in sight after a turn or resize.
         layoutSidebar()
@@ -385,14 +403,41 @@ final class CanvasViewController: UIViewController {
         guard let r = renderer, let cv = canvasView, let row = topRowView, toolColumn.window != nil else { return }
         let m = Self.canvasMargin
         let buttons = row.convert(row.bounds, to: cv)
-        let chips = colorPresetScroll.convert(colorPresetScroll.bounds, to: cv)
+        let chips = colorPresetHolder.convert(colorPresetHolder.bounds, to: cv)
         // The page starts at the sidebar column's right edge (the tools'
         // tips stop just short of it). A fixed figure: where the sidebar
-        // has slid to changes nothing here.
-        let top = max(buttons.maxY + buttons.minY, chips.maxY)
+        // has slid to changes nothing here. Its top edge leaves the
+        // chips' tops showing, the rest tucked under it.
+        let shows = Self.colorBadgeRoom + Self.colorChip - Self.colorTuck
+        let top = max(buttons.maxY + buttons.minY, chips.minY + shows)
         let left: CGFloat = Self.sidebarWidth
         r.setDisplayInsets(top: max(top, m), left: max(left, m), bottom: m, right: m, scale: cv.contentScaleFactor)
         r.cornerRadius = currentNotebook != nil ? Float(Self.pageCornerRadius * cv.contentScaleFactor) : 0
+        updateChipMask()
+    }
+
+    /// Cuts the saved colours where the page lies over them: they show
+    /// in full off the page and tuck under its edge, wherever it lies
+    /// (letterboxed lower, or turned).
+    private func updateChipMask() {
+        guard let r = renderer, let cv = canvasView else { return }
+        let holder = colorPresetHolder
+        let bounds = holder.bounds
+        guard bounds.width > 0, let page = r.pageOutline(scale: cv.contentScaleFactor) else {
+            holder.layer.mask = nil
+            return
+        }
+        let path = UIBezierPath(rect: bounds)
+        let o = cv.convert(CGPoint.zero, to: holder)
+        page.apply(CGAffineTransform(translationX: o.x, y: o.y))
+        path.append(page)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        chipMask.frame = bounds
+        chipMask.fillRule = .evenOdd
+        chipMask.path = path.cgPath
+        CATransaction.commit()
+        if holder.layer.mask !== chipMask { holder.layer.mask = chipMask }
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -491,8 +536,12 @@ final class CanvasViewController: UIViewController {
 
         // One row: the left group (a notebook's pages, then the joined
         // control) and the colour on the right.
-        let topRow = UIView(frame: .zero)
+        let topRow = LayoutReportingView(frame: .zero)
         topRowView = topRow
+        // Anything in the row that moves (the progress, a notebook's
+        // pages, the colour strip giving way) moves the tray with it, once
+        // the whole row has been laid out.
+        topRow.onLayout = { [weak self] in self?.scheduleTrayLayout() }
         var rowConstraints: [NSLayoutConstraint] = []
         // The pages from the left; they scroll when they don't fit. The
         // strip is as wide as its pages, up to 40% of the row, and gives
@@ -600,6 +649,18 @@ final class CanvasViewController: UIViewController {
         }
         view.addSubview(tray)
         mixingTray = tray
+    }
+
+    private var trayLayoutPending = false
+
+    private func scheduleTrayLayout() {
+        guard !trayLayoutPending else { return }
+        trayLayoutPending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.trayLayoutPending = false
+            self.layoutMixingTray()
+        }
     }
 
     /// The tray takes the middle of the top bar: from the buttons to the
@@ -710,17 +771,25 @@ final class CanvasViewController: UIViewController {
         scroll.showsVerticalScrollIndicator = false
         scroll.alwaysBounceVertical = false
         scroll.addSubview(row)
-        view.addSubview(scroll)
-        // The chips' tops show; the rest is cut off where the page starts.
-        let shows = Self.colorChip - Self.colorTuck
+        // The chips are whole; where the page lies over them they are cut
+        // to its edge (see updateChipMask), so they tuck under it however
+        // it lies, and show in full where it doesn't reach.
+        let holder = colorPresetHolder
+        holder.translatesAutoresizingMaskIntoConstraints = false
+        holder.addSubview(scroll)
+        view.addSubview(holder)
         let hug = scroll.widthAnchor.constraint(equalTo: row.widthAnchor)
         hug.priority = .defaultHigh
         NSLayoutConstraint.activate([
-            scroll.topAnchor.constraint(equalTo: colorRow.bottomAnchor, constant: 2),
-            scroll.heightAnchor.constraint(equalToConstant: Self.colorBadgeRoom + shows),
-            scroll.trailingAnchor.constraint(equalTo: colorRow.trailingAnchor, constant: -14),
-            scroll.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 120),
-            scroll.widthAnchor.constraint(lessThanOrEqualToConstant: 440),
+            scroll.topAnchor.constraint(equalTo: holder.topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: holder.bottomAnchor),
+            scroll.leadingAnchor.constraint(equalTo: holder.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: holder.trailingAnchor),
+            holder.topAnchor.constraint(equalTo: colorRow.bottomAnchor, constant: 2),
+            holder.heightAnchor.constraint(equalToConstant: Self.colorBadgeRoom + Self.colorChip),
+            holder.trailingAnchor.constraint(equalTo: colorRow.trailingAnchor, constant: -14),
+            holder.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 120),
+            holder.widthAnchor.constraint(lessThanOrEqualToConstant: 440),
             hug,
             row.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
             row.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
@@ -767,7 +836,15 @@ final class CanvasViewController: UIViewController {
                              attributes: UIPasteboard.general.hasImages && editsEnabled ? [] : .disabled) { [weak self] _ in
             self?.placeImage()
         }
-        return [paste, exportMenu, clear, replay]
+        var items: [UIMenuElement] = [paste, exportMenu, clear, replay]
+        // Turned with two fingers: back square in one tap.
+        if let r = renderer, r.viewTurn != 0 {
+            items.insert(UIAction(title: "Straighten Page", image: UIImage(systemName: "rotate.left")) { [weak self] _ in
+                guard let r = self?.renderer else { return }
+                r.viewTurn = 0
+            }, at: 0)
+        }
+        return items
     }
 
     /// Replay redraws the strokes at a new size or as a crop: not for a
@@ -2186,6 +2263,7 @@ final class CanvasViewController: UIViewController {
     }
 
     private func afterLoad() {
+        squareUpIfNewItem()
         currentSurface = renderer.flatMap { SurfaceKind(rawValue: $0.latestDocument.currentSurface) } ?? .flat
         surfaceControl.selectedSegmentIndex = currentSurface.texture.rawValue
         toneControl.selectedSegmentIndex = currentSurface.dark ? 1 : 0
@@ -2830,6 +2908,8 @@ final class CanvasViewController: UIViewController {
     private func replayCropTapped() {
         guard let r = renderer, let cv = canvasView, replayCropOverlay == nil else { return }
         finishPlacing(apply: true)
+        // The crop's box is square to the screen: so is the page.
+        r.viewTurn = 0
         let scale = cv.contentScaleFactor
         let size = SIMD2<Float>(Float(r.document.canvasSize.width), Float(r.document.canvasSize.height))
         let topLeft = r.viewPoint(fromCanvasPoint: SIMD2<Float>(0, 0), scale: scale)
@@ -2904,6 +2984,45 @@ final class CanvasViewController: UIViewController {
         guard let cv = canvasView else { return }
         renderer?.zoom(by: Float(g.scale), around: g.location(in: cv), scale: cv.contentScaleFactor)
         g.scale = 1
+    }
+
+    private var turnStart: Float = 0
+    /// Turns within this of square snap to it.
+    private static let turnSnap: Float = 6 * .pi / 180
+
+    @objc private func turned(_ g: UIRotationGestureRecognizer) {
+        guard let r = renderer else { return }
+        switch g.state {
+        case .began:
+            turnStart = r.viewTurn
+        case .changed:
+            r.viewTurn = Self.snappedTurn(turnStart + Float(g.rotation))
+        default:
+            // Kept between -pi and pi.
+            var t = Self.snappedTurn(turnStart + Float(g.rotation))
+            t = atan2(sin(t), cos(t))
+            if abs(t) < 1e-4 { t = 0 }
+            r.viewTurn = t
+        }
+    }
+
+    /// A turn near a quarter turn is that quarter turn.
+    private static func snappedTurn(_ t: Float) -> Float {
+        let quarter = Float.pi / 2
+        let nearest = (t / quarter).rounded() * quarter
+        return abs(t - nearest) < turnSnap ? nearest : t
+    }
+
+    /// Opening another notebook or scrap squares the page up again
+    /// (another page of the same notebook stays turned).
+    private var turnedItem: UUID?
+
+    private func squareUpIfNewItem() {
+        guard let r = renderer else { return }
+        let id = r.latestDocument.id
+        let item = library.notebook(ofPage: id)?.id ?? id
+        if item != turnedItem { r.viewTurn = 0 }
+        turnedItem = item
     }
 
     @objc private func panned(_ g: UIPanGestureRecognizer) {
@@ -3314,6 +3433,16 @@ final class SidebarButton: UIButton {
 
 /// A view that takes no touches itself, only its subviews do (the space
 /// the sidebar slides in, over the canvas).
+/// A view that says when it has laid out its subviews.
+final class LayoutReportingView: UIView {
+    var onLayout: (() -> Void)?
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        onLayout?()
+    }
+}
+
 final class PassThroughView: UIView {
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         let hit = super.hitTest(point, with: event)
