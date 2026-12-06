@@ -463,24 +463,32 @@ SPL_INLINE PaperSample paperDot(float2 p, float mm)
     return s;
 }
 
-// 300 gsm cold-press watercolour paper: irregular rounded hills about a
-// millimetre across, softer secondary bumps, and fine cotton grain.
+// 300 gsm cold-press watercolour paper, as a photograph of the sheet
+// shows it: a fine, even tooth of small rounded grains a few tenths of a
+// millimetre across with narrow pits between them (where the shadows
+// gather), a faint swell over several millimetres, and soft cloudy
+// mottling in its tone.
 SPL_INLINE PaperSample paperWatercolor(float2 p, float mm)
 {
-    float2 warp = f2(fbm(p / (2.4f * mm), 2, 71U), fbm(p / (2.4f * mm), 2, 79U));
-    float2 w1 = worley(p / (1.25f * mm) + warp * 1.1f, 83U);
-    float2 w2 = worley(p / (0.62f * mm) + warp * 0.7f, 87U);
-    float dome1 = 1.0f - smoothstep(0.0f, 1.0f, w1.x);
-    float dome2 = 1.0f - smoothstep(0.0f, 0.9f, w2.x);
-    float g2 = fbm(p / (0.35f * mm), 3, 89U);
-    float g1 = fbm(p / (0.16f * mm), 2, 97U);
-    float big = fbm(p / (9.0f * mm), 2, 101U);
+    float2 warp = f2(fbm(p / (0.9f * mm), 2, 71U), fbm(p / (0.9f * mm), 2, 79U));
+    float2 q = p + warp * (0.35f * mm);
+    // Fine grains, gathered into small clumps; rougher in some patches.
+    float n1 = fbm(q / (0.11f * mm), 3, 97U);
+    float n2 = fbm(q / (0.32f * mm), 3, 89U);
+    float rough = 0.75f + 0.7f * fbm(p / (2.2f * mm), 2, 83U);
+    // Narrow pits where both are low: the specks of shadow.
+    float pit = smoothstep(0.05f, 0.40f, -(n1 * rough + 0.7f * n2));
+    float mid = fbm(q / (1.2f * mm), 2, 109U);
+    float swell = fbm(p / (3.5f * mm), 2, 101U);
+    float big = fbm(p / (9.0f * mm), 2, 103U);
     PaperSample s;
-    float h = 0.16f + 0.42f * dome1 * dome1 * (3.0f - 2.0f * dome1)
-            + 0.20f * dome2 + 0.30f * g2 + 0.16f * g1;
+    float mottle = fbm(p / (5.5f * mm), 3, 107U);
+    float h = 0.5f + 0.16f * n1 * rough + 0.26f * n2 + 0.10f * mid + 0.14f * swell - 0.12f * pit;
     s.height = saturate(h);
-    s.absorb = 0.88f + 0.65f * big + 0.55f * (0.5f - h) + 0.30f * g2;
-    s.shade = 0.022f * g2 + 0.01f * big;
+    s.absorb = 0.88f + 0.65f * big + 0.55f * (0.5f - h) + 0.30f * n2;
+    // Tone as well as relief: the pits and hollows a little grey, and a
+    // faint cloudiness over the sheet.
+    s.shade = 0.16f * pit - 0.26f * n1 * rough - 0.16f * n2 - 0.10f * mid + 0.05f * mottle + 0.02f * big + 0.03f;
     s.line = 0.0f;
     return s;
 }

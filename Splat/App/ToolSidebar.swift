@@ -1283,9 +1283,13 @@ final class RecentBrushesViewController: UIViewController {
         let title: String
         let summary: String
         let color: UIColor?
+        /// Already among the presets.
+        var saved = false
     }
 
     var onPick: ((Int) -> Void)?
+    /// The + beside a brush: keep it as a preset (the list stays open).
+    var onAdd: ((Int) -> Void)?
     private let rows: [Row]
     private static let rowHeight: CGFloat = 66
     private static let width: CGFloat = 300
@@ -1373,6 +1377,29 @@ final class RecentBrushesViewController: UIViewController {
             v.isUserInteractionEnabled = false
             button.addSubview(v)
         }
+        // +: keep this brush as a preset; a check once it is one.
+        let add = UIButton(type: .system)
+        add.translatesAutoresizingMaskIntoConstraints = false
+        func showSaved(_ saved: Bool) {
+            add.setImage(UIImage(systemName: saved ? "checkmark.circle.fill" : "plus.circle",
+                                 withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .medium)),
+                         for: .normal)
+            add.isEnabled = !saved
+            add.accessibilityLabel = saved ? "Saved as a preset" : "Save as preset"
+        }
+        showSaved(row.saved)
+        add.addAction(UIAction { [weak self] _ in
+            self?.onAdd?(index)
+            showSaved(true)
+        }, for: .touchUpInside)
+        button.addSubview(add)
+        if !row.saved {
+            button.accessibilityCustomActions = [UIAccessibilityCustomAction(name: "Save as preset") { [weak self] _ in
+                self?.onAdd?(index)
+                showSaved(true)
+                return true
+            }]
+        }
         button.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             button.heightAnchor.constraint(equalToConstant: Self.rowHeight),
@@ -1386,7 +1413,11 @@ final class RecentBrushesViewController: UIViewController {
             dot.heightAnchor.constraint(equalToConstant: 10),
             title.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 6),
             title.centerYAnchor.constraint(equalTo: art.centerYAnchor),
-            title.trailingAnchor.constraint(lessThanOrEqualTo: button.trailingAnchor, constant: -8),
+            title.trailingAnchor.constraint(lessThanOrEqualTo: add.leadingAnchor, constant: -4),
+            add.trailingAnchor.constraint(equalTo: button.trailingAnchor, constant: -2),
+            add.centerYAnchor.constraint(equalTo: art.centerYAnchor),
+            add.widthAnchor.constraint(equalToConstant: 36),
+            add.heightAnchor.constraint(equalToConstant: 36),
             summary.leadingAnchor.constraint(equalTo: button.leadingAnchor, constant: 8),
             summary.trailingAnchor.constraint(equalTo: button.trailingAnchor, constant: -8),
             summary.topAnchor.constraint(equalTo: art.bottomAnchor, constant: 6),

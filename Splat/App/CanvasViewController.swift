@@ -477,8 +477,8 @@ final class CanvasViewController: UIViewController {
         view.addSubview(panel)
 
         // Canvas settings: a dropdown (popover) with a tab per kind of
-        // setting: the paper's tint, texture, pattern and appearance, then
-        // the canvas's scale; the paper presets under every tab.
+        // setting: the paper (its tint, texture and appearance), its
+        // pattern, then the canvas's scale; the paper presets under them.
         paperControls.onChange = { [weak self] s in self?.surfaceChanged(s) }
         // New canvas at a multiple of the screen's resolution.
         scaleControl.selectedSegmentIndex = 0
@@ -488,11 +488,12 @@ final class CanvasViewController: UIViewController {
         scalePage.axis = .vertical
         scalePage.spacing = 8
         let settings = CanvasSettingsViewController(tabs: [
-            ("Tint", paperControls.tintPage), ("Texture", paperControls.texturePage),
-            ("Pattern", paperControls.patternPage), ("Appearance", paperControls.appearancePage),
-            ("Scale", scalePage),
+            .init(title: "Paper", symbol: "doc", page: paperControls.paperPage),
+            .init(title: "Pattern", symbol: "squareshape.split.3x3", page: paperControls.patternPage),
+            .init(title: "Scale", symbol: "arrow.up.left.and.arrow.down.right", page: scalePage),
         ], footer: paperControls.presetsView)
         paperControls.host = settings
+        paperControls.onResize = { [weak settings] in settings?.fitContent() }
         canvasSettings = settings
 
         // Back to the drawings, the canvas settings and a menu of Export,
@@ -737,8 +738,12 @@ final class CanvasViewController: UIViewController {
         }
     }
 
+    /// The recent brushes button's height, under the presets.
+    private static let recentBrushRowHeight: CGFloat = 32
+
     /// The brushes used last, newest first, each its tool's picture with
-    /// its settings under it; tap one to take it up again.
+    /// its settings under it; tap one to take it up again, or its + to
+    /// keep it as a preset.
     @objc private func recentBrushesTapped() {
         guard !recentBrushes.isEmpty else {
             showMessage("No recent brushes", "The brushes you paint with show here, the last used first.")
@@ -754,12 +759,21 @@ final class CanvasViewController: UIViewController {
                                       flipped: false, scale: pick.scale)
             return RecentBrushesViewController.Row(image: image, title: Self.toolNames[kind] ?? "Tool",
                                                    summary: b.summary,
-                                                   color: kind == .sponge ? nil : b.uiColor)
+                                                   color: kind == .sponge ? nil : b.uiColor,
+                                                   saved: presets.contains(b))
         }
         let list = RecentBrushesViewController(rows: rows)
         list.onPick = { [weak self] i in
             guard let self = self, i < self.recentBrushes.count else { return }
             self.applyPreset(self.recentBrushes[i])
+        }
+        list.onAdd = { [weak self] i in
+            guard let self = self, i < self.recentBrushes.count else { return }
+            let b = self.recentBrushes[i]
+            guard !self.presets.contains(b) else { return }
+            self.presets.append(b)
+            ToolPreset.save(self.presets)
+            self.rebuildPresets()
         }
         list.modalPresentationStyle = .popover
         if let pop = list.popoverPresentationController {
@@ -1144,20 +1158,15 @@ final class CanvasViewController: UIViewController {
         let addRow = UIView()
         addRow.addSubview(add)
         addRow.addSubview(sidebarHandle)
-        // Left of +: the brushes used last.
+        // Under the presets: the brushes used last.
         recentBrushButton.setImage(UIImage(systemName: "clock.arrow.circlepath",
-                                           withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .medium)),
+                                           withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)),
                                    for: .normal)
         recentBrushButton.tintColor = UIColor(white: 0.62, alpha: 1)
         recentBrushButton.accessibilityLabel = "Recent brushes"
         recentBrushButton.addTarget(self, action: #selector(recentBrushesTapped), for: .touchUpInside)
         recentBrushButton.translatesAutoresizingMaskIntoConstraints = false
-        addRow.addSubview(recentBrushButton)
         NSLayoutConstraint.activate([
-            recentBrushButton.trailingAnchor.constraint(equalTo: add.leadingAnchor, constant: -1),
-            recentBrushButton.widthAnchor.constraint(equalToConstant: 22),
-            recentBrushButton.topAnchor.constraint(equalTo: addRow.topAnchor),
-            recentBrushButton.bottomAnchor.constraint(equalTo: addRow.bottomAnchor),
             add.topAnchor.constraint(equalTo: addRow.topAnchor),
             add.bottomAnchor.constraint(equalTo: addRow.bottomAnchor),
             add.heightAnchor.constraint(equalToConstant: 36),
@@ -1192,6 +1201,7 @@ final class CanvasViewController: UIViewController {
             self.reorderChanged(self.presetList, editing: on)
         }
         scroll.addSubview(presetList)
+        scroll.addSubview(recentBrushButton)
         let presetStack = UIStackView(arrangedSubviews: [addRow, scroll])
         presetStack.axis = .vertical
         presetStack.spacing = 2
@@ -1253,7 +1263,12 @@ final class CanvasViewController: UIViewController {
             presetStack.leadingAnchor.constraint(equalTo: presetsPanel.contentView.leadingAnchor),
             presetStack.trailingAnchor.constraint(equalTo: presetsPanel.contentView.trailingAnchor, constant: -4),
             presetList.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
-            presetList.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
+            // Under the last preset (they scroll with it), centred under +.
+            recentBrushButton.topAnchor.constraint(equalTo: presetList.bottomAnchor, constant: 2),
+            recentBrushButton.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
+            recentBrushButton.centerXAnchor.constraint(equalTo: add.centerXAnchor),
+            recentBrushButton.widthAnchor.constraint(equalToConstant: 36),
+            recentBrushButton.heightAnchor.constraint(equalToConstant: Self.recentBrushRowHeight),
             presetList.leadingAnchor.constraint(equalTo: scroll.frameLayoutGuide.leadingAnchor),
             presetList.trailingAnchor.constraint(equalTo: scroll.frameLayoutGuide.trailingAnchor),
         ])
@@ -1285,7 +1300,7 @@ final class CanvasViewController: UIViewController {
             want = clampedSidebarOffset(o)
         } else {
             let handle = sidebarHandle.convert(sidebarHandle.bounds, to: sidebar)
-            let content = handle.maxY + 2 + presetList.bounds.height + 4
+            let content = handle.maxY + 2 + presetList.bounds.height + 2 + Self.recentBrushRowHeight + 4
             want = areaTop + max(0, (area.layoutFrame.height - content) / 2)
         }
         if abs(top.constant - want) > 0.5 { top.constant = want }
@@ -3646,11 +3661,13 @@ final class PaperControls: NSObject {
     weak var host: UIViewController?
     private(set) var surface = SurfaceKind.flat.asCustom
 
-    let tintPage = UIStackView()
-    let texturePage = UIStackView()
+    /// Tint, Texture and Appearance, one under the other.
+    let paperPage = UIStackView()
     let patternPage = UIStackView()
-    let appearancePage = UIStackView()
     let presetsView = UIStackView()
+    /// Called when a page's height changes (the pattern's spacing shown
+    /// or hidden).
+    var onResize: (() -> Void)?
 
     private let hueSlider = UISlider()
     private let tintSlider = UISlider()
@@ -3659,6 +3676,7 @@ final class PaperControls: NSObject {
     private let patternControl = UISegmentedControl(items: ["None", "Grid", "Dot", "Lines", "Isometric"])
     private let spacingSlider = UISlider()
     private let spacingLabel = UILabel()
+    private var spacingRow = UIView()
     private let toneControl = UISegmentedControl(items: ["Light", "Dark"])
     private let presetStack = UIStackView()
     private let presetEmpty = UILabel()
@@ -3703,6 +3721,34 @@ final class PaperControls: NSObject {
         s.spacing = 10
     }
 
+    /// A section's name over its controls, inside a tab (smaller than the
+    /// tabs, so the two layers read apart).
+    private static func heading(_ text: String, accessory: UIView? = nil) -> UIView {
+        let l = UILabel()
+        l.text = text.uppercased()
+        l.font = .systemFont(ofSize: 12, weight: .semibold)
+        l.textColor = .secondaryLabel
+        l.accessibilityTraits = .header
+        guard let a = accessory else { return l }
+        return row([l, UIView(), a])
+    }
+
+    private static func section(_ name: String, accessory: UIView? = nil, _ content: [UIView]) -> UIStackView {
+        let s = UIStackView(arrangedSubviews: [heading(name, accessory: accessory)] + content)
+        s.axis = .vertical
+        s.spacing = 6
+        return s
+    }
+
+    /// A slider with its name above it, for two side by side.
+    private static func cell(_ name: String, _ slider: UISlider) -> UIStackView {
+        let c = UIStackView(arrangedSubviews: [caption(name), slider])
+        c.axis = .vertical
+        c.alignment = .fill
+        c.spacing = 2
+        return c
+    }
+
     private func build() {
         // Tint: a hue round the wheel and how strongly the paper takes it.
         hueSlider.minimumValue = 0
@@ -3712,33 +3758,37 @@ final class PaperControls: NSObject {
         hueSlider.setMaximumTrackImage(rainbow, for: .normal)
         tintSlider.minimumValue = 0
         tintSlider.maximumValue = Float(SurfaceKind.maxTint)
-        tintSwatch.layer.cornerRadius = 6
+        tintSwatch.layer.cornerRadius = 9
         tintSwatch.layer.borderWidth = 1
         tintSwatch.layer.borderColor = UIColor.separator.cgColor
-        tintSwatch.widthAnchor.constraint(equalToConstant: 44).isActive = true
-        tintSwatch.heightAnchor.constraint(equalToConstant: 44).isActive = true
-        let sliders = UIStackView(arrangedSubviews: [
-            Self.row([Self.caption("Hue", width: 62), hueSlider]),
-            Self.row([Self.caption("Strength", width: 62), tintSlider, Self.caption("Strong")]),
-        ])
-        sliders.axis = .vertical
-        sliders.spacing = 8
-        page(tintPage, [Self.row([tintSwatch, sliders])])
+        tintSwatch.widthAnchor.constraint(equalToConstant: 18).isActive = true
+        tintSwatch.heightAnchor.constraint(equalToConstant: 18).isActive = true
+        let tintSliders = UIStackView(arrangedSubviews: [Self.cell("Hue", hueSlider), Self.cell("Strength", tintSlider)])
+        tintSliders.distribution = .fillEqually
+        tintSliders.spacing = 18
 
         // Texture: smooth bristol to cold-press watercolour.
         grainSlider.minimumValue = 0
         grainSlider.maximumValue = Float(SurfaceKind.maxGrain)
-        page(texturePage, [Self.row([Self.caption("Smooth"), grainSlider, Self.caption("Cold press")])])
 
-        // Pattern, and its spacing (graph, dot, lines, isometric).
+        // Paper: Tint, Texture and Appearance under one tab.
+        page(paperPage, [
+            Self.section("Tint", accessory: tintSwatch, [tintSliders]),
+            Self.section("Texture", [Self.row([Self.caption("Smooth"), grainSlider, Self.caption("Cold press")])]),
+            Self.section("Appearance", [toneControl]),
+        ])
+        paperPage.spacing = 16
+
+        // Pattern, and its spacing (graph, dot, lines, isometric); no
+        // spacing for None.
         spacingSlider.minimumValue = 0
         spacingSlider.maximumValue = Float(SurfaceKind.maxSpacing)
         spacingLabel.font = .monospacedDigitSystemFont(ofSize: 13, weight: .regular)
         spacingLabel.textAlignment = .right
         spacingLabel.widthAnchor.constraint(equalToConstant: 48).isActive = true
-        page(patternPage, [patternControl, Self.row([Self.caption("Spacing"), spacingSlider, spacingLabel])])
-
-        page(appearancePage, [toneControl])
+        spacingRow = Self.row([Self.caption("Spacing"), spacingSlider, spacingLabel])
+        page(patternPage, [patternControl, spacingRow])
+        patternPage.spacing = 14
 
         for s in [hueSlider, tintSlider, grainSlider, spacingSlider] {
             s.addTarget(self, action: #selector(changed), for: .valueChanged)
@@ -3746,24 +3796,26 @@ final class PaperControls: NSObject {
         patternControl.addTarget(self, action: #selector(changed), for: .valueChanged)
         toneControl.addTarget(self, action: #selector(changed), for: .valueChanged)
 
-        // Presets: kept papers, for any drawing.
-        let title = UILabel()
-        title.text = "Presets"
-        title.font = .systemFont(ofSize: 13, weight: .semibold)
-        title.textColor = .secondaryLabel
-        let save = UIButton(type: .system)
-        save.setImage(UIImage(systemName: "plus.circle"), for: .normal)
-        save.setTitle(" Save Paper", for: .normal)
-        save.titleLabel?.font = .systemFont(ofSize: 13)
+        // Presets: kept papers, for any drawing, with Save Paper beside them.
+        var saveConfig = UIButton.Configuration.tinted()
+        saveConfig.image = UIImage(systemName: "plus")
+        saveConfig.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+        saveConfig.imagePadding = 5
+        saveConfig.cornerStyle = .capsule
+        var saveTitle = AttributedString("Save Paper")
+        saveTitle.font = .systemFont(ofSize: 14, weight: .medium)
+        saveConfig.attributedTitle = saveTitle
+        let save = UIButton(configuration: saveConfig)
         save.addTarget(self, action: #selector(saveTapped), for: .touchUpInside)
         save.setContentHuggingPriority(.required, for: .horizontal)
-        let header = Self.row([title, UIView(), save])
+        save.setContentCompressionResistancePriority(.required, for: .horizontal)
         presetStack.axis = .horizontal
         presetStack.spacing = 10
         presetStack.alignment = .top
         presetEmpty.text = "Save this paper to use it in any drawing."
         presetEmpty.font = .systemFont(ofSize: 13)
-        presetEmpty.textColor = .tertiaryLabel
+        presetEmpty.textColor = .secondaryLabel
+        presetEmpty.numberOfLines = 2
         let scroll = UIScrollView()
         scroll.showsHorizontalScrollIndicator = false
         scroll.translatesAutoresizingMaskIntoConstraints = false
@@ -3780,9 +3832,11 @@ final class PaperControls: NSObject {
         let rule = UIView()
         rule.backgroundColor = .separator
         rule.heightAnchor.constraint(equalToConstant: 1 / UIScreen.main.scale).isActive = true
+        let presetRow = Self.row([presetEmpty, scroll, save])
+        presetRow.spacing = 12
         presetsView.axis = .vertical
-        presetsView.spacing = 8
-        for v in [rule, header, presetEmpty, scroll] { presetsView.addArrangedSubview(v) }
+        presetsView.spacing = 12
+        for v in [rule, presetRow] { presetsView.addArrangedSubview(v) }
         rebuildPresets()
     }
 
@@ -3815,7 +3869,11 @@ final class PaperControls: NSObject {
         tintSwatch.backgroundColor = PaperPresets.paperColor(surface)
         spacingLabel.text = String(format: "%.2g×", surface.spacingScale)
         spacingSlider.isEnabled = isEnabled && surface.pattern != .none
-        spacingLabel.textColor = surface.pattern == .none ? .tertiaryLabel : .label
+        let hide = surface.pattern == .none
+        if spacingRow.isHidden != hide {
+            spacingRow.isHidden = hide
+            onResize?()
+        }
     }
 
     @objc private func changed() {
@@ -3933,60 +3991,126 @@ extension PaperControls: UIContextMenuInteractionDelegate {
     }
 }
 
-/// The canvas settings: a tab per kind of setting, each tab's page in the
-/// same place, and a section under them that every tab shows (the
-/// paper's presets).
+/// The canvas settings: a row of tabs (Paper, Pattern, Scale) with an
+/// icon each, the selected one lit as the transform tray lights its tools;
+/// the selected tab's page under them, its sections headed in small
+/// capitals; and the paper presets under every tab. Dark and nearly opaque,
+/// like the app's trays, so its blue controls stand out.
 private final class CanvasSettingsViewController: UIViewController {
 
-    private let tabControl: UISegmentedControl
-    private let pages: [UIView]
-    private let footer: UIView?
-    private static let pageHeight: CGFloat = 84
+    struct Tab {
+        let title: String
+        let symbol: String
+        let page: UIView
+    }
 
-    init(tabs: [(String, UIView)], footer: UIView? = nil) {
-        tabControl = UISegmentedControl(items: tabs.map { $0.0 })
-        pages = tabs.map { $0.1 }
+    private let tabs: [Tab]
+    private let footer: UIView?
+    private var tabButtons: [UIButton] = []
+    private var selected = 0
+    private let stack = UIStackView()
+    private static let width: CGFloat = 520
+
+    init(tabs: [Tab], footer: UIView? = nil) {
+        self.tabs = tabs
         self.footer = footer
         super.init(nibName: nil, bundle: nil)
         modalPresentationStyle = .popover
-        preferredContentSize = CGSize(width: 540, height: 14 + 32 + 14 + Self.pageHeight + (footer == nil ? 0 : 116) + 14)
+        overrideUserInterfaceStyle = .dark
+        popoverPresentationController?.backgroundColor = BarView.fill
+        preferredContentSize = CGSize(width: Self.width, height: 300)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
+    private func tabButton(_ tab: Tab, index: Int) -> UIButton {
+        var c = UIButton.Configuration.plain()
+        c.image = UIImage(systemName: tab.symbol)
+        c.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)
+        c.imagePadding = 6
+        var title = AttributedString(tab.title)
+        title.font = .systemFont(ofSize: 15, weight: .semibold)
+        c.attributedTitle = title
+        c.cornerStyle = .capsule
+        c.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 14, bottom: 8, trailing: 16)
+        let b = UIButton(configuration: c)
+        b.accessibilityTraits.insert(.tab)
+        b.addAction(UIAction { [weak self] _ in self?.select(index) }, for: .touchUpInside)
+        return b
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
-        tabControl.selectedSegmentIndex = 0
-        tabControl.addTarget(self, action: #selector(tabChanged), for: .valueChanged)
+        view.backgroundColor = BarView.fill
+        tabButtons = tabs.enumerated().map { tabButton($0.element, index: $0.offset) }
+        let tabRow = UIStackView(arrangedSubviews: tabButtons + [UIView()])
+        tabRow.spacing = 6
+        tabRow.alignment = .center
+        // Under the tabs, a rule: the tabs above it, the chosen tab's
+        // sections below.
+        let rule = UIView()
+        rule.backgroundColor = .separator
+        rule.heightAnchor.constraint(equalToConstant: 1 / UIScreen.main.scale).isActive = true
         let holder = UIView()
-        for page in pages {
-            page.translatesAutoresizingMaskIntoConstraints = false
-            holder.addSubview(page)
+        for tab in tabs {
+            tab.page.translatesAutoresizingMaskIntoConstraints = false
+            holder.addSubview(tab.page)
             NSLayoutConstraint.activate([
-                page.topAnchor.constraint(equalTo: holder.topAnchor),
-                page.leadingAnchor.constraint(equalTo: holder.leadingAnchor),
-                page.trailingAnchor.constraint(equalTo: holder.trailingAnchor),
+                tab.page.topAnchor.constraint(equalTo: holder.topAnchor),
+                tab.page.leadingAnchor.constraint(equalTo: holder.leadingAnchor),
+                tab.page.trailingAnchor.constraint(equalTo: holder.trailingAnchor),
             ])
         }
-        holder.heightAnchor.constraint(equalToConstant: Self.pageHeight).isActive = true
-        let stack = UIStackView(arrangedSubviews: [tabControl as UIView, holder] + (footer.map { [$0] } ?? []))
+        pageBottoms = tabs.map { $0.page.bottomAnchor.constraint(equalTo: holder.bottomAnchor) }
+        for v in [tabRow, rule, holder] + (footer.map { [$0] } ?? []) { stack.addArrangedSubview(v) }
         stack.axis = .vertical
         stack.spacing = 14
+        stack.setCustomSpacing(10, after: tabRow)
+        stack.setCustomSpacing(18, after: holder)
         stack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(stack)
         let g = view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: g.topAnchor, constant: 14),
+            stack.topAnchor.constraint(equalTo: g.topAnchor, constant: 12),
             stack.leadingAnchor.constraint(equalTo: g.leadingAnchor, constant: 16),
             stack.trailingAnchor.constraint(equalTo: g.trailingAnchor, constant: -16),
         ])
-        showSelectedTab()
+        select(selected)
     }
 
-    @objc private func tabChanged() { showSelectedTab() }
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        fitContent()
+    }
 
-    private func showSelectedTab() {
-        for (i, page) in pages.enumerated() { page.isHidden = i != tabControl.selectedSegmentIndex }
+    /// Each page's bottom held to the holder's while it shows, so the
+    /// holder is as tall as the page showing.
+    private var pageBottoms: [NSLayoutConstraint] = []
+
+    private func select(_ i: Int) {
+        selected = i
+        for (k, tab) in tabs.enumerated() {
+            tab.page.isHidden = k != i
+            if k < pageBottoms.count { pageBottoms[k].isActive = k == i }
+        }
+        for (k, b) in tabButtons.enumerated() {
+            let lit = k == i
+            b.configuration?.baseForegroundColor = lit ? .white : .tintColor
+            b.configuration?.background.backgroundColor = lit ? .tintColor : .clear
+            if lit { b.accessibilityTraits.insert(.selected) } else { b.accessibilityTraits.remove(.selected) }
+        }
+        fitContent()
+    }
+
+    /// The popover as tall as the tab showing.
+    func fitContent() {
+        guard isViewLoaded else { return }
+        let width = Self.width - 32
+        let size = stack.systemLayoutSizeFitting(CGSize(width: width, height: UIView.layoutFittingCompressedSize.height),
+                                                 withHorizontalFittingPriority: .required,
+                                                 verticalFittingPriority: .fittingSizeLevel)
+        let want = CGSize(width: Self.width, height: ceil(size.height) + 12 + 16)
+        if abs(want.height - preferredContentSize.height) > 0.5 { preferredContentSize = want }
     }
 }
 
