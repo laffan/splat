@@ -33,9 +33,11 @@ final class DocumentBrowserViewController: UIViewController, UIContextMenuIntera
     var onDeleteNotebook: ((UUID) -> Void)?
     /// Decorate a notebook's cover.
     var onDecorate: ((UUID) -> Void)?
-    /// Export a drawing: JPEG with the paper, or a transparent PNG. The
-    /// view is where the share sheet points.
-    var onExport: ((UUID, Bool, UIView) -> Void)?
+    /// Export a drawing: JPEG with the paper, a transparent PNG, or a
+    /// Photoshop file. The view is where the share sheet points.
+    var onExport: ((UUID, ExportFormat, UIView) -> Void)?
+    /// Import a Photoshop file as a layered scrap.
+    var onImport: (() -> Void)?
 
     private let scroll = UIScrollView()
     private let desk = UIView()
@@ -123,6 +125,11 @@ final class DocumentBrowserViewController: UIViewController, UIContextMenuIntera
                      image: UIImage(systemName: "doc")) { [weak self] _ in
                 self?.endArranging()
                 self?.onNew?(false)
+            },
+            UIAction(title: "Import Photoshop File", subtitle: "A scrap with its layers",
+                     image: UIImage(systemName: "square.and.arrow.down")) { [weak self] _ in
+                self?.endArranging()
+                self?.onImport?()
             },
         ])
         newButton.showsMenuAsPrimaryAction = true
@@ -647,8 +654,9 @@ final class DocumentBrowserViewController: UIViewController, UIContextMenuIntera
             return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self, weak v] _ in
                 let source: () -> UIView = { v ?? self?.view ?? UIView() }
                 let export = UIMenu(title: "Export", image: UIImage(systemName: "square.and.arrow.up"), children: [
-                    UIAction(title: "JPEG with paper") { _ in self?.onExport?(e.id, false, source()) },
-                    UIAction(title: "PNG, transparent") { _ in self?.onExport?(e.id, true, source()) },
+                    UIAction(title: "JPEG with paper") { _ in self?.onExport?(e.id, .jpeg, source()) },
+                    UIAction(title: "PNG, transparent") { _ in self?.onExport?(e.id, .png, source()) },
+                    UIAction(title: "Photoshop (PSD)") { _ in self?.onExport?(e.id, .psd, source()) },
                 ])
                 return UIMenu(children: [
                     UIAction(title: "View Info", image: UIImage(systemName: "info.circle")) { _ in

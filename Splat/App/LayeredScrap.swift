@@ -333,8 +333,8 @@ enum LayerPictures {
         return CGImageDestinationFinalize(dest) ? out as Data : nil
     }
 
-    /// A JPEG of a picture laid on white.
-    static func jpeg(_ image: CGImage, maxSide: Int) -> Data? {
+    /// A picture laid on white, at most `maxSide` pixels on its long edge.
+    static func thumbnail(_ image: CGImage, maxSide: Int) -> CGImage? {
         let k = min(1, Double(maxSide) / Double(max(image.width, image.height, 1)))
         let w = max(1, Int(Double(image.width) * k)), h = max(1, Int(Double(image.height) * k))
         guard let space = CGColorSpace(name: CGColorSpace.sRGB),
@@ -344,7 +344,12 @@ enum LayerPictures {
         ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
         ctx.interpolationQuality = .high
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
-        guard let flat = ctx.makeImage() else { return nil }
+        return ctx.makeImage()
+    }
+
+    /// A JPEG of a picture laid on white.
+    static func jpeg(_ image: CGImage, maxSide: Int) -> Data? {
+        guard let flat = thumbnail(image, maxSide: maxSide) else { return nil }
         let out = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(out as CFMutableData, UTType.jpeg.identifier as CFString, 1,
                                                           nil) else { return nil }
@@ -353,14 +358,19 @@ enum LayerPictures {
     }
 
     /// A picture read from a file (PNG or any format ImageIO reads).
+    /// Decoded now, so a file written over later can't change it.
     static func read(_ url: URL) -> CGImage? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
-        return CGImageSourceCreateImageAtIndex(source, 0, nil)
+        return CGImageSourceCreateImageAtIndex(source, 0, decodeNow)
     }
 
     static func read(_ data: Data) -> CGImage? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
-        return CGImageSourceCreateImageAtIndex(source, 0, nil)
+        return CGImageSourceCreateImageAtIndex(source, 0, decodeNow)
+    }
+
+    private static var decodeNow: CFDictionary {
+        [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
     }
 }
 
@@ -601,5 +611,24 @@ enum PSDFile {
         }
         guard x1 >= x0, y1 >= y0 else { return nil }
         return (x0, y0, x1 - x0 + 1, y1 - y0 + 1)
+    }
+}
+
+// MARK: - Export formats
+
+/// What Export writes: JPEG with the paper, a transparent PNG of the
+/// marks, or a Photoshop file (the transparent picture as a layer; a
+/// layered scrap's layers and folders as they are).
+enum ExportFormat {
+    case jpeg
+    case png
+    case psd
+
+    var fileExtension: String {
+        switch self {
+        case .jpeg: return "jpg"
+        case .png: return "png"
+        case .psd: return "psd"
+        }
     }
 }

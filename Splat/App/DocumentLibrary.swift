@@ -251,6 +251,29 @@ final class DocumentLibrary {
         LayerPictures.read(layerPictureURL(id))
     }
 
+    /// Reads layers' pictures once the writes queued so far are done, and
+    /// hands them (by layer; a layer with none is left out) to `work`, on
+    /// a background queue.
+    func readLayerPictures(_ ids: [UUID], then work: @escaping ([UUID: CGImage]) -> Void) {
+        let files = ids.map { ($0, layerPictureURL($0)) }
+        queue.async {
+            var out: [UUID: CGImage] = [:]
+            for (id, file) in files {
+                if let image = LayerPictures.read(file) { out[id] = image }
+            }
+            DispatchQueue.global(qos: .userInitiated).async { work(out) }
+        }
+    }
+
+    /// A small picture of a layer's marks on white (the layers list), on
+    /// the main queue; nil when it has none yet.
+    func layerThumbnail(_ id: UUID, maxSide: Int, then done: @escaping (UIImage?) -> Void) {
+        readLayerPictures([id]) { pictures in
+            let thumb = pictures[id].flatMap { LayerPictures.thumbnail($0, maxSide: maxSide) }
+            DispatchQueue.main.async { done(thumb.map { UIImage(cgImage: $0) }) }
+        }
+    }
+
     /// Keeps a layer's picture (a PNG of its transparent export) as of the
     /// drawing's version `of` (its modified date). `done` runs on the main
     /// queue once it is written.

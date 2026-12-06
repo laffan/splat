@@ -2,7 +2,8 @@
 //
 // Full-screen canvas with a bar on top:
 //   ‹ (the drawings) | canvas settings | ☰ (Export, Clear, Replay), the
-//   open/redraw progress and a notebook's pages on the left; the mixing
+//   open/redraw progress and a notebook's pages (or a layered scrap's
+//   layers, a dropdown: see LayersPanel.swift) on the left; the mixing
 //   tray in the middle; the colour on the right (a dot that opens the wheel, a strip of hue and lightness,
 //   the saturation), with the saved colours under it, tucked under the
 //   page's top edge
@@ -19,6 +20,7 @@ import ImageIO
 import MetalKit
 import simd
 import UIKit
+import UniformTypeIdentifiers
 #if os(iOS)
 import os
 #endif
@@ -186,6 +188,18 @@ final class CanvasViewController: UIViewController {
     private static let pageCornerRadius: CGFloat = 12
     private let pageStack = UIStackView()
     private var pageThumbs: [UUID: UIImage] = [:]
+    /// The page opened from its thumbnail: the progress shows under it
+    /// (in place of the bar's), and how far it has got.
+    private var stripOpening: UUID?
+    private var stripProgress: Double = 0
+    private var stripBars: [UUID: ThumbProgressView] = [:]
+    private weak var progressStack: UIView?
+    // A layered scrap's layers (a scrap made from a Photoshop file): a
+    // dropdown in the top bar, where a notebook's pages sit.
+    private let layersButton = UIButton(configuration: .gray())
+    private weak var layersPanel: LayersPanelViewController?
+    /// Counts the flattenings of the other layers, so only the latest shows.
+    private var layersGeneration = 0
     // Saved drawings. Each is saved a moment after it changes; `savedAt`
     // is the edit time last written for each.
     private let library = DocumentLibrary()
@@ -532,7 +546,22 @@ final class CanvasViewController: UIViewController {
         // The joined control at the left edge, then the progress, then a
         // notebook's pages (which run on under the mixing tray when there
         // are many of them).
-        let leftGroup = UIStackView(arrangedSubviews: [nav, progress, pageStrip])
+        progressStack = progress
+        // A layered scrap's layers: the open one's name, tap for the list.
+        var layersConfig = UIButton.Configuration.gray()
+        layersConfig.image = UIImage(systemName: "square.3.stack.3d")
+        layersConfig.imagePadding = 6
+        layersConfig.baseBackgroundColor = UIColor(white: 0.3, alpha: 1)
+        layersConfig.baseForegroundColor = .white
+        layersConfig.titleLineBreakMode = .byTruncatingTail
+        layersConfig.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 10, bottom: 8, trailing: 12)
+        layersButton.configuration = layersConfig
+        layersButton.isHidden = true
+        layersButton.addTarget(self, action: #selector(layersTapped), for: .touchUpInside)
+        layersButton.heightAnchor.constraint(equalToConstant: 40).isActive = true
+        layersButton.widthAnchor.constraint(lessThanOrEqualToConstant: 220).isActive = true
+        layersButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let leftGroup = UIStackView(arrangedSubviews: [nav, layersButton, progress, pageStrip])
         leftGroup.axis = .horizontal
         leftGroup.spacing = 16
         leftGroup.alignment = .center
@@ -572,8 +601,8 @@ final class CanvasViewController: UIViewController {
         // strip is as wide as its pages, up to 40% of the row, and gives
         // way before the colour strip does.
         pageStack.axis = .horizontal
-        pageStack.spacing = 6
-        pageStack.alignment = .center
+        pageStack.spacing = 3
+        pageStack.alignment = .top
         pageStrip.showsHorizontalScrollIndicator = false
         pageStrip.alwaysBounceHorizontal = false
         pageStrip.isHidden = true
@@ -591,7 +620,7 @@ final class CanvasViewController: UIViewController {
         let snugStrip = pageStrip.widthAnchor.constraint(equalTo: pageStack.widthAnchor)
         snugStrip.priority = UILayoutPriority(740)
         rowConstraints += [
-            pageStrip.heightAnchor.constraint(equalToConstant: Self.pageThumbHeight + 4),
+            pageStrip.heightAnchor.constraint(equalToConstant: Self.pageStripHeight),
             pageStrip.widthAnchor.constraint(lessThanOrEqualTo: topRow.widthAnchor, multiplier: 0.4),
             snugStrip,
             pageContent.topAnchor.constraint(equalTo: pageStrip.contentLayoutGuide.topAnchor),
@@ -807,7 +836,9 @@ final class CanvasViewController: UIViewController {
         guard let tray = mixingTray, let panel = topPanel, let nav = navView, let colors = colorRowView,
               panel.window != nil else { return }
         let bar = panel.frame
-        let lo = nav.convert(nav.bounds, to: view).maxX + 16
+        // After the buttons, and a layered scrap's layers beside them.
+        let lead = layersButton.isHidden ? nav : layersButton
+        let lo = lead.convert(lead.bounds, to: view).maxX + 16
         let hi = colors.convert(colors.bounds, to: view).minX - 16
         let avail = hi - lo
         guard avail >= 140, bar.height > 0 else {
@@ -951,11 +982,15 @@ final class CanvasViewController: UIViewController {
         let exportMenu = UIMenu(title: "Export", image: UIImage(systemName: "square.and.arrow.up"), children: [
             UIAction(title: "JPEG with paper") { [weak self] _ in
                 guard let self = self else { return }
-                self.export(transparent: false, from: self.menuButton)
+                self.export(.jpeg, from: self.menuButton)
             },
             UIAction(title: "PNG, transparent") { [weak self] _ in
                 guard let self = self else { return }
-                self.export(transparent: true, from: self.menuButton)
+                self.export(.png, from: self.menuButton)
+            },
+            UIAction(title: "Photoshop (PSD)") { [weak self] _ in
+                guard let self = self else { return }
+                self.export(.psd, from: self.menuButton)
             },
         ])
         let clearDrawing = UIAction(title: "Clear Drawing", image: UIImage(systemName: "trash"),
@@ -986,9 +1021,10 @@ final class CanvasViewController: UIViewController {
     }
 
     /// Replay redraws the strokes at a new size or as a crop: not for a
-    /// notebook's pages (they keep the notebook's size), nor while busy.
+    /// notebook's pages (they keep the notebook's size) or a layered
+    /// scrap's layers (they keep the picture's), nor while busy.
     private var replayAllowed: Bool {
-        progressBar.isHidden && currentNotebook == nil && replayCropOverlay == nil
+        progressBar.isHidden && currentNotebook == nil && currentStack == nil && replayCropOverlay == nil
     }
 
     /// One piece of the joined buttons at the top left: an icon.
@@ -2422,7 +2458,7 @@ final class CanvasViewController: UIViewController {
             scaleControl.selectedSegmentIndex = UISegmentedControl.noSegment
         }
         let busy = !progressBar.isHidden
-        scaleControl.isEnabled = !busy && !page
+        scaleControl.isEnabled = !busy && !page && currentStack == nil
         browser?.refresh()
     }
 
@@ -2435,6 +2471,8 @@ final class CanvasViewController: UIViewController {
         renderer?.showsFold = currentNotebook != nil
         updateCanvasInsets()
         refreshPageStrip()
+        refreshLayersButton()
+        applyLayers()
     }
 
     /// Redraw progress from the renderer. While a drawing opens, reading
@@ -2461,6 +2499,17 @@ final class CanvasViewController: UIViewController {
         progressLabel.text = p.map { String(format: "\(verb) %.0f%%", $0 * 100) }
         progressBar.isHidden = !busy
         if let p = p { progressBar.setProgress(Float(p), animated: false) }
+        // A page opened from its thumbnail shows its progress under it.
+        if !busy { stripOpening = nil }
+        if let id = stripOpening, let p = p {
+            stripProgress = p
+            stripBars[id]?.isHidden = false
+            stripBars[id]?.progress = CGFloat(p)
+        } else {
+            for b in stripBars.values { b.isHidden = true }
+        }
+        progressStack?.isHidden = stripOpening != nil
+        layersButton.isEnabled = !busy
         if revealOnOpen, let p = p { browser?.setLoadingProgress(p) }
         pageStrip.isUserInteractionEnabled = !busy
         applyPageLimits()
@@ -2489,13 +2538,16 @@ final class CanvasViewController: UIViewController {
         mixingTray?.putAway()
         finishPlacing(apply: true)
         autosave(force: true)
+        // A layer's picture is brought up to date, for the desk's exports.
+        refreshLayerPicture { [weak self] in self?.browser?.refresh() }
         let b: DocumentBrowserViewController
         if let existing = browser {
             b = existing
         } else {
             b = DocumentBrowserViewController(library: library) { [weak self] in
                 guard let self = self, let r = self.renderer, self.library.contains(r.latestDocument.id) else { return nil }
-                return r.latestDocument.id
+                // A layer stands for its scrap on the desk.
+                return self.library.stack(ofLayer: r.latestDocument.id)?.id ?? r.latestDocument.id
             }
             b.onOpen = { [weak self] id in self?.browserOpen(id) }
             b.onOpenNotebook = { [weak self] id in self?.openNotebook(id) }
@@ -2506,9 +2558,10 @@ final class CanvasViewController: UIViewController {
                 if let doc = self?.renderer?.document, doc.id == id { doc.name = name }
             }
             b.onDelete = { [weak self] id in self?.deleteDocument(id) }
-            b.onExport = { [weak self] id, transparent, source in
-                self?.exportDocument(id, transparent: transparent, from: source)
+            b.onExport = { [weak self] id, format, source in
+                self?.exportDocument(id, format: format, from: source)
             }
+            b.onImport = { [weak self] in self?.askImportPhotoshop() }
             addChild(b)
             b.view.frame = view.bounds
             b.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -2570,7 +2623,8 @@ final class CanvasViewController: UIViewController {
     private func browserOpen(_ id: UUID) {
         guard let r = renderer, !opening else { return }
         afterOpen = nil
-        guard id != r.latestDocument.id else { hideBrowser(); return }
+        // A layered scrap opens at the layer it was left at.
+        guard layerToOpen(id) != r.latestDocument.id else { hideBrowser(); return }
         revealOnOpen = true
         browser?.beginLoading(id)
         openDocument(id)
@@ -2584,12 +2638,14 @@ final class CanvasViewController: UIViewController {
     /// Deletes a drawing; the open one gives way to a blank canvas.
     private func deleteDocument(_ id: UUID) {
         guard let r = renderer else { return }
+        // A layered scrap is open when one of its layers is.
+        let openScrap = library.stack(ofLayer: r.latestDocument.id)?.id
         library.delete(id)
         savedAt[id] = nil
         canvasSavedAt[id] = nil
         canvasSavedWet.remove(id)
         pageThumbs[id] = nil
-        if id == r.latestDocument.id && !opening {
+        if (id == r.latestDocument.id || id == openScrap) && !opening {
             _ = r.newDocument(scale: 1, name: library.nextName())
             afterLoad()
         }
@@ -2629,17 +2685,23 @@ final class CanvasViewController: UIViewController {
 
     /// Exports a drawing from the grid: the open one directly, any other
     /// once it has been opened under the grid.
-    private func exportDocument(_ id: UUID, transparent: Bool, from source: UIView) {
+    private func exportDocument(_ id: UUID, format: ExportFormat, from source: UIView) {
         guard let r = renderer, !opening else { return }
-        if id == r.document.id && !r.isRedrawing && !r.hasPendingLoad {
-            export(transparent: transparent, from: source)
+        // A layered scrap's PNG and PSD are made from its layers' pictures,
+        // without opening it.
+        if format != .jpeg, library.stack(id) != nil {
+            exportLayered(id, format: format, from: source)
+            return
+        }
+        if layerToOpen(id) == r.document.id && !r.isRedrawing && !r.hasPendingLoad {
+            export(format, from: source)
             return
         }
         browser?.setBusy("Preparing export")
         afterOpen = { [weak self, weak source] in
             guard let self = self else { return }
             self.browser?.setBusy(nil)
-            self.export(transparent: transparent, from: source ?? self.view)
+            self.export(format, from: source ?? self.view)
         }
         openDocument(id)
     }
@@ -2658,13 +2720,25 @@ final class CanvasViewController: UIViewController {
     /// Saves the current drawing, then reads the chosen one and redraws it.
     private func openDocument(_ id: UUID) {
         guard renderer != nil, !opening else { return }
+        let id = layerToOpen(id)
         finishPlacing(apply: true)
         autosave(force: true)
         opening = true
         showBusy(0, "Opening")
         // The drawing left is read back and written before this one is read
-        // (it may be this one, opened again straight away).
-        whenCanvasSaved { [weak self] in self?.readAndOpen(id) }
+        // (it may be this one, opened again straight away); a layer left
+        // has its picture written first, to show under or over the next.
+        refreshLayerPicture { [weak self] in
+            self?.whenCanvasSaved { [weak self] in self?.readAndOpen(id) }
+        }
+    }
+
+    /// The drawing to open for `id`: a layered scrap's layer it was left
+    /// at (or its top layer); any other drawing itself.
+    private func layerToOpen(_ id: UUID) -> UUID {
+        guard let s = library.stack(id) else { return id }
+        if let c = s.current, s.layerIDs.contains(c) { return c }
+        return s.layerIDs.first ?? id
     }
 
     private func readAndOpen(_ id: UUID) {
@@ -2705,6 +2779,7 @@ final class CanvasViewController: UIViewController {
             // otherwise the strokes are redrawn.
             r.open(doc, snapshot: canvas)
             self.library.setCurrentPage(doc.id)
+            self.library.setCurrentLayer(doc.id)
             self.afterLoad()
             // An empty drawing has nothing to redraw (no progress follows).
             if doc.isEmpty {
@@ -2717,7 +2792,12 @@ final class CanvasViewController: UIViewController {
 
     // MARK: - Notebooks and scraps
 
-    private static let pageThumbHeight: CGFloat = 36
+    private static let pageThumbHeight: CGFloat = 30
+    /// The strip's height: a page, the ring round the open one, and the
+    /// progress under a page being opened.
+    private static let pageStripHeight: CGFloat = 40
+    /// The gap and ring round the open page.
+    private static let pageRing: CGFloat = 3
 
     /// The notebook the open drawing is a page of (nil for a scrap).
     private var currentNotebook: DocumentLibrary.Notebook? {
@@ -2817,7 +2897,11 @@ final class CanvasViewController: UIViewController {
 
     private func openPage(_ id: UUID) {
         guard let r = renderer, !opening, id != r.latestDocument.id else { return }
+        // Its progress shows under its thumbnail.
+        stripOpening = id
+        stripProgress = 0
         openDocument(id)
+        if !opening { stripOpening = nil }
     }
 
     /// Deletes a page after asking; an open page gives way to its neighbour.
@@ -2854,23 +2938,65 @@ final class CanvasViewController: UIViewController {
         defer { view.setNeedsLayout() }
         guard let r = renderer, let n = library.notebook(ofPage: r.latestDocument.id) else {
             pageStrip.isHidden = true
+            stripBars.removeAll()
             return
         }
         pageStrip.isHidden = false
         let h = Self.pageThumbHeight
         let w = min(max(h * CGFloat(n.width / max(n.height, 1)), 20), 3 * h)
+        let ring = Self.pageRing
         var current: UIView?
+        stripBars.removeAll()
         for (i, id) in n.pages.enumerated() {
+            // Each page: its thumbnail, a thin ring round it when it is the
+            // open one, and under it the progress while it opens.
+            let cell = UIView()
+            cell.translatesAutoresizingMaskIntoConstraints = false
             let b = UIButton(type: .custom)
             b.translatesAutoresizingMaskIntoConstraints = false
-            b.widthAnchor.constraint(equalToConstant: w).isActive = true
-            b.heightAnchor.constraint(equalToConstant: h).isActive = true
+            cell.addSubview(b)
+            NSLayoutConstraint.activate([
+                cell.widthAnchor.constraint(equalToConstant: w + 2 * ring),
+                cell.heightAnchor.constraint(equalToConstant: Self.pageStripHeight),
+                b.widthAnchor.constraint(equalToConstant: w),
+                b.heightAnchor.constraint(equalToConstant: h),
+                b.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: ring),
+                b.topAnchor.constraint(equalTo: cell.topAnchor, constant: ring),
+            ])
             b.backgroundColor = UIColor(white: 0.92, alpha: 1)
-            b.layer.cornerRadius = 4
+            b.layer.cornerRadius = 3
             b.clipsToBounds = true
             let isCurrent = id == r.latestDocument.id
-            b.layer.borderWidth = isCurrent ? 2 : 0.5
-            b.layer.borderColor = isCurrent ? UIColor.white.cgColor : UIColor(white: 0.5, alpha: 1).cgColor
+            b.layer.borderWidth = 0.5
+            b.layer.borderColor = UIColor(white: 0.5, alpha: 1).cgColor
+            if isCurrent {
+                let outline = UIView()
+                outline.translatesAutoresizingMaskIntoConstraints = false
+                outline.isUserInteractionEnabled = false
+                outline.layer.borderWidth = 1.5
+                outline.layer.borderColor = UIColor(white: 0.95, alpha: 1).cgColor
+                outline.layer.cornerRadius = 3 + ring
+                outline.layer.cornerCurve = .continuous
+                cell.insertSubview(outline, belowSubview: b)
+                NSLayoutConstraint.activate([
+                    outline.leadingAnchor.constraint(equalTo: b.leadingAnchor, constant: -ring),
+                    outline.trailingAnchor.constraint(equalTo: b.trailingAnchor, constant: ring),
+                    outline.topAnchor.constraint(equalTo: b.topAnchor, constant: -ring),
+                    outline.bottomAnchor.constraint(equalTo: b.bottomAnchor, constant: ring),
+                ])
+            }
+            let bar = ThumbProgressView()
+            bar.translatesAutoresizingMaskIntoConstraints = false
+            cell.addSubview(bar)
+            NSLayoutConstraint.activate([
+                bar.leadingAnchor.constraint(equalTo: b.leadingAnchor),
+                bar.trailingAnchor.constraint(equalTo: b.trailingAnchor),
+                bar.heightAnchor.constraint(equalToConstant: 3),
+                bar.bottomAnchor.constraint(equalTo: cell.bottomAnchor, constant: -1),
+            ])
+            bar.isHidden = id != stripOpening
+            bar.progress = CGFloat(stripProgress)
+            stripBars[id] = bar
             if pageThumbs[id] == nil { pageThumbs[id] = library.thumbnail(id) }
             if let image = pageThumbs[id] {
                 b.setImage(image, for: .normal)
@@ -2892,18 +3018,27 @@ final class CanvasViewController: UIViewController {
                     },
                 ])
             }
-            pageStack.addArrangedSubview(b)
-            if isCurrent { current = b }
+            pageStack.addArrangedSubview(cell)
+            if isCurrent { current = cell }
         }
         var plus = UIButton.Configuration.gray()
         plus.image = UIImage(systemName: "plus")
         let add = UIButton(configuration: plus)
         add.translatesAutoresizingMaskIntoConstraints = false
-        add.widthAnchor.constraint(equalToConstant: h).isActive = true
-        add.heightAnchor.constraint(equalToConstant: h).isActive = true
+        let addCell = UIView()
+        addCell.translatesAutoresizingMaskIntoConstraints = false
+        addCell.addSubview(add)
+        NSLayoutConstraint.activate([
+            addCell.widthAnchor.constraint(equalToConstant: h + 2 * ring),
+            addCell.heightAnchor.constraint(equalToConstant: Self.pageStripHeight),
+            add.widthAnchor.constraint(equalToConstant: h),
+            add.heightAnchor.constraint(equalToConstant: h),
+            add.leadingAnchor.constraint(equalTo: addCell.leadingAnchor, constant: ring),
+            add.topAnchor.constraint(equalTo: addCell.topAnchor, constant: ring),
+        ])
         add.accessibilityLabel = "New page"
         add.addTarget(self, action: #selector(addPageTapped), for: .touchUpInside)
-        pageStack.addArrangedSubview(add)
+        pageStack.addArrangedSubview(addCell)
         pageAddButton = add
         add.alpha = 0
         showPagePlus(animated: false)
@@ -2916,9 +3051,10 @@ final class CanvasViewController: UIViewController {
         }
     }
 
-    /// Pages of a notebook keep its size: no new scale, no resize or crop.
+    /// Pages of a notebook keep its size, and a layered scrap's layers the
+    /// picture's: no new scale.
     private func applyPageLimits() {
-        guard currentNotebook != nil else { return }
+        guard currentNotebook != nil || currentStack != nil else { return }
         scaleControl.isEnabled = false
     }
 
@@ -2936,7 +3072,8 @@ final class CanvasViewController: UIViewController {
         guard !doc.isEmpty || library.contains(doc.id) else { return }
         savedAt[doc.id] = doc.modified
         library.save(doc)
-        let id = doc.id
+        // A layer's canvas shows every layer: it is its scrap's thumbnail.
+        let id = library.stack(ofLayer: doc.id)?.id ?? doc.id
         r.thumbnail(maxSide: 512) { [weak self] bytes, w, h in
             guard let self = self, let bytes = bytes else { return }
             self.library.saveThumbnail(id, bgra: bytes, width: w, height: h) { [weak self] in
@@ -3008,9 +3145,13 @@ final class CanvasViewController: UIViewController {
             app.endBackgroundTask(task)
             task = .invalid
         }
-        whenCanvasSaved { [weak self] in
+        // A layer's picture too, so the desk can export its scrap.
+        refreshLayerPicture { [weak self] in
             guard let self = self else { end(); return }
-            self.library.afterCanvasWrites(end)
+            self.whenCanvasSaved { [weak self] in
+                guard let self = self else { end(); return }
+                self.library.afterCanvasWrites(end)
+            }
         }
     }
 
@@ -3357,32 +3498,406 @@ final class CanvasViewController: UIViewController {
     }
     @objc private func clearTapped() { renderer?.clear() }
 
+    // MARK: - Layered scraps
+
+    /// The layered scrap the open drawing is a layer of (nil otherwise).
+    private var currentStack: LayerStack? {
+        renderer.flatMap { library.stack(ofLayer: $0.latestDocument.id) }
+    }
+
+    /// Shows the layers button for a layered scrap (with the open layer's
+    /// name), and the list again if it is up.
+    private func refreshLayersButton() {
+        guard let r = renderer, let s = library.stack(ofLayer: r.latestDocument.id) else {
+            if !layersButton.isHidden {
+                layersButton.isHidden = true
+                view.setNeedsLayout()
+            }
+            if let panel = layersPanel, panel.presentingViewController != nil { panel.dismiss(animated: true) }
+            return
+        }
+        let name = s.node(r.latestDocument.id)?.name ?? ""
+        var c = layersButton.configuration
+        c?.title = name.isEmpty ? "Layer" : name
+        layersButton.configuration = c
+        layersButton.accessibilityLabel = "Layers"
+        layersButton.accessibilityValue = name
+        if layersButton.isHidden {
+            layersButton.isHidden = false
+            view.setNeedsLayout()
+        }
+        layersPanel?.reload()
+    }
+
+    @objc private func layersTapped() {
+        guard presentedViewController == nil, !opening, currentStack != nil else { return }
+        finishPlacing(apply: true)
+        let panel = LayersPanelViewController(stack: { [weak self] in self?.currentStack },
+                                              current: { [weak self] in self?.renderer?.latestDocument.id })
+        panel.thumbnail = { [weak self] id, done in
+            guard let self = self else { return }
+            self.library.layerThumbnail(id, maxSide: 96, then: done)
+        }
+        panel.onAction = { [weak self] action in self?.layerAction(action) }
+        panel.modalPresentationStyle = .popover
+        panel.preferredContentSize = CGSize(width: 340, height: 320)
+        if let pop = panel.popoverPresentationController {
+            pop.sourceView = layersButton
+            pop.sourceRect = layersButton.bounds
+            pop.permittedArrowDirections = .up
+            pop.backgroundColor = BarView.fill
+        }
+        layersPanel = panel
+        present(panel, animated: true)
+    }
+
+    /// Lays the other layers of a layered scrap under and over the canvas
+    /// (or none for any other drawing). Their pictures are flattened in
+    /// the background; `thenThumbnail` saves the scrap's thumbnail once
+    /// they show.
+    private func applyLayers(thenThumbnail: Bool = false) {
+        guard let r = renderer else { return }
+        let doc = r.latestDocument
+        layersGeneration += 1
+        let generation = layersGeneration
+        guard let s = library.stack(ofLayer: doc.id) else {
+            r.setLayers(under: nil, over: nil, width: 0, height: 0)
+            return
+        }
+        let order = s.paintOrder
+        guard let at = order.firstIndex(where: { $0.id == doc.id }) else { return }
+        let below = order[..<at].filter { $0.shown }
+        let above = order[(at + 1)...].filter { $0.shown }
+        let opacity = order[at].shown ? order[at].opacity : 0
+        let size = doc.canvasSize
+        library.readLayerPictures((below + above).map { $0.id }) { [weak self] pictures in
+            func flat(_ layers: [(id: UUID, shown: Bool, opacity: Float)]) -> [UInt8] {
+                LayerPictures.flatten(layers.compactMap { l in pictures[l.id].map { (image: $0, opacity: l.opacity) } },
+                                      width: size.width, height: size.height)
+            }
+            let under = flat(below), over = flat(above)
+            DispatchQueue.main.async {
+                guard let self = self, let r = self.renderer, generation == self.layersGeneration,
+                      r.latestDocument.id == doc.id else { return }
+                r.setLayers(under: under, over: over, width: size.width, height: size.height, opacity: opacity)
+                if thenThumbnail { self.saveScrapThumbnail() }
+            }
+        }
+    }
+
+    /// The desk's picture of a layered scrap, as the canvas shows it now
+    /// (a few frames on, once the layers are laid down again).
+    private func saveScrapThumbnail() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            guard let self = self, let r = self.renderer, !r.hasPendingLoad,
+                  let s = self.library.stack(ofLayer: r.document.id) else { return }
+            let id = s.id
+            r.thumbnail(maxSide: 512) { [weak self] bytes, w, h in
+                guard let self = self, let bytes = bytes else { return }
+                self.library.saveThumbnail(id, bgra: bytes, width: w, height: h) { [weak self] in
+                    self?.browser?.refresh()
+                }
+            }
+        }
+    }
+
+    /// Writes the open layer's picture (its transparent export) if its
+    /// strokes changed since it was last written; then `done` (main queue).
+    private func refreshLayerPicture(then done: @escaping () -> Void) {
+        guard let r = renderer, !r.isRedrawing, !r.hasPendingLoad else { done(); return }
+        let doc = r.document
+        guard let s = library.stack(ofLayer: doc.id), library.contains(doc.id) else { done(); return }
+        let version = doc.modified
+        if let at = s.pictureOf[doc.id], at >= version { done(); return }
+        r.export(transparent: true) { [weak self] data in
+            guard let self = self, let data = data, self.library.stack(ofLayer: doc.id) != nil else { done(); return }
+            self.library.saveLayerPicture(doc.id, png: data, of: version) { [weak self] in
+                self?.layersPanel?.forgetThumbnails()
+                done()
+            }
+        }
+    }
+
+    private func layerAction(_ action: LayerAction) {
+        guard let r = renderer, var s = currentStack else { return }
+        let open = r.latestDocument.id
+        switch action {
+        case .open(let id):
+            guard id != open, !opening else { return }
+            openDocument(id)
+        case .newLayer:
+            addLayer()
+        case .newFolder:
+            // Above the open layer, beside it.
+            let slot = s.slot(of: open) ?? LayerSlot(folder: nil, index: 0)
+            s.insert(LayerNode(id: UUID(), name: Self.unusedName("Folder", in: s), isFolder: true), at: slot)
+            commitStack(s, relayer: false)
+        case .rename(let id, let name):
+            library.renameRow(id, of: s.id, to: name)
+            if r.latestDocument.id == id { r.latestDocument.name = name }
+            refreshLayersButton()
+        case .toggleHidden(let id):
+            s.update(id) { $0.hidden.toggle() }
+            commitStack(s, relayer: true)
+        case .toggleExpanded(let id):
+            s.update(id) { $0.expanded.toggle() }
+            commitStack(s, relayer: false)
+        case .shift(let id, let up):
+            s.shift(id, up: up)
+            commitStack(s, relayer: true)
+        case .moveOut(let id):
+            s.moveOut(id)
+            commitStack(s, relayer: true)
+        case .moveInto(let id, let folder):
+            s.moveInto(id, folder: folder)
+            s.update(folder) { $0.expanded = true }
+            commitStack(s, relayer: true)
+        case .move(let id, let slot):
+            s.move(id, to: slot)
+            commitStack(s, relayer: true)
+        case .delete(let id):
+            deleteLayerRow(id, of: s)
+        }
+    }
+
+    /// Keeps a changed list of layers; `relayer` when what shows under or
+    /// over the canvas may have changed.
+    private func commitStack(_ changed: LayerStack, relayer: Bool) {
+        var s = changed
+        s.modified = Date()
+        library.writeStack(s)
+        refreshLayersButton()
+        if relayer { applyLayers(thenThumbnail: true) }
+    }
+
+    /// "Layer 4", "Folder 2": the first number no row has.
+    private static func unusedName(_ base: String, in s: LayerStack) -> String {
+        var names = Set<String>()
+        func walk(_ rows: [LayerNode]) { for r in rows { names.insert(r.name); walk(r.children) } }
+        walk(s.rows)
+        var n = 1
+        while names.contains("\(base) \(n)") { n += 1 }
+        return "\(base) \(n)"
+    }
+
+    /// A new, empty layer above the open one, opened.
+    private func addLayer() {
+        guard let r = renderer, !opening, let s = currentStack else { return }
+        finishPlacing(apply: true)
+        autosave(force: true)
+        let open = r.latestDocument
+        let slot = s.slot(of: open.id) ?? LayerSlot(folder: nil, index: 0)
+        let size = open.size, scale = open.scale
+        let name = Self.unusedName("Layer", in: s)
+        // The layer left is shown under the new one as its picture.
+        refreshLayerPicture { [weak self] in
+            guard let self = self, let r = self.renderer, !self.opening, self.currentStack?.id == s.id else { return }
+            let doc = r.newDocument(scale: scale, name: name, size: size)
+            self.library.addLayer(doc, to: s.id, at: slot)
+            self.savedAt[doc.id] = doc.modified
+            self.afterLoad()
+        }
+    }
+
+    /// Deletes a layer or a folder (and all in it). The scrap keeps a
+    /// layer; when the open one goes, its neighbour opens.
+    private func deleteLayerRow(_ id: UUID, of s: LayerStack) {
+        guard let r = renderer, !opening, let node = s.node(id) else { return }
+        let open = r.latestDocument.id
+        let gone = Set(s.layerIDs.filter { $0 == id || (node.isFolder && s.isInside($0, id)) })
+        let all = s.layerIDs
+        let left = all.filter { !gone.contains($0) }
+        guard !left.isEmpty else { return }
+        for g in gone {
+            canvasSavedAt[g] = nil
+            canvasSavedWet.remove(g)
+        }
+        guard gone.contains(open) else {
+            library.deleteRow(id, of: s.id)
+            refreshLayersButton()
+            applyLayers(thenThumbnail: true)
+            return
+        }
+        // The layer below the open one, or else the one above.
+        let i = all.firstIndex(of: open) ?? 0
+        let next = all[(i + 1)...].first { !gone.contains($0) } ?? all[..<i].last { !gone.contains($0) } ?? left[0]
+        // Not written again on the way to the next layer.
+        savedAt[open] = .distantFuture
+        library.deleteRow(id, of: s.id)
+        openDocument(next)
+    }
+
+    // MARK: - Importing Photoshop files
+
+    private func askImportPhotoshop() {
+        guard presentedViewController == nil, !opening else { return }
+        var types = [UTType("com.adobe.photoshop-image"), UTType(filenameExtension: "psd"),
+                     UTType(filenameExtension: "psb")].compactMap { $0 }
+        if types.isEmpty { types = [.image] }
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
+        picker.delegate = self
+        picker.allowsMultipleSelection = false
+        present(picker, animated: true)
+    }
+
+    /// Reads a Photoshop file and makes a layered scrap of it, then opens it.
+    fileprivate func importPhotoshop(at url: URL) {
+        guard renderer != nil, !opening else { return }
+        let name = url.deletingPathExtension().lastPathComponent
+        browser?.setBusy("Reading \(name)")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let access = url.startAccessingSecurityScopedResource()
+            let result = Result { try PSDFile.read(try Data(contentsOf: url, options: .mappedIfSafe)) }
+            if access { url.stopAccessingSecurityScopedResource() }
+            DispatchQueue.main.async { self?.finishImport(result, name: name) }
+        }
+    }
+
+    private func finishImport(_ result: Result<PSDPicture, Error>, name: String) {
+        let picture: PSDPicture
+        switch result {
+        case .success(let p):
+            picture = p
+        case .failure(let error):
+            browser?.setBusy(nil)
+            var reason = "The file could not be read."
+            if case PSDFile.Failure.unreadable(let why)? = error as? PSDFile.Failure, !why.isEmpty { reason = why }
+            if case PSDFile.Failure.tooLarge? = error as? PSDFile.Failure {
+                reason = "The picture is larger than Splat can open."
+            }
+            showMessage("Could not import", reason)
+            return
+        }
+        // At its own size when it fits this iPad; smaller when it doesn't.
+        let size = SIMD2<Float>(Float(picture.width), Float(picture.height))
+        var scale: Float = 1
+        while scale > 0.25 {
+            let c = StrokeDocument.canvasSize(size: size, scale: scale)
+            if canvasFits(width: c.width, height: c.height) { break }
+            scale *= 0.8
+        }
+        library.importPicture(picture, name: name.isEmpty ? library.nextName() : name, scale: scale,
+                              surface: SurfaceKind.flat.rawValue, progress: { [weak self] p in
+            self?.browser?.setBusy(String(format: "Importing %.0f%%", p * 100))
+        }, completion: { [weak self] id in
+            guard let self = self else { return }
+            self.browser?.setBusy(nil)
+            self.browser?.refresh()
+            guard let id = id else {
+                self.showMessage("Could not import", "The file holds no layers Splat can read.")
+                return
+            }
+            self.browserOpen(id)
+            if picture.hadBlendModes {
+                self.showMessage("Blend modes shown as Normal",
+                                 "Some layers in this file use a blend mode other than Normal. Splat shows them as Normal, and writes them as Normal when it exports.")
+            }
+        })
+    }
+
     // MARK: - Export
 
-    private func export(transparent: Bool, from source: UIView) {
+    /// Exports the open drawing: JPEG with the paper (a layered scrap's
+    /// every layer shown), a transparent PNG, or a Photoshop file of the
+    /// transparent picture as one layer (a layered scrap's, its layers).
+    private func export(_ format: ExportFormat, from source: UIView) {
         finishPlacing(apply: true)
+        guard let r = renderer else { return }
+        if format != .jpeg, let s = library.stack(ofLayer: r.document.id) {
+            exportLayered(s.id, format: format, from: source)
+            return
+        }
+        let name = r.document.name
         menuButton.isEnabled = false
-        renderer?.export(transparent: transparent) { [weak self] data in
+        r.export(transparent: format != .jpeg) { [weak self] data in
+            guard let self = self else { return }
+            guard let data = data else {
+                self.menuButton.isEnabled = true
+                self.showExportFailure()
+                return
+            }
+            guard format == .psd else {
+                self.menuButton.isEnabled = true
+                self.share(data, format: format, from: source)
+                return
+            }
+            DispatchQueue.global(qos: .userInitiated).async {
+                let psd = Self.psd(fromPNG: data, layerName: name)
+                DispatchQueue.main.async {
+                    self.menuButton.isEnabled = true
+                    guard let psd = psd else { self.showExportFailure(); return }
+                    self.share(psd, format: format, from: source)
+                }
+            }
+        }
+    }
+
+    /// A Photoshop file of a transparent PNG: one layer, and the same
+    /// picture as its merged image.
+    private static func psd(fromPNG data: Data, layerName: String) -> Data? {
+        guard let image = LayerPictures.read(data) else { return nil }
+        let w = image.width, h = image.height
+        let row = PSDFile.OutRow(name: layerName.isEmpty ? "Layer 1" : layerName, hidden: false, opacity: 1,
+                                 expanded: true, picture: image, rows: nil)
+        return PSDFile.write(width: w, height: h, rows: [row],
+                             composite: LayerPictures.pixels(image, width: w, height: h))
+    }
+
+    /// A layered scrap's PNG (its shown layers flattened) or PSD (its
+    /// layers and folders), at the picture's size, from the layers'
+    /// pictures (the open layer's brought up to date first).
+    private func exportLayered(_ id: UUID, format: ExportFormat, from source: UIView) {
+        guard format != .jpeg else { return }
+        menuButton.isEnabled = false
+        browser?.setBusy("Preparing export")
+        let done: (Data?) -> Void = { [weak self, weak source] data in
             guard let self = self else { return }
             self.menuButton.isEnabled = true
-            guard let data = data else {
-                self.showExportFailure()
-                return
-            }
-            let stamp = Self.fileStamp.string(from: Date())
-            let url = FileManager.default.temporaryDirectory
-                .appendingPathComponent("Splat \(stamp).\(transparent ? "png" : "jpg")")
-            do {
-                try data.write(to: url)
-            } catch {
-                self.showExportFailure()
-                return
-            }
-            let share = UIActivityViewController(activityItems: [url], applicationActivities: nil)
-            share.popoverPresentationController?.sourceView = source
-            share.popoverPresentationController?.sourceRect = source.bounds
-            self.present(share, animated: true)
+            self.browser?.setBusy(nil)
+            guard let data = data else { self.showExportFailure(); return }
+            self.share(data, format: format, from: source ?? self.view)
         }
+        refreshLayerPicture { [weak self] in
+            guard let self = self, let s = self.library.stack(id) else { done(nil); return }
+            let w = s.width, h = s.height
+            self.library.readLayerPictures(s.layerIDs) { pictures in
+                let shown = s.paintOrder.filter { $0.shown }.compactMap { l in
+                    pictures[l.id].map { (image: $0, opacity: l.opacity) }
+                }
+                let composite = LayerPictures.flatten(shown, width: w, height: h)
+                var data: Data?
+                if format == .png {
+                    data = LayerPictures.image(premultiplied: composite, width: w, height: h).flatMap { LayerPictures.png($0) }
+                } else {
+                    func rows(_ nodes: [LayerNode]) -> [PSDFile.OutRow] {
+                        nodes.map { n in
+                            PSDFile.OutRow(name: n.name, hidden: n.hidden, opacity: n.opacity, expanded: n.expanded,
+                                           picture: n.isFolder ? nil : pictures[n.id],
+                                           rows: n.isFolder ? rows(n.children) : nil)
+                        }
+                    }
+                    data = PSDFile.write(width: w, height: h, rows: rows(s.rows), composite: composite)
+                }
+                DispatchQueue.main.async { done(data) }
+            }
+        }
+    }
+
+    /// Writes an export to a file and offers it to share.
+    private func share(_ data: Data, format: ExportFormat, from source: UIView) {
+        let stamp = Self.fileStamp.string(from: Date())
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Splat \(stamp).\(format.fileExtension)")
+        do {
+            try data.write(to: url)
+        } catch {
+            showExportFailure()
+            return
+        }
+        let share = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        share.popoverPresentationController?.sourceView = source
+        share.popoverPresentationController?.sourceRect = source.bounds
+        present(share, animated: true)
     }
 
     private func showExportFailure() {
@@ -4796,5 +5311,35 @@ final class MixingTray: UIView, UIGestureRecognizerDelegate {
             return v <= 0.0031308 ? v * 12.92 : 1.055 * pow(v, 1 / 2.4) - 0.055
         }
         return SIMD3<Float>(enc(r), enc(g), enc(b))
+    }
+}
+
+extension CanvasViewController: UIDocumentPickerDelegate {
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        guard let url = urls.first else { return }
+        importPhotoshop(at: url)
+    }
+}
+
+/// The progress under a notebook page's thumbnail while it opens.
+final class ThumbProgressView: UIView {
+    var progress: CGFloat = 0 { didSet { setNeedsLayout() } }
+    private let fill = UIView()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = UIColor(white: 1, alpha: 0.2)
+        layer.cornerRadius = 1.5
+        clipsToBounds = true
+        fill.backgroundColor = .white
+        addSubview(fill)
+        isUserInteractionEnabled = false
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        fill.frame = CGRect(x: 0, y: 0, width: bounds.width * min(max(progress, 0), 1), height: bounds.height)
     }
 }
