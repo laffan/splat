@@ -1067,31 +1067,45 @@ void Engine::placePiece(const PieceTex& piece, bool wetPaint)
     dryAll(wetPaint);
     const SplatPieceUniforms& P = piece.P;
     int n = std::min(std::max(P.taps, 1), 4);
+    float margin = 0.5f * splat::length(P.axisX) + 1.5f;
     for (int y = 0; y < H; ++y)
         for (int x = 0; x < W; ++x) {
-            splat::Piece acc{};
-            for (int j = 0; j < n; ++j)
-                for (int i = 0; i < n; ++i) {
-                    float2 o = (f2(float(i), float(j)) + 0.5f) / float(n) - 0.5f;
-                    float2 d = f2(float(x), float(y)) + 0.5f + o - P.center;
-                    float2 q = f2(splat::dot(P.axisX, d), splat::dot(P.axisY, d)) + P.size * 0.5f;
-                    q = splat::pieceRepeat(q, P.size, P.pitch, P.grid);
-                    float2 uv = q / P.size;
-                    acc.base += sampleZero(piece.base, uv);
-                    if (P.image == 0) {
-                        acc.surf += sampleZero(piece.surf, uv);
-                        acc.stain += sampleZero(piece.stain, uv);
-                        acc.lead += sampleZero(piece.lead, uv);
-                        acc.oil += sampleZero(piece.oil, uv);
+            float2 cp = f2(float(x), float(y)) + 0.5f;
+            float2 dc = cp - P.center;
+            float2 qc = f2(splat::dot(P.axisX, dc), splat::dot(P.axisY, dc)) + P.size * 0.5f;
+            splat::PieceCopies copies = splat::pieceCopiesAt(qc, P.size, P.pitch, P.grid, margin);
+            bool read = false;
+            splat::PieceCanvas o{};
+            for (int ky = copies.lo.y; ky <= copies.hi.y; ++ky)
+                for (int kx = copies.lo.x; kx <= copies.hi.x; ++kx) {
+                    float2 shift = f2(float(kx), float(ky)) * P.pitch;
+                    splat::Piece acc{};
+                    for (int j = 0; j < n; ++j)
+                        for (int i = 0; i < n; ++i) {
+                            float2 off = (f2(float(i), float(j)) + 0.5f) / float(n) - 0.5f;
+                            float2 d = cp + off - P.center;
+                            float2 q = f2(splat::dot(P.axisX, d), splat::dot(P.axisY, d)) + P.size * 0.5f - shift;
+                            float2 uv = q / P.size;
+                            acc.base += sampleZero(piece.base, uv);
+                            if (P.image == 0) {
+                                acc.surf += sampleZero(piece.surf, uv);
+                                acc.stain += sampleZero(piece.stain, uv);
+                                acc.lead += sampleZero(piece.lead, uv);
+                                acc.oil += sampleZero(piece.oil, uv);
+                            }
+                        }
+                    float k = 1.0f / float(n * n);
+                    acc.base *= k; acc.surf *= k; acc.stain *= k; acc.lead *= k; acc.oil *= k;
+                    acc = splat::pieceAdjusted(acc, P.hue, P.tint);
+                    if (splat::pieceIsEmpty(acc)) continue;
+                    if (!read) {
+                        o = splat::PieceCanvas{base.read(x, y), surf.read(x, y), stain.read(x, y), lead.read(x, y),
+                                               soluble.read(x, y).x, oil.read(x, y)};
+                        read = true;
                     }
+                    o = splat::piecePlace(o, acc);
                 }
-            float k = 1.0f / float(n * n);
-            acc.base *= k; acc.surf *= k; acc.stain *= k; acc.lead *= k; acc.oil *= k;
-            acc = splat::pieceAdjusted(acc, P.hue, P.tint);
-            if (splat::pieceIsEmpty(acc)) continue;
-            splat::PieceCanvas cv{base.read(x, y), surf.read(x, y), stain.read(x, y), lead.read(x, y),
-                                  soluble.read(x, y).x, oil.read(x, y)};
-            splat::PieceCanvas o = splat::piecePlace(cv, acc);
+            if (!read) continue;
             base.write(o.base, x, y);
             surf.write(o.surf, x, y);
             stain.write(o.stain, x, y);

@@ -1110,7 +1110,8 @@ kernel void k_tear(constant SplatTearUniforms& T                    [[buffer(BUF
 
 // The piece at canvas pixel p: n x n bilinear taps over the pixel when
 // the piece is shrunk (so it does not alias). Zero past its edges.
-static inline splat::Piece samplePiece(float2 cp, constant SplatPieceUniforms& P,
+// `shift`: one of its copies (k * pitch, piece pixels).
+static inline splat::Piece samplePiece(float2 cp, float2 shift, constant SplatPieceUniforms& P,
                                        texture2d<float, access::sample> pBase,
                                        texture2d<float, access::sample> pSurf,
                                        texture2d<float, access::sample> pStain,
@@ -1130,8 +1131,7 @@ static inline splat::Piece samplePiece(float2 cp, constant SplatPieceUniforms& P
         for (int i = 0; i < n; ++i) {
             float2 o = (splat::f2(float(i), float(j)) + 0.5f) / float(n) - 0.5f;
             float2 d = cp + o - P.center;
-            float2 q = splat::f2(dot(P.axisX, d), dot(P.axisY, d)) + P.size * 0.5f;
-            q = splat::pieceRepeat(q, P.size, P.pitch, P.grid);
+            float2 q = splat::f2(dot(P.axisX, d), dot(P.axisY, d)) + P.size * 0.5f - shift;
             float2 uv = q / P.size;
             float left = pTear.sample(e, uv).x;
             acc.base += pBase.sample(s, uv) * left;
@@ -1170,17 +1170,33 @@ kernel void k_placePiece(constant SplatUniforms& U                   [[buffer(BU
 {
     int2 p = tilePixel(tiles[tg.x], tid);
     if (!insideCanvas(p, U)) return;
-    splat::Piece piece = samplePiece(splat::toF2(p) + 0.5f, P, pBase, pSurf, pStain, pLead, pOil, pTear);
-    if (splat::pieceIsEmpty(piece)) return;
+    float2 cp = splat::toF2(p) + 0.5f;
+    float2 d = cp - P.center;
+    float2 q = splat::f2(dot(P.axisX, d), dot(P.axisY, d)) + P.size * 0.5f;
+    // The taps reach half a canvas pixel each way, and bilinear one more.
+    float margin = 0.5f * length(P.axisX) + 1.5f;
+    splat::PieceCopies copies = splat::pieceCopiesAt(q, P.size, P.pitch, P.grid, margin);
     uint2 c = splat::toU2(p);
-    splat::PieceCanvas cv;
-    cv.base = base.read(c);
-    cv.surf = surf.read(c);
-    cv.stain = stain.read(c);
-    cv.lead = lead.read(c);
-    cv.soluble = soluble.read(c).x;
-    cv.oil = oil.read(c);
-    splat::PieceCanvas o = splat::piecePlace(cv, piece);
+    splat::PieceCanvas o;
+    bool read = false;
+    for (int ky = copies.lo.y; ky <= copies.hi.y; ++ky) {
+        for (int kx = copies.lo.x; kx <= copies.hi.x; ++kx) {
+            splat::Piece piece = samplePiece(cp, splat::f2(float(kx), float(ky)) * P.pitch, P,
+                                             pBase, pSurf, pStain, pLead, pOil, pTear);
+            if (splat::pieceIsEmpty(piece)) continue;
+            if (!read) {
+                o.base = base.read(c);
+                o.surf = surf.read(c);
+                o.stain = stain.read(c);
+                o.lead = lead.read(c);
+                o.soluble = soluble.read(c).x;
+                o.oil = oil.read(c);
+                read = true;
+            }
+            o = splat::piecePlace(o, piece);
+        }
+    }
+    if (!read) return;
     base.write(o.base, c);
     surf.write(o.surf, c);
     stain.write(o.stain, c);
@@ -1408,25 +1424,30 @@ fragment float4 f_display(DisplayVertexOut in                     [[stage_in]],
         // will be where it lands on other marks, over what is shown here.
         constexpr sampler s(filter::linear, address::clamp_to_zero);
         float2 d = cp - D.pieceCenter;
-        float2 q = splat::f2(dot(D.pieceAxisX, d), dot(D.pieceAxisY, d)) + D.pieceSize * 0.5f;
-        q = splat::pieceRepeat(q, D.pieceSize, D.piecePitch, D.pieceGrid);
-        if (q.x > -2.0f && q.y > -2.0f && q.x < D.pieceSize.x + 2.0f && q.y < D.pieceSize.y + 2.0f) {
-            float2 uv = q / D.pieceSize;
-            // What tearing has left of it (see samplePiece).
-            constexpr sampler e(filter::linear, address::clamp_to_edge);
-            float left = pTear.sample(e, uv).x;
-            splat::Piece piece;
-            piece.base = pBase.sample(s, uv) * left;
-            piece.surf = pSurf.sample(s, uv) * left;
-            piece.stain = pStain.sample(s, uv) * left;
-            piece.lead = pLead.sample(s, uv) * left;
-            piece.oil = pOil.sample(s, uv) * left;
-            piece = splat::pieceAdjusted(piece, D.pieceHue, D.pieceTint);
-            if (!splat::pieceIsEmpty(piece)) {
-                float4 look = splat::pieceLook(piece);
-                float3 under = splat::srgbToLinear(c.xyz);
-                float3 out = max(look.xyz + under * look.w, float3(0.0f));
-                c = splat::f4(splat::linearToSrgb(out), c.w);
+        float2 q0 = splat::f2(dot(D.pieceAxisX, d), dot(D.pieceAxisY, d)) + D.pieceSize * 0.5f;
+        // Each copy that may be here, in the order they are placed.
+        splat::PieceCopies copies = splat::pieceCopiesAt(q0, D.pieceSize, D.piecePitch, D.pieceGrid, 2.0f);
+        for (int ky = copies.lo.y; ky <= copies.hi.y; ++ky)
+        for (int kx = copies.lo.x; kx <= copies.hi.x; ++kx) {
+            float2 q = q0 - splat::f2(float(kx), float(ky)) * D.piecePitch;
+            if (q.x > -2.0f && q.y > -2.0f && q.x < D.pieceSize.x + 2.0f && q.y < D.pieceSize.y + 2.0f) {
+                float2 uv = q / D.pieceSize;
+                // What tearing has left of it (see samplePiece).
+                constexpr sampler e(filter::linear, address::clamp_to_edge);
+                float left = pTear.sample(e, uv).x;
+                splat::Piece piece;
+                piece.base = pBase.sample(s, uv) * left;
+                piece.surf = pSurf.sample(s, uv) * left;
+                piece.stain = pStain.sample(s, uv) * left;
+                piece.lead = pLead.sample(s, uv) * left;
+                piece.oil = pOil.sample(s, uv) * left;
+                piece = splat::pieceAdjusted(piece, D.pieceHue, D.pieceTint);
+                if (!splat::pieceIsEmpty(piece)) {
+                    float4 look = splat::pieceLook(piece);
+                    float3 under = splat::srgbToLinear(c.xyz);
+                    float3 out = max(look.xyz + under * look.w, float3(0.0f));
+                    c = splat::f4(splat::linearToSrgb(out), c.w);
+                }
             }
         }
     }

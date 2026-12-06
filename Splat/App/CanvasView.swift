@@ -389,6 +389,8 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
     private static let repeatDistance: CGFloat = 30
     /// New copies' spacing, as a share of the piece's width and height.
     private static let usualGap = SIMD2<Float>(0.1, 0.1)
+    /// The widest spacing the sliders give, as a share of the piece.
+    private static let widestGap: Float = 2
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -469,11 +471,18 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         return b
     }
 
+    /// The custom icons' canvas: drawn about 19 points across, as large
+    /// as the symbols beside them (17 point, medium).
+    private static let iconSize = CGSize(width: 24, height: 24)
+
     /// Tear's icon: a sheet whose top edge is torn, its torn corner
     /// curling forward.
     private static func curledTearIcon() -> UIImage {
-        let size = CGSize(width: 22, height: 22)
-        let image = UIGraphicsImageRenderer(size: size).image { _ in
+        // Drawn on a 22-point layout, then enlarged about its middle to
+        // fill the icon canvas.
+        let grow = CGAffineTransform(translationX: 12, y: 12).scaledBy(x: 1.35, y: 1.35)
+            .translatedBy(x: -11, y: -12.2)
+        let image = UIGraphicsImageRenderer(size: iconSize).image { _ in
             UIColor.black.setStroke()
             // The sheet: straight sides and bottom, a jagged top that
             // stops short of the right side, where the corner curls.
@@ -485,7 +494,8 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
             sheet.addLine(to: CGPoint(x: 4, y: 19))
             sheet.addLine(to: CGPoint(x: 18, y: 19))
             sheet.addLine(to: CGPoint(x: 18, y: 11))
-            sheet.lineWidth = 1.7
+            sheet.apply(grow)
+            sheet.lineWidth = 1.8
             sheet.lineJoinStyle = .round
             sheet.lineCapStyle = .round
             sheet.stroke()
@@ -496,7 +506,8 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
                           controlPoint2: CGPoint(x: 15.4, y: 11.6))
             curl.addCurve(to: CGPoint(x: 13.5, y: 6.2), controlPoint1: CGPoint(x: 18.4, y: 8.2),
                           controlPoint2: CGPoint(x: 16.6, y: 5.4))
-            curl.lineWidth = 1.5
+            curl.apply(grow)
+            curl.lineWidth = 1.6
             curl.lineJoinStyle = .round
             curl.stroke()
         }
@@ -505,20 +516,20 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
 
     /// Create Guide's icon: a square grid drawn in dashes.
     private static func dashedGridIcon() -> UIImage {
-        let size = CGSize(width: 22, height: 22)
-        let image = UIGraphicsImageRenderer(size: size).image { _ in
+        let image = UIGraphicsImageRenderer(size: iconSize).image { _ in
             UIColor.black.setStroke()
-            let lo: CGFloat = 3.5, hi: CGFloat = 18.5, step = (hi - lo) / 3
+            let lo: CGFloat = 2.5, hi: CGFloat = 21.5, step = (hi - lo) / 3
             let grid = UIBezierPath()
             for i in 0...3 {
                 let v = lo + step * CGFloat(i)
                 grid.move(to: CGPoint(x: v, y: lo)); grid.addLine(to: CGPoint(x: v, y: hi))
                 grid.move(to: CGPoint(x: lo, y: v)); grid.addLine(to: CGPoint(x: hi, y: v))
             }
-            grid.lineWidth = 1.4
+            grid.lineWidth = 1.6
             grid.lineCapStyle = .butt
             // Two dashes to a cell's side, one centred on each crossing.
-            grid.setLineDash([1.8, 0.7], count: 2, phase: 0.9)
+            let dash = step / 2 * 0.72
+            grid.setLineDash([dash, step / 2 - dash], count: 2, phase: dash / 2)
             grid.stroke()
         }
         return image.withRenderingMode(.alwaysTemplate)
@@ -696,10 +707,12 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
                                                     Self.cell("Strength", tintAmountSlider, tintValue)]),
                                          Self.resetButton("No Tint") { [weak self] in self?.reset(.tint) }])
 
-        // Repeats: the gaps between copies, none to twice the piece.
+        // Repeats: the spacing between copies in canvas pixels, none in the
+        // middle; left overlaps them (to a quarter of the piece apart),
+        // right spreads them (to twice the piece apart).
         for (s, name) in [(acrossSlider, "Spacing across"), (downSlider, "Spacing down")] {
-            s.minimumValue = 0
-            s.maximumValue = 2
+            s.minimumValue = -1
+            s.maximumValue = 1
             s.accessibilityLabel = name
             s.addAction(UIAction { [weak self] _ in self?.styleSlid() }, for: .valueChanged)
         }
@@ -865,7 +878,9 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
             let c = PaperPresets.hueColor(CGFloat(tintHueSlider.value))
             style.tint = SIMD4<Float>(Float(c[0]), Float(c[1]), Float(c[2]), tintAmountSlider.value)
         case .spacing:
-            style.grid?.gap = SIMD2<Float>(acrossSlider.value, downSlider.value)
+            guard let size = r.pieceSizeOnCanvas else { return }
+            style.grid?.gap = SIMD2<Float>(Self.gap(slider: acrossSlider.value, size: size.x),
+                                           Self.gap(slider: downSlider.value, size: size.y))
         default:
             return
         }
@@ -889,6 +904,27 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         refresh()
     }
 
+    /// A spacing slider's value (-1 to 1, none at 0) as a gap: a whole
+    /// number of canvas pixels, as a share of the piece's `size` (canvas
+    /// pixels) that way. Snaps to none near the middle.
+    private static func gap(slider t: Float, size: Float) -> Float {
+        guard size >= 1, abs(t) >= 0.02 else { return 0 }
+        let most = (PieceGrid.minGap * size).rounded(.up)
+        let px = max(((t < 0 ? -PieceGrid.minGap : widestGap) * t * size).rounded(), most)
+        return px / size
+    }
+
+    /// Where a spacing slider stands for `gap`.
+    private static func slider(gap: Float) -> Float {
+        gap < 0 ? max(gap / -PieceGrid.minGap, -1) : min(gap / widestGap, 1)
+    }
+
+    /// A spacing in canvas pixels, as the label shows it.
+    private static func pixels(_ v: Float) -> String {
+        let n = Int(v.rounded())
+        return n < 0 ? "−\(-n) px" : "\(n) px"
+    }
+
     /// The sliders and labels as the piece's colour and repeats stand.
     private func showStyle() {
         guard let style = renderer?.pieceStyle else { return }
@@ -902,11 +938,11 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         } else {
             tintSwatch.backgroundColor = .clear
         }
-        if let g = style.grid {
-            acrossSlider.value = g.gap.x
-            downSlider.value = g.gap.y
-            acrossValue.text = "\(Int((g.gap.x * 100).rounded()))%"
-            downValue.text = "\(Int((g.gap.y * 100).rounded()))%"
+        if let g = style.grid, let size = renderer?.pieceSizeOnCanvas {
+            acrossSlider.value = Self.slider(gap: g.gap.x)
+            downSlider.value = Self.slider(gap: g.gap.y)
+            acrossValue.text = Self.pixels(g.gap.x * size.x)
+            downValue.text = Self.pixels(g.gap.y * size.y)
             copiesLabel.text = "\(g.columns.count) × \(g.rows.count)"
         }
         hueButton.accessibilityValue = style.hue == 0 ? nil : hueValue.text
@@ -1030,6 +1066,8 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
     /// Redraws the frame where the piece now sits.
     func refresh() {
         corners = renderer?.pieceCorners(scale: viewScale) ?? []
+        // The spacing in pixels follows the piece as it is scaled.
+        if panelKind == .spacing { showStyle() }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }

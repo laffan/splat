@@ -1230,6 +1230,13 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// The floating piece's colour change and repeats (nil when none floats).
     var pieceStyle: PieceStyle? { piece?.style }
 
+    /// The floating piece's width and height in canvas pixels, as it is
+    /// scaled now (nil when none floats).
+    var pieceSizeOnCanvas: SIMD2<Float>? {
+        guard let p = piece, p.ready else { return nil }
+        return p.size * p.pose.scale
+    }
+
     /// Recolours or repeats the floating piece (see PieceStyle); shown at
     /// once, applied when it is placed. Not for the guide being moved.
     func setPieceStyle(_ style: PieceStyle) {
@@ -1241,7 +1248,8 @@ final class Renderer: NSObject, MTKViewDelegate {
             s.tint = PieceStyle().tint
         }
         if var g = s.grid {
-            g.gap = g.gap.clamped(lowerBound: SIMD2<Float>(0, 0), upperBound: SIMD2<Float>(4, 4))
+            g.gap = g.gap.clamped(lowerBound: SIMD2<Float>(repeating: PieceGrid.minGap),
+                                  upperBound: SIMD2<Float>(4, 4))
             if !g.gap.x.isFinite || !g.gap.y.isFinite { g.gap = SIMD2<Float>(0.1, 0.1) }
             g.columns = min(g.columns.lowerBound, 0)...max(g.columns.upperBound, 0)
             g.rows = min(g.rows.lowerBound, 0)...max(g.rows.upperBound, 0)

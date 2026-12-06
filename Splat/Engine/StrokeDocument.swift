@@ -118,7 +118,8 @@ public struct PieceStyle: Equatable {
 /// A grid of copies of a piece, on the piece's own axes (turned with it):
 /// columns `columns` (0 is the piece itself; negative ones to its left)
 /// and rows `rows` (negative ones above it), `gap` apart as fractions of
-/// the piece's width and height.
+/// the piece's width and height. A negative gap overlaps the copies, each
+/// laid over the one before it, row by row (down to `minGap`).
 public struct PieceGrid: Equatable {
     public var columns: ClosedRange<Int>
     public var rows: ClosedRange<Int>
@@ -131,6 +132,8 @@ public struct PieceGrid: Equatable {
     }
 
     public var count: Int { columns.count * rows.count }
+    /// The most the copies overlap: a quarter of the piece apart.
+    public static let minGap: Float = -0.75
     /// The most copies a grid holds (the piece among them).
     public static let maxCopies = 400
 }
@@ -562,7 +565,8 @@ extension StrokeDocument {
     // 8: recoloured and repeated pieces (events 10 and 11: an image or a
     // lift with its tears and its style; see write(_ style:)).
     // 9: wet paint kept wet by the scissors and placed images (events 12
-    // and 13: as 10 and 11; events 5 to 11 dried everything first).
+    // and 13: as 10 and 11; events 5 to 11 dried everything first), and
+    // copies that overlap (a negative gap).
     // A document with no tears is still written as version 5, so the
     // versions before tearing still open it.
     private static let fileVersion: UInt32 = 9
@@ -589,7 +593,15 @@ extension StrokeDocument {
             default: return false
             }
         }
-        w.u32(Self.magic); w.u32(wet ? Self.fileVersion : styled ? 8 : torn ? 7 : 5)
+        let overlapping = events.contains { e in
+            switch e {
+            case .image(_, let at, _, _), .lift(_, let at, _, _, _):
+                guard let g = at.style.grid else { return false }
+                return g.gap.x < 0 || g.gap.y < 0
+            default: return false
+            }
+        }
+        w.u32(Self.magic); w.u32(wet || overlapping ? Self.fileVersion : styled ? 8 : torn ? 7 : 5)
         withUnsafeBytes(of: id.uuid) { w.data.append(contentsOf: $0) }
         w.f64(modified.timeIntervalSince1970)
         w.string(name)
@@ -794,7 +806,7 @@ extension StrokeDocument {
             let gap = SIMD2<Float>(try r.f32(), try r.f32())
             guard c0 <= 0, c1 >= 0, r0 <= 0, r1 >= 0, c1 - c0 < PieceGrid.maxCopies, r1 - r0 < PieceGrid.maxCopies,
                   (c1 - c0 + 1) * (r1 - r0 + 1) <= PieceGrid.maxCopies,
-                  gap.x.isFinite, gap.y.isFinite, gap.x >= 0, gap.y >= 0 else { throw FileError.damaged }
+                  gap.x.isFinite, gap.y.isFinite, gap.x >= PieceGrid.minGap, gap.y >= PieceGrid.minGap else { throw FileError.damaged }
             style.grid = PieceGrid(columns: c0...c1, rows: r0...r1, gap: gap)
         }
         return style

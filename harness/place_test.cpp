@@ -400,6 +400,36 @@ void colourAndRepeat(const std::string& dir)
     check(std::abs(c00 - c21) < 3 && c00 > 20, "each copy in the grid looks the same");
     double bareGrid = darkness(grid, h.W, 40, 20, 40, 40);
     check(std::abs(c00b - bareGrid) < 1.0, "between the copies, bare paper (the spacing)");
+
+    // Overlapping: two copies 0.6 of the piece apart. The later copy lies
+    // over the earlier, just as placing the piece twice in turn would.
+    auto overlapped = [&](bool asGrid, std::vector<uint8_t>& out) {
+        Engine e;
+        e.init(320, 140, SPLAT_SURFACE_FLAT, 264.0f / 25.4f);
+        drawMarks(e);
+        Engine::PieceTex p;
+        e.liftPiece(mask, 2, 5, p);
+        float2 pitch = p.P.size * 0.6f;
+        if (asGrid) {
+            p.P.pitch = pitch;
+            p.P.grid = int4{0, 0, 1, 0};
+            Engine::pieceMapping(p, splat::f2(200, 70), 1, 0);
+            e.placePiece(p);
+        } else {
+            Engine::pieceMapping(p, splat::f2(200, 70), 1, 0);
+            e.placePiece(p);
+            Engine::pieceMapping(p, splat::f2(200 + pitch.x, 70), 1, 0);
+            e.placePiece(p);
+        }
+        e.composite(out);
+        if (asGrid) save(e, dir, "transform_overlap");
+    };
+    std::vector<uint8_t> asGrid, inTurn;
+    overlapped(true, asGrid);
+    overlapped(false, inTurn);
+    Diff ov = diff(asGrid, 320, 0, 0, inTurn, 320, 0, 0, 320, 140);
+    std::printf("overlapping copies against placing twice: mean %.3f, worst %.0f levels\n", ov.mean, ov.worst);
+    check(ov.mean < 0.05 && ov.worst <= 2, "overlapping copies lie one over the other, in order");
 }
 
 

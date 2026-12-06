@@ -2499,18 +2499,33 @@ SPL_INLINE PieceCanvas piecePlace(PieceCanvas c, Piece p)
 // A floating piece's colour and repeats (the transform tools)
 // ---------------------------------------------------------------------------
 
-// Piece pixel q (0...size) in a grid of copies laid `pitch` piece pixels
-// apart, columns grid.x...grid.z and rows grid.y...grid.w (copy 0, 0 is
-// the piece itself): the same point in the nearest copy's own pixels.
-// The copies never overlap (pitch >= size), so the nearest copy is the
-// only one there. Off when the grid is the piece alone.
-SPL_INLINE float2 pieceRepeat(float2 q, float2 size, float2 pitch, int4 grid)
+// A grid of copies laid `pitch` piece pixels apart, columns
+// grid.x...grid.z and rows grid.y...grid.w (copy 0, 0 is the piece
+// itself; copy k's pixel q - k * pitch is at the piece's pixel q). The
+// copies may overlap (pitch < size, down to a quarter of it): each is
+// placed in turn, row by row, later ones over earlier ones.
+struct PieceCopies {
+    int2 lo;    // first column and row
+    int2 hi;    // last (inclusive; below lo: none)
+};
+
+// The copies that may hold piece point q, `margin` piece pixels taken
+// in each way (for sampling between pixels). Just copy 0, 0 when the
+// grid is the piece alone.
+SPL_INLINE PieceCopies pieceCopiesAt(float2 q, float2 size, float2 pitch, int4 grid, float margin)
 {
-    if (grid.x >= grid.z && grid.y >= grid.w) return q;
-    float2 c = q - size * 0.5f;
-    float kx = clamp(floor(c.x / max(pitch.x, 1e-3f) + 0.5f), float(grid.x), float(grid.z));
-    float ky = clamp(floor(c.y / max(pitch.y, 1e-3f) + 0.5f), float(grid.y), float(grid.w));
-    return q - f2(kx * pitch.x, ky * pitch.y);
+    PieceCopies c;
+    if (grid.x >= grid.z && grid.y >= grid.w) {
+        c.lo = i2(0, 0);
+        c.hi = i2(0, 0);
+        return c;
+    }
+    float px = max(pitch.x, 1e-3f), py = max(pitch.y, 1e-3f);
+    c.lo = i2(max(grid.x, int(ceil((q.x - size.x - margin) / px))),
+              max(grid.y, int(ceil((q.y - size.y - margin) / py))));
+    c.hi = i2(min(grid.z, int(floor((q.x + margin) / px))),
+              min(grid.w, int(floor((q.y + margin) / py))));
+    return c;
 }
 
 // An sRGB colour turned round the colour wheel by `turns` (YIQ, so its

@@ -297,7 +297,7 @@ typedef struct {
     // colour turned by `hue` (turns) and tinted (rgb sRGB, a = how far),
     // see splat::pieceAdjusted; and repeated in a grid of copies `pitch`
     // piece pixels apart, columns grid.x...grid.z and rows grid.y...grid.w
-    // (see splat::pieceRepeat; all zero: the piece alone).
+    // (see splat::pieceCopiesAt; all zero: the piece alone).
     simd_float4 tint;
     simd_float2 pitch;
     float hue;
