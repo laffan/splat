@@ -2,6 +2,8 @@
 #
 #   make check     strict syntax/type check of Kernels.metal against a mock
 #                  metal_stdlib (catches C++-level mistakes, not Metal-only rules)
+#   make psd       PSD reader and writer: round trip, damaged files, and a
+#                  cross-check with ImageMagick when it is installed
 #   make run       build everything, render all scenarios on all surfaces
 #                  into build/out/*.png
 #
@@ -16,7 +18,7 @@ BUILD    := build
 SCENARIOS := ink wash pencil oil mixed interact blend
 SURFACES  := 0 1 2
 
-.PHONY: all check test run clean
+.PHONY: all check test run clean psd
 
 all: $(BUILD)/run $(BUILD)/strokegen
 
@@ -54,7 +56,22 @@ STROKE_TEST_SRC := ../Splat/Engine/StrokeEngine.swift ../Splat/Engine/CanvasTile
 $(BUILD)/stroke_test: stroke_test/main.swift $(STROKE_TEST_SRC) | $(BUILD)
 	$(SWIFTC) -O $(STROKE_TEST_SRC) stroke_test/main.swift -o $@
 
-test: $(BUILD)/media_test $(BUILD)/erase_test $(BUILD)/place_test $(BUILD)/stroke_test
+PSD_SRC := ../Splat/Engine/PSDCodec.c ../Splat/Engine/PSDCodec.h
+
+# The PSD reader and writer, with the address and undefined-behaviour
+# sanitizers where the compiler has them (gcc does here; clang's runtime
+# may be missing).
+$(BUILD)/psd_test: psd_test/main.c $(PSD_SRC) | $(BUILD)
+	gcc -std=gnu11 -O1 -g -fsanitize=address,undefined -Wall -Wextra -Wno-unused-parameter \
+	    -I../Splat/Engine ../Splat/Engine/PSDCodec.c psd_test/main.c -lz -lm -o $@ 2>/dev/null || \
+	clang -std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-parameter \
+	    -I../Splat/Engine ../Splat/Engine/PSDCodec.c psd_test/main.c -lz -lm -o $@
+
+psd: $(BUILD)/psd_test
+	$(BUILD)/psd_test
+	psd_test/crosscheck.sh $(BUILD)/psd_test
+
+test: $(BUILD)/media_test $(BUILD)/erase_test $(BUILD)/place_test $(BUILD)/stroke_test psd
 	$(BUILD)/stroke_test
 	OMP_NUM_THREADS=1 $(BUILD)/media_test
 	$(BUILD)/erase_test

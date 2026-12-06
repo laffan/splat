@@ -101,6 +101,11 @@
 #define TEX_PIECE_IMAGE 27  // k_pieceFromImage: the image, sRGB, premultiplied alpha
 #define TEX_PIECE_TEAR  28  // k_placePiece, k_tear: r = how much of the piece is left after tearing (1: all)
 #define TEX_PIECE_OIL   29  // wet paint, still workable: rgb = colour x volume, a = volume
+// k_composite in a layered scrap (SPLAT_COMPOSITE_LAYERS): the other layers,
+// flattened, sRGB with premultiplied alpha. They share their slots with
+// two piece textures, which k_composite never binds.
+#define TEX_LAYERS_UNDER 22
+#define TEX_LAYERS_OVER  23
 
 #define BUF_UNIFORMS    0
 #define BUF_DABS        1
@@ -126,6 +131,14 @@
 #define SPLAT_COMPOSITE_VIEW   0   // on the current paper
 #define SPLAT_COMPOSITE_CLEAR  1   // on flat white, alpha = paint covering the paper (export)
 #define SPLAT_COMPOSITE_PAPER  2   // the current paper alone, as if every layer were empty (move preview)
+// Or'ed with VIEW or PAPER for a layered scrap (one opened from a PSD): the
+// open layer's marks as CLEAR makes them, laid as a transparent export
+// lays them (ImageExport.whiteToAlpha) at SplatUniforms.layerOpacity,
+// between the paper's colour with the layers under it (TEX_LAYERS_UNDER)
+// and the layers over it (TEX_LAYERS_OVER). With PAPER: the paper and the
+// layers under the open one only (the move preview's still part).
+#define SPLAT_COMPOSITE_LAYERS 4
+#define SPLAT_COMPOSITE_MODE(flags) ((flags) & 3)
 
 #define SPLAT_KERNEL_FLAG_FULL 1
 
@@ -220,7 +233,8 @@ typedef struct {
     int   coarseW;          // coarse ink grid size
     int   coarseH;
     simd_float2 paperOrigin; // canvas pixel offset of this canvas on the sheet
-    simd_float2 pad2;
+    float layerOpacity;     // k_composite with SPLAT_COMPOSITE_LAYERS: the open layer's opacity
+    float pad2;
 } SplatUniforms;            // 288 bytes
 
 // ---------------------------------------------------------------------------
@@ -249,7 +263,8 @@ typedef struct {
     // when wellRadius is 0.
     simd_float4 well;
     float wellRadius;
-    float wellPad0;
+    float layers;            // 1: a layered scrap; while moving, texture 12 (the layers over
+                             // the open one, premultiplied) is laid over the dragged marks
     // The page turned on screen (cos, sin of the clockwise turn) about
     // turnPivot (drawable pixels): a drawable point is turned back by it
     // before anything else. Off when turn is (0, 0).

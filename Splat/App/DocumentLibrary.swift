@@ -14,6 +14,10 @@
 // pages in order), and two more once its cover is decorated:
 //   <id>.cover.png   the paint on the cover alone (transparent PNG)
 //   <id>.cover       its strokes, so Decorate can carry on with them.
+// A layered scrap (made from a Photoshop file, see LayeredScrap.swift) is
+// an empty drawing the desk shows, <id>.layers (JSON: its rows of layers
+// and folders), and a drawing for each layer, hidden from the desk like a
+// notebook's pages, each with its picture, <layer id>.layer.png.
 // A drawing in no notebook is a scrap, so drawings saved
 // before notebooks existed are scraps. order.json keeps the order the
 // desk was put in by hand (ids, front first); anything new comes first.
@@ -90,6 +94,8 @@ final class DocumentLibrary {
     }
 
     private(set) var notebooks: [Notebook] = []
+    /// Layered scraps' layers (see LayeredScrap.swift).
+    private(set) var stacks: [LayerStack] = []
     /// Notebooks and scraps, in the desk's order (see Item).
     private(set) var items: [Item] = []
     /// The order the desk was put in by hand, front first.
@@ -136,11 +142,17 @@ final class DocumentLibrary {
             n.pages = n.pages.filter { present.contains($0) }
             return n
         }
+        stacks = files.filter { $0.pathExtension == "layers" }.compactMap { f in
+            guard let data = try? Data(contentsOf: f), let s = try? decoder.decode(LayerStack.self, from: data),
+                  present.contains(s.id) else { return nil }
+            return s
+        }
         rebuildItems()
     }
 
     private func rebuildItems() {
-        let paged = Set(notebooks.flatMap(\.pages))
+        // A notebook's pages and a layered scrap's layers are not on the desk.
+        let paged = Set(notebooks.flatMap(\.pages) + stacks.flatMap(\.layerIDs))
         items = notebooks.map { Item.notebook($0) } + entries.filter { !paged.contains($0.id) }.map { Item.scrap($0) }
         let rank = Dictionary(order.enumerated().map { ($1, $0) }, uniquingKeysWith: { a, _ in a })
         items.sort { a, b in
@@ -214,6 +226,199 @@ final class DocumentLibrary {
         delete(page)
     }
 
+    // MARK: Layered scraps
+
+    func stack(_ id: UUID) -> LayerStack? { stacks.first { $0.id == id } }
+
+    /// The layered scrap a drawing is a layer of (nil for any other drawing).
+    func stack(ofLayer id: UUID) -> LayerStack? { stacks.first { $0.layerIDs.contains(id) } }
+
+    /// Keeps a layered scrap's rows (main thread; written in the background).
+    func writeStack(_ s: LayerStack) {
+        if let i = stacks.firstIndex(where: { $0.id == s.id }) { stacks[i] = s } else { stacks.append(s) }
+        rebuildItems()
+        let target = url(s.id, "layers")
+        queue.async {
+            if let data = try? JSONEncoder().encode(s) { try? data.write(to: target, options: .atomic) }
+        }
+    }
+
+    private func layerPictureURL(_ id: UUID) -> URL { url(id, "layer.png") }
+
+    /// A layer's picture: its marks alone, as a transparent export (nil
+    /// when it has none yet: an empty layer). Reads the file.
+    func layerPicture(_ id: UUID) -> CGImage? {
+        LayerPictures.read(layerPictureURL(id))
+    }
+
+    /// Keeps a layer's picture (a PNG of its transparent export) as of the
+    /// drawing's version `of` (its modified date). `done` runs on the main
+    /// queue once it is written.
+    func saveLayerPicture(_ id: UUID, png: Data, of version: Date, then done: (() -> Void)? = nil) {
+        guard var s = stack(ofLayer: id) else { return }
+        s.pictureOf[id] = version
+        writeStack(s)
+        let target = layerPictureURL(id)
+        queue.async {
+            try? png.write(to: target, options: .atomic)
+            if let done = done { DispatchQueue.main.async(execute: done) }
+        }
+    }
+
+    /// Whether a layer's picture is older than its drawing.
+    func layerPictureIsStale(_ id: UUID) -> Bool {
+        guard let s = stack(ofLayer: id), let e = entry(id) else { return false }
+        guard let at = s.pictureOf[id] else { return true }
+        return e.modified > at
+    }
+
+    /// Saves a thumbnail already encoded as JPEG.
+    func saveThumbnail(_ id: UUID, jpeg: Data, then done: (() -> Void)? = nil) {
+        let target = url(id, "jpg")
+        queue.async {
+            try? jpeg.write(to: target, options: .atomic)
+            if let done = done { DispatchQueue.main.async(execute: done) }
+        }
+    }
+
+    /// A new, empty layer of a layered scrap, its drawing saved: `doc`
+    /// (made by the renderer, of the scrap's size) goes in `slot`.
+    func addLayer(_ doc: StrokeDocument, to stackID: UUID, at slot: LayerSlot) {
+        guard var s = stack(stackID) else { return }
+        s.insert(LayerNode(id: doc.id, name: doc.name, isFolder: false), at: slot)
+        s.current = doc.id
+        s.modified = Date()
+        save(doc)
+        writeStack(s)
+    }
+
+    /// Takes a row out of a layered scrap: a layer's drawing and picture,
+    /// or a folder with all it holds. The scrap keeps at least one layer
+    /// (the caller checks).
+    func deleteRow(_ id: UUID, of stackID: UUID) {
+        guard var s = stack(stackID), let n = s.remove(id) else { return }
+        var gone: [UUID] = []
+        func walk(_ r: LayerNode) {
+            if r.isFolder { r.children.forEach(walk) } else { gone.append(r.id) }
+        }
+        walk(n)
+        for g in gone { s.pictureOf[g] = nil }
+        if let c = s.current, gone.contains(c) { s.current = nil }
+        s.modified = Date()
+        writeStack(s)
+        for g in gone { deleteLayerFiles(g) }
+    }
+
+    private func deleteLayerFiles(_ id: UUID) {
+        delete(id)
+        let picture = layerPictureURL(id)
+        queue.async { try? FileManager.default.removeItem(at: picture) }
+    }
+
+    /// Renames a row; a layer's drawing takes the name too.
+    func renameRow(_ id: UUID, of stackID: UUID, to name: String) {
+        guard var s = stack(stackID) else { return }
+        s.update(id) { $0.name = name }
+        writeStack(s)
+        if entry(id) != nil { rename(id, to: name) }
+    }
+
+    /// Makes a layered scrap of a Photoshop file's picture, `name`, at
+    /// `scale` canvas pixels per picture pixel on paper `surface`: each
+    /// layer a drawing of the layer's pixels placed as an image (so its
+    /// marks can be painted over and moved like a pasted picture's), with
+    /// its picture as it came. Main thread; the pictures are made and
+    /// written in the background. `progress` (0...1) and `completion` (the
+    /// scrap's id, nil if it could not be made) run on the main queue.
+    func importPicture(_ picture: PSDPicture, name: String, scale: Float, surface: Int,
+                       progress: @escaping (Double) -> Void, completion: @escaping (UUID?) -> Void) {
+        let width = picture.width, height = picture.height
+        let size = SIMD2<Float>(Float(width), Float(height))
+        let folder = self.folder
+        // How many layers, for the progress.
+        func count(_ rows: [PSDPicture.Row]) -> Int {
+            rows.reduce(0) { $0 + ($1.folder.map { count($0.rows) } ?? 1) }
+        }
+        let total = max(count(picture.rows), 1)
+        DispatchQueue.global(qos: .userInitiated).async {
+            var docs: [StrokeDocument] = []
+            var done = 0
+            // Each layer: its picture written, its drawing made (not saved).
+            func make(_ rows: [PSDPicture.Row]) -> [LayerNode] {
+                rows.map { row in
+                    if let f = row.folder {
+                        return LayerNode(id: UUID(), name: row.name, isFolder: true, hidden: row.hidden,
+                                         opacity: row.opacity, expanded: f.expanded, children: make(f.rows))
+                    }
+                    let doc = StrokeDocument(name: row.name.isEmpty ? "Layer" : row.name, size: size, scale: scale,
+                                             surface: surface)
+                    if let px = row.pixels {
+                        autoreleasepool {
+                            if let whole = PSDFile.canvasPicture(px, width: width, height: height),
+                               let png = LayerPictures.png(whole) {
+                                try? png.write(to: folder.appendingPathComponent("\(doc.id.uuidString).layer.png"),
+                                               options: .atomic)
+                            }
+                            if let crop = PSDFile.croppedPicture(px, width: width, height: height),
+                               let png = LayerPictures.png(crop.0) {
+                                let (part, x, y) = crop
+                                let placed = PlacedImage(data: [UInt8](png), width: part.width, height: part.height)
+                                let center = SIMD2<Float>(Float(x) + Float(part.width) / 2,
+                                                          Float(y) + Float(part.height) / 2)
+                                doc.recordImage(placed, at: Placement(center: center, scale: 1, rotation: 0), time: 0)
+                            }
+                        }
+                    }
+                    docs.append(doc)
+                    done += 1
+                    let share = Double(done) / Double(total)
+                    DispatchQueue.main.async { progress(share * 0.9) }
+                    return LayerNode(id: doc.id, name: doc.name, isFolder: false, hidden: row.hidden,
+                                     opacity: row.opacity)
+                }
+            }
+            let rows = make(picture.rows)
+            // The desk's thumbnail: every layer shown, flattened on white.
+            var shown: [(image: CGImage, opacity: Float)] = []
+            var probe = LayerStack(id: UUID(), width: width, height: height, rows: rows, current: nil,
+                                   modified: Date())
+            for l in probe.paintOrder where l.shown {
+                if let image = LayerPictures.read(folder.appendingPathComponent("\(l.id.uuidString).layer.png")) {
+                    shown.append((image, l.opacity))
+                }
+            }
+            let k = min(1, 512 / Double(max(width, height)))
+            let tw = max(1, Int(Double(width) * k)), th = max(1, Int(Double(height) * k))
+            let thumb = LayerPictures.image(premultiplied: LayerPictures.flatten(shown, width: tw, height: th),
+                                            width: tw, height: th).flatMap { LayerPictures.jpeg($0, maxSide: 512) }
+            DispatchQueue.main.async {
+                guard !docs.isEmpty else { completion(nil); return }
+                let scrap = StrokeDocument(name: name, size: size, scale: scale, surface: surface)
+                probe = LayerStack(id: scrap.id, width: width, height: height, rows: rows, current: nil,
+                                   modified: Date())
+                for d in docs {
+                    self.save(d)
+                    probe.pictureOf[d.id] = d.modified
+                }
+                // The top layer that holds anything opens first.
+                let filled = probe.layerIDs.first { id in docs.first { $0.id == id }?.isEmpty == false }
+                probe.current = filled ?? probe.layerIDs.first
+                self.writeStack(probe)
+                self.save(scrap)
+                if let thumb = thumb { self.saveThumbnail(scrap.id, jpeg: thumb) }
+                progress(1)
+                completion(scrap.id)
+            }
+        }
+    }
+
+    /// Remembers the layer a layered scrap was last open at.
+    func setCurrentLayer(_ id: UUID) {
+        guard var s = stack(ofLayer: id), s.current != id else { return }
+        s.current = id
+        writeStack(s)
+    }
+
     /// Deletes a notebook and all its pages.
     func deleteNotebook(_ id: UUID) {
         guard let n = notebook(id) else { return }
@@ -273,7 +478,12 @@ final class DocumentLibrary {
             return ["notebook", "cover.png", "cover"].reduce(0) { $0 + size(url(id, $1)) }
                 + n.pages.reduce(0) { $0 + bytesOnDisk($1) }
         }
-        return ["splat", "json", "jpg", "canvas"].reduce(0) { $0 + size(url(id, $1)) }
+        let own = ["splat", "json", "jpg", "canvas"].reduce(0) { $0 + size(url(id, $1)) }
+        if let s = stack(id) {
+            return own + size(url(id, "layers"))
+                + s.layerIDs.reduce(0) { $0 + bytesOnDisk($1) + size(layerPictureURL($1)) }
+        }
+        return own
     }
 
     /// When a drawing's files were last written (its strokes), or nil.
@@ -302,6 +512,21 @@ final class DocumentLibrary {
         if var n = notebook(ofPage: doc.id), doc.modified > n.modified {
             n.modified = doc.modified
             writeNotebook(n)
+        } else if var s = stack(ofLayer: doc.id) {
+            // A layer's change is its scrap's.
+            if doc.modified > s.modified {
+                s.modified = doc.modified
+                writeStack(s)
+            }
+            if let i = entries.firstIndex(where: { $0.id == s.id }), doc.modified > entries[i].modified {
+                entries[i].modified = doc.modified
+                let scrap = entries[i], target = url(s.id, "json")
+                entries.sort { $0.modified > $1.modified }
+                rebuildItems()
+                queue.async {
+                    if let info = try? JSONEncoder().encode(scrap) { try? info.write(to: target, options: .atomic) }
+                }
+            }
         } else {
             rebuildItems()
         }
@@ -441,6 +666,12 @@ final class DocumentLibrary {
     }
 
     func delete(_ id: UUID) {
+        if let s = stack(id) {
+            stacks.removeAll { $0.id == id }
+            let file = url(id, "layers")
+            queue.async { try? FileManager.default.removeItem(at: file) }
+            for l in s.layerIDs { deleteLayerFiles(l) }
+        }
         entries.removeAll { $0.id == id }
         rebuildItems()
         let urls = ["splat", "json", "jpg"].map { url(id, $0) }

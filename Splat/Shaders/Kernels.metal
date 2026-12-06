@@ -1208,10 +1208,19 @@ kernel void k_placePiece(constant SplatUniforms& U                   [[buffer(BU
 // ---------------------------------------------------------------------------
 // Composite + lighting into the display texture, over a tile list.
 // ---------------------------------------------------------------------------
+// k_composite: the marks alone, on flat white, alpha = how much they hide
+// the paper (a transparent export, or a layered scrap's open layer).
+static inline bool marksAlone(constant SplatUniforms& U)
+{
+    int mode = SPLAT_COMPOSITE_MODE(U.flags);
+    return mode == SPLAT_COMPOSITE_CLEAR || ((U.flags & SPLAT_COMPOSITE_LAYERS) != 0 && mode == SPLAT_COMPOSITE_VIEW);
+}
+
 static inline float2 heights(float4 pa, float4 sf, float4 ol, float4 wet, constant SplatUniforms& U)
 {
-    // A transparent export has no paper grain to light.
-    if (U.flags == SPLAT_COMPOSITE_CLEAR) pa.x = 0.5f;
+    // A transparent export has no paper grain to light (nor a layer of a
+    // layered scrap, which is shown as its export).
+    if (marksAlone(U)) pa.x = 0.5f;
     return splat::f2(splat::heightAt(pa, sf, ol, U.surface),
                      splat::waterSurfaceAt(pa, sf, ol, wet, U.surface));
 }
@@ -1223,7 +1232,9 @@ static inline float2 gatherHeights(int2 q, constant SplatUniforms& U,
                                    texture2d<float, access::read> ink)
 {
     uint2 c = splat::toU2(clampToCanvas(q, U));
-    if (U.flags == SPLAT_COMPOSITE_PAPER) return heights(paper.read(c), float4(0.0f), float4(0.0f), float4(0.0f), U);
+    if (SPLAT_COMPOSITE_MODE(U.flags) == SPLAT_COMPOSITE_PAPER) {
+        return heights(paper.read(c), float4(0.0f), float4(0.0f), float4(0.0f), U);
+    }
     return heights(paper.read(c), surf.read(c), oil.read(c), ink.read(c), U);
 }
 
@@ -1239,6 +1250,8 @@ kernel void k_composite(constant SplatUniforms& U               [[buffer(BUF_UNI
                         texture2d<float, access::read> stain     [[texture(TEX_STAIN)]],
                         texture2d<float, access::read> lead      [[texture(TEX_LEAD)]],
                         texture2d<float, access::write> display  [[texture(TEX_DISPLAY)]],
+                        texture2d<float, access::read> layersUnder [[texture(TEX_LAYERS_UNDER)]],
+                        texture2d<float, access::read> layersOver  [[texture(TEX_LAYERS_OVER)]],
                         uint2 tg  [[threadgroup_position_in_grid]],
                         uint2 tid [[thread_position_in_threadgroup]])
 {
@@ -1248,7 +1261,8 @@ kernel void k_composite(constant SplatUniforms& U               [[buffer(BUF_UNI
     uint2 c = splat::toU2(clampToCanvas(p, U));
 
     // The paper alone (move preview): every layer reads as just cleared.
-    bool paperOnly = U.flags == SPLAT_COMPOSITE_PAPER;
+    bool paperOnly = SPLAT_COMPOSITE_MODE(U.flags) == SPLAT_COMPOSITE_PAPER;
+    bool layered = (U.flags & SPLAT_COMPOSITE_LAYERS) != 0;
     float4 pa = paper.read(c);
     float4 sf = paperOnly ? float4(0.0f) : surf.read(c);
     float4 ol = paperOnly ? float4(0.0f) : oil.read(c);
@@ -1267,7 +1281,7 @@ kernel void k_composite(constant SplatUniforms& U               [[buffer(BUF_UNI
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (!insideCanvas(p, U)) return;
 
-    bool clear = U.flags == SPLAT_COMPOSITE_CLEAR;
+    bool clear = marksAlone(U);
     splat::CompositeIn ci;
     ci.base = paperOnly ? float4(1.0f) : base.read(c);
     ci.paper = clear ? float3(1.0f) : splat::paperAlbedo(U.surfaceKind, pa.z, pa.w);
@@ -1292,10 +1306,30 @@ kernel void k_composite(constant SplatUniforms& U               [[buffer(BUF_UNI
 
     float4 lit = splat::composite(ci, U.surface, U.light.xyz);
     float3 srgb = splat::linearToSrgb(lit.xyz);
+    uint h = splat::hash2i(p.x, p.y, 7u);
+    float noise = (splat::h01(h) + splat::h01(splat::hashU(h)) - 1.0f) / 255.0f;
+    if (layered) {
+        // A layered scrap: the paper's colour (no grain: the layers are
+        // pictures, not paint on it), the layers under the open one, the
+        // open one as its transparent export lays it, the layers over it.
+        // All premultiplied, in sRGB, as a PSD's layers combine.
+        float3 col = splat::linearToSrgb(splat::paperAlbedo(U.surfaceKind, pa.z, pa.w));
+        float4 under = layersUnder.read(c);
+        col = col * (1.0f - under.w) + under.xyz;
+        if (!paperOnly) {
+            float3 m = saturate(srgb);
+            float a = max(saturate(lit.w), 1.0f - min(m.x, min(m.y, m.z)));
+            float k = saturate(U.layerOpacity);
+            col = max(m - float3(1.0f - a), float3(0.0f)) * k + (1.0f - a * k) * col;
+            float4 over = layersOver.read(c);
+            col = over.xyz + (1.0f - over.w) * col;
+        }
+        display.write(splat::f4(clamp(col + float3(noise), float3(0.0f), float3(1.0f)), 1.0f), c);
+        return;
+    }
     // Triangular dither so smooth washes do not band in 8 bits (not for a
     // transparent export, where untouched paper must stay exactly white).
-    uint h = splat::hash2i(p.x, p.y, 7u);
-    float dither = clear ? 0.0f : (splat::h01(h) + splat::h01(splat::hashU(h)) - 1.0f) / 255.0f;
+    float dither = clear ? 0.0f : noise;
     // Alpha: opaque on screen; for an export, how much the paper is hidden.
     display.write(splat::f4(clamp(srgb + float3(dither), float3(0.0f), float3(1.0f)), clear ? lit.w : 1.0f), c);
 }
@@ -1345,7 +1379,8 @@ fragment float4 f_display(DisplayVertexOut in                     [[stage_in]],
                           texture2d<float, access::sample> pTear  [[texture(8)]],
                           texture2d<float, access::sample> gBase  [[texture(9)]],
                           texture2d<float, access::sample> gTear  [[texture(10)]],
-                          texture2d<float, access::sample> pOil   [[texture(11)]])
+                          texture2d<float, access::sample> pOil   [[texture(11)]],
+                          texture2d<float, access::sample> over   [[texture(12)]])
 {
     const float4 gutter = splat::f4(0.17f, 0.17f, 0.18f, 1.0f);
     // The page may be turned on screen: everything below works on the
@@ -1392,7 +1427,19 @@ fragment float4 f_display(DisplayVertexOut in                     [[stage_in]],
         float2 q = cp - D.shift;
         if (q.x >= 0.0f && q.y >= 0.0f && q.x < D.canvasSize.x && q.y < D.canvasSize.y) {
             float4 m = displayTap(marks, q, D.canvasSize, footprint, n);
-            c = splat::f4(splat::lerp(c.xyz * m.xyz, m.xyz, saturate(m.w)), 1.0f);
+            if (D.layers > 0.5f) {
+                // A layered scrap: the open layer slides as k_composite
+                // lays it (over the paper and the layers under it, which
+                // stay put), the layers over it stay on top below.
+                float a = max(saturate(m.w), 1.0f - min(m.x, min(m.y, m.z)));
+                c = splat::f4(max(m.xyz - float3(1.0f - a), float3(0.0f)) + (1.0f - a) * c.xyz, 1.0f);
+            } else {
+                c = splat::f4(splat::lerp(c.xyz * m.xyz, m.xyz, saturate(m.w)), 1.0f);
+            }
+        }
+        if (D.layers > 0.5f) {
+            float4 o = displayTap(over, cp, D.canvasSize, footprint, n);
+            c = splat::f4(o.xyz + (1.0f - o.w) * c.xyz, 1.0f);
         }
     }
     if (D.guide > 0.5f) {

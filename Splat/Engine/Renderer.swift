@@ -461,6 +461,14 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// it, and its ink never dries.
     private(set) var backdrop: MTLTexture?
     var neverDries = false
+    /// A layered scrap (opened from a PSD): the layers under and over the
+    /// open one, flattened (sRGB, premultiplied, canvas sized), which the
+    /// canvas is shown between (see SPLAT_COMPOSITE_LAYERS). Nil for any
+    /// other drawing.
+    private var layersUnder: MTLTexture?
+    private var layersOver: MTLTexture?
+    /// The open layer's opacity, as it is shown (its exports are opaque).
+    private var layerOpacity: Float = 1
     /// Rounding at the canvas corners, in drawable pixels (0: square). Main thread.
     var cornerRadius: Float = 0 { didSet { if cornerRadius != oldValue { needsPresent = true } } }
     /// Drawable pixels kept clear around the canvas (top, left, bottom,
@@ -691,6 +699,49 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         needsFullComposite = true
         needsPresent = true
+    }
+
+    /// Shows the canvas as one layer of a layered scrap, between `under`
+    /// and `over` (the other layers flattened: sRGB, premultiplied alpha,
+    /// rows top to bottom, `width` x `height`, which must be the canvas's
+    /// size; until it is, the canvas shows alone), at `opacity`. Nil
+    /// pictures: the canvas is a drawing on its own again.
+    func setLayers(under: [UInt8]?, over: [UInt8]?, width: Int, height: Int, opacity: Float = 1) {
+        guard let under = under, let over = over, width > 0, height > 0,
+              under.count >= width * height * 4, over.count >= width * height * 4 else {
+            if layersUnder != nil {
+                layersUnder = nil
+                layersOver = nil
+                needsFullComposite = true
+                needsPresent = true
+            }
+            return
+        }
+        layersUnder = under.withUnsafeBytes { b in
+            uploadedTexture(.rgba8Unorm, width, height, bytes: b.baseAddress!, bytesPerRow: width * 4)
+        }
+        layersOver = over.withUnsafeBytes { b in
+            uploadedTexture(.rgba8Unorm, width, height, bytes: b.baseAddress!, bytesPerRow: width * 4)
+        }
+        layerOpacity = min(max(opacity, 0), 1)
+        needsFullComposite = true
+        needsPresent = true
+    }
+
+    /// The layered scrap's other layers, when they fit the canvas.
+    private var shownLayers: (under: MTLTexture, over: MTLTexture)? {
+        guard let u = layersUnder, let o = layersOver, canvasWidth > 0,
+              u.width == canvasWidth, u.height == canvasHeight, o.width == canvasWidth, o.height == canvasHeight else {
+            return nil
+        }
+        return (u, o)
+    }
+
+    /// k_composite's layer textures: the other layers, or a stand-in it
+    /// never reads (its flags say whether it does).
+    private func bindLayers(_ enc: MTLComputeCommandEncoder, _ layers: (under: MTLTexture, over: MTLTexture)?) {
+        enc.setTexture(layers?.under ?? untorn, index: Int(TEX_LAYERS_UNDER))
+        enc.setTexture(layers?.over ?? untorn, index: Int(TEX_LAYERS_OVER))
     }
 
     func clear() {
@@ -2681,6 +2732,12 @@ final class Renderer: NSObject, MTKViewDelegate {
                 re.setFragmentTexture(guide?.base ?? empty, index: 9)
                 re.setFragmentTexture(guide?.tear ?? untorn, index: 10)
                 re.setFragmentTexture(floating?.0.oil ?? empty, index: 11)
+                // While moving in a layered scrap, the layers over the open
+                // one stay on top of the dragged marks.
+                let layers = preview == nil ? nil : shownLayers
+                re.setFragmentTexture(layers?.over ?? display, index: 12)
+                du.layers = layers == nil ? 0 : 1
+                re.setFragmentBytes(&du, length: MemoryLayout<SplatDisplayUniforms>.stride, index: 0)
                 du.backdrop = backdrop == nil ? 0 : 1
                 if backdrop != nil {
                     re.setFragmentBytes(&du, length: MemoryLayout<SplatDisplayUniforms>.stride, index: 0)
@@ -3157,6 +3214,11 @@ final class Renderer: NSObject, MTKViewDelegate {
         u.tileCount = Int32(entries.count)
         // Over a backdrop: the marks alone, on white, alpha = cover.
         if backdrop != nil { u.flags = Int32(SPLAT_COMPOSITE_CLEAR) }
+        let layers = backdrop == nil ? shownLayers : nil
+        if layers != nil {
+            u.flags = Int32(SPLAT_COMPOSITE_VIEW | SPLAT_COMPOSITE_LAYERS)
+            u.layerOpacity = layerOpacity
+        }
         setUniforms(enc, u)
         enc.setBuffer(compositeListBuffers[fi], offset: 0, index: Int(BUF_TILES))
         enc.setBuffer(wetFlagBuffers[fi], offset: 0, index: Int(BUF_WET_FLAGS))
@@ -3169,6 +3231,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         enc.setTexture(stain, index: Int(TEX_STAIN))
         enc.setTexture(lead, index: Int(TEX_LEAD))
         enc.setTexture(display, index: Int(TEX_DISPLAY))
+        bindLayers(enc, layers)
         dispatchTiles(enc, "k_composite", count: entries.count)
     }
 
@@ -3193,6 +3256,13 @@ final class Renderer: NSObject, MTKViewDelegate {
         var u = uniforms()
         u.tileCount = Int32(grid.count)
         u.flags = transparent ? Int32(SPLAT_COMPOSITE_CLEAR) : Int32(SPLAT_COMPOSITE_VIEW)
+        // A layered scrap's picture with its paper is every layer, as
+        // shown; transparent, the open layer alone (it is kept so).
+        let layers = transparent ? nil : shownLayers
+        if layers != nil {
+            u.flags = Int32(SPLAT_COMPOSITE_VIEW | SPLAT_COMPOSITE_LAYERS)
+            u.layerOpacity = layerOpacity
+        }
         setUniforms(enc, u)
         enc.setBuffer(list, offset: 0, index: Int(BUF_TILES))
         enc.setBuffer(wetFlagBuffers[0], offset: 0, index: Int(BUF_WET_FLAGS))
@@ -3205,6 +3275,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         enc.setTexture(stain, index: Int(TEX_STAIN))
         enc.setTexture(lead, index: Int(TEX_LEAD))
         enc.setTexture(image, index: Int(TEX_DISPLAY))
+        bindLayers(enc, layers)
         dispatchTiles(enc, "k_composite", count: grid.count)
         enc.endEncoding()
         compute = nil
@@ -3253,7 +3324,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         du.scale = Float(tw) / Float(w)
         re.setRenderPipelineState(pipe)
         re.setFragmentBytes(&du, length: MemoryLayout<SplatDisplayUniforms>.stride, index: 0)
-        for i in 0...11 { re.setFragmentTexture(display, index: i) }
+        for i in 0...12 { re.setFragmentTexture(display, index: i) }
         re.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         re.endEncoding()
         let blit = cb.makeBlitCommandEncoder()!
@@ -3310,6 +3381,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         enc.setTexture(stain, index: Int(TEX_STAIN))
         enc.setTexture(lead, index: Int(TEX_LEAD))
         enc.setTexture(target, index: Int(TEX_DISPLAY))
+        bindLayers(enc, nil)
         dispatchTiles(enc, "k_composite", count: tiles.count)
         enc.endEncoding()
         let blit = cb.makeBlitCommandEncoder()!
@@ -3446,7 +3518,11 @@ final class Renderer: NSObject, MTKViewDelegate {
         let marks = makeTexture(.rgba8Unorm, w, h)
         let entries = list.contents().assumingMemoryBound(to: SIMD2<UInt32>.self)
         for t in 0..<grid.count { entries[t] = SIMD2(grid.packed(t), 0) }
-        for (target, flags) in [(paperOnly, SPLAT_COMPOSITE_PAPER), (marks, SPLAT_COMPOSITE_CLEAR)] {
+        // In a layered scrap the still part is the paper with the layers
+        // under the open one (those over it are laid on top as it shows).
+        let layers = shownLayers
+        let still = layers == nil ? SPLAT_COMPOSITE_PAPER : SPLAT_COMPOSITE_PAPER | SPLAT_COMPOSITE_LAYERS
+        for (target, flags) in [(paperOnly, still), (marks, SPLAT_COMPOSITE_CLEAR)] {
             var u = uniforms()
             u.tileCount = Int32(grid.count)
             u.flags = Int32(flags)
@@ -3462,6 +3538,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             enc.setTexture(stain, index: Int(TEX_STAIN))
             enc.setTexture(lead, index: Int(TEX_LEAD))
             enc.setTexture(target, index: Int(TEX_DISPLAY))
+            bindLayers(enc, flags == still ? layers : nil)
             dispatchTiles(enc, "k_composite", count: grid.count)
         }
         enc.endEncoding()
