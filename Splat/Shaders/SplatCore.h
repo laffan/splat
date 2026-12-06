@@ -2430,6 +2430,68 @@ SPL_INLINE PieceCanvas piecePlace(PieceCanvas c, Piece p)
 }
 
 // ---------------------------------------------------------------------------
+// A floating piece's colour and repeats (the transform tools)
+// ---------------------------------------------------------------------------
+
+// Piece pixel q (0...size) in a grid of copies laid `pitch` piece pixels
+// apart, columns grid.x...grid.z and rows grid.y...grid.w (copy 0, 0 is
+// the piece itself): the same point in the nearest copy's own pixels.
+// The copies never overlap (pitch >= size), so the nearest copy is the
+// only one there. Off when the grid is the piece alone.
+SPL_INLINE float2 pieceRepeat(float2 q, float2 size, float2 pitch, int4 grid)
+{
+    if (grid.x >= grid.z && grid.y >= grid.w) return q;
+    float2 c = q - size * 0.5f;
+    float kx = clamp(floor(c.x / max(pitch.x, 1e-3f) + 0.5f), float(grid.x), float(grid.z));
+    float ky = clamp(floor(c.y / max(pitch.y, 1e-3f) + 0.5f), float(grid.y), float(grid.w));
+    return q - f2(kx * pitch.x, ky * pitch.y);
+}
+
+// An sRGB colour turned round the colour wheel by `turns` (YIQ, so its
+// lightness stays).
+SPL_INLINE float3 hueShifted(float3 s, float turns)
+{
+    // Positive turns go red to yellow to green.
+    float a = -turns * 6.2831853f;
+    float c = cos(a), sn = sin(a);
+    float y = dot(s, f3(0.299f, 0.587f, 0.114f));
+    float i = dot(s, f3(0.596f, -0.274f, -0.322f));
+    float q = dot(s, f3(0.211f, -0.523f, 0.312f));
+    float i2 = i * c - q * sn, q2 = i * sn + q * c;
+    float3 o = f3(y + 0.956f * i2 + 0.621f * q2, y - 0.272f * i2 - 0.647f * q2, y - 1.106f * i2 + 1.703f * q2);
+    return clamp(o, float3(0.0f), float3(1.0f));
+}
+
+// An sRGB colour tinted: its darks stay dark, its lights light, and its
+// middle tones take tint.rgb (sRGB), as far as tint.w.
+SPL_INLINE float3 tinted(float3 s, float4 tint)
+{
+    float l = saturate(dot(s, f3(0.299f, 0.587f, 0.114f)));
+    float3 t = l < 0.5f ? tint.xyz * (2.0f * l) : lerp(tint.xyz, float3(1.0f), 2.0f * l - 1.0f);
+    return lerp(s, t, saturate(tint.w));
+}
+
+// The piece with its colour turned (`hue`, turns) and tinted (`tint`):
+// how it looks on white paper is recoloured, and how much of what is
+// under it shows stays, so its pencil and ink are folded into its paint
+// (as pieceLook sees them). Unchanged when neither is set.
+SPL_INLINE Piece pieceAdjusted(Piece p, float hue, float4 tint)
+{
+    if (abs(hue) < 1e-4f && tint.w < 1e-4f) return p;
+    if (pieceIsEmpty(p)) return p;
+    float4 look = pieceLook(p);
+    float w = saturate(look.w);
+    float3 onWhite = clamp(look.xyz + float3(w), float3(0.0f), float3(1.0f));
+    float3 s = tinted(hueShifted(linearToSrgb(onWhite), hue), tint);
+    Piece o;
+    o.base = f4(srgbToLinear(s) - float3(w), 1.0f - w);
+    o.surf = f4(0.0f, 0.0f, p.surf.z, p.surf.w);
+    o.stain = float4(0.0f);
+    o.lead = f4(0.0f, 0.0f, 0.0f, p.lead.w);
+    return o;
+}
+
+// ---------------------------------------------------------------------------
 // Tearing (k_tear): a floating piece torn by hand along the tool's path
 // ---------------------------------------------------------------------------
 

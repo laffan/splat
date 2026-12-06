@@ -328,6 +328,80 @@ void liftAndCopy(const std::string& dir)
     check(copy.mean < 2.0, "and the copy looks like it");
 }
 
+
+// The transform tools: a piece's colour turned or tinted, and repeated
+// in a grid of copies.
+void colourAndRepeat(const std::string& dir)
+{
+    // A full turn of the hue folds the piece into paint and changes
+    // nothing that shows.
+    Engine e;
+    e.init(320, 140, SPLAT_SURFACE_FLAT, 264.0f / 25.4f);
+    drawMarks(e);
+    std::vector<uint8_t> before, after;
+    e.composite(before);
+    Engine::PieceTex piece;
+    Tex4 mask = boxMask(140, 130);
+    e.liftPiece(mask, 2, 5, piece);
+    piece.P.hue = 1.0f;
+    Engine::pieceMapping(piece, splat::f2(2 + 70.0f + 170, 5 + 65.0f), 1, 0);
+    e.placePiece(piece);
+    e.composite(after);
+    save(e, dir, "transform_folded");
+    Diff d = diff(before, e.W, 18, 18, after, e.W, 188, 18, 104, 104);
+    std::printf("folded (a full turn of hue): mean %.3f against the original\n", d.mean);
+    check(d.mean < 4.0, "folding a piece to recolour it keeps how it looks (pencil loses only its sheen)");
+
+    // A third of a turn: the red ink goes green-ish, the blue oil red-ish.
+    Engine f;
+    f.init(320, 140, SPLAT_SURFACE_FLAT, 264.0f / 25.4f);
+    drawMarks(f);
+    Engine::PieceTex p2;
+    f.liftPiece(mask, 2, 5, p2);
+    p2.P.hue = 1.0f / 3.0f;
+    Engine::pieceMapping(p2, splat::f2(2 + 70.0f + 170, 5 + 65.0f), 1, 0);
+    f.placePiece(p2);
+    std::vector<uint8_t> turned;
+    f.composite(turned);
+    save(f, dir, "transform_hue");
+    const uint8_t* ink = &turned[(size_t(72) * f.W + 240) * 3];
+    std::printf("red ink turned a third: (%d, %d, %d)\n", ink[0], ink[1], ink[2]);
+    check(ink[1] > ink[0] && ink[1] > ink[2], "a third of a turn takes red to green");
+
+    // Tinted fully gold: the ink's middle tones take the tint.
+    Engine g;
+    g.init(320, 140, SPLAT_SURFACE_FLAT, 264.0f / 25.4f);
+    drawMarks(g);
+    Engine::PieceTex p3;
+    g.liftPiece(mask, 2, 5, p3);
+    p3.P.tint = splat::f4(1.0f, 0.75f, 0.1f, 1.0f);
+    Engine::pieceMapping(p3, splat::f2(2 + 70.0f + 170, 5 + 65.0f), 1, 0);
+    g.placePiece(p3);
+    save(g, dir, "transform_tint");
+
+    // Repeated: three columns, two rows, a sixth of the piece apart.
+    Engine h;
+    h.init(320, 140, SPLAT_SURFACE_FLAT, 264.0f / 25.4f);
+    drawMarks(h);
+    Engine::PieceTex p4;
+    h.liftPiece(mask, 2, 5, p4);
+    float k = 0.3f;
+    p4.P.pitch = p4.P.size * (1.0f + 1.0f / 6.0f);
+    p4.P.grid = int4{0, 0, 2, 1};
+    Engine::pieceMapping(p4, splat::f2(180, 35), k, 0);
+    h.placePiece(p4);
+    std::vector<uint8_t> grid;
+    h.composite(grid);
+    save(h, dir, "transform_repeat");
+    // Each copy is 42 x 39; the copies' centres are 49 and 45.5 apart.
+    double c00 = darkness(grid, h.W, 165, 22, 28, 26), c21 = darkness(grid, h.W, 263, 68, 28, 26);
+    double c00b = darkness(grid, h.W, 202, 22, 5, 26);
+    std::printf("repeat: copy (0,0) %.1f, copy (2,1) %.1f, gap between %.1f\n", c00, c21, c00b);
+    check(std::abs(c00 - c21) < 3 && c00 > 20, "each copy in the grid looks the same");
+    double bareGrid = darkness(grid, h.W, 40, 20, 40, 40);
+    check(std::abs(c00b - bareGrid) < 1.0, "between the copies, bare paper (the spacing)");
+}
+
 }  // namespace
 
 int main(int argc, char** argv)
@@ -339,6 +413,7 @@ int main(int argc, char** argv)
     overOtherMarks(dir);
     pastedImage(dir);
     emptyOutline();
+    colourAndRepeat(dir);
     if (failures) std::printf("%d failed\n", failures);
     return failures ? 1 : 0;
 }

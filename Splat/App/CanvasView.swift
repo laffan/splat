@@ -285,35 +285,75 @@ final class CanvasView: MTKView {
 /// The frame around a piece being placed (marks cut out with the scissors,
 /// or a pasted image), over the canvas view. Drag inside it to move it,
 /// drag a corner to scale it, drag the knob above it to turn it, or pinch
-/// and twist with two fingers. A tap outside it, or Place, puts it down;
-/// Cancel drops it (cut marks go back where they were). Tear puts the
-/// handles away while the Pencil or a finger tears the piece, until
-/// Finish Tearing.
+/// and twist with two fingers. Off each corner, past the scale handle,
+/// stands a repeat handle: drag it out to lay copies of the piece in a
+/// grid that way (back in to take them away), their spacing set in the
+/// panel over the tools. Once placed, the copies are marks like any
+/// others. A two-finger tap undoes the latest change to the piece.
+///
+/// The tools sit in a tray at the bottom, as icons: Cancel, Copy, Tear,
+/// Hue, Tint, Guide, Remove and Place. Its handle (tap it, or drag it
+/// down and up) puts the tray away and brings it back. Hue and Tint open
+/// a panel over the tray with their sliders; Tear puts the frame's
+/// handles away while the Pencil or a finger tears the piece, until it is
+/// pressed again. A tap outside the piece, or Place, puts it down;
+/// Cancel drops it (cut marks go back where they were).
 final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
     weak var renderer: Renderer?
     var onPlace: (() -> Void)?
     var onCancel: (() -> Void)?
     var onCopy: (() -> Void)?
     var onRemove: (() -> Void)?
-    /// Tear or Finish Tearing was pressed.
+    /// Tear was pressed (to start or to finish tearing).
     var onTear: (() -> Void)?
     /// Create Guide (or, for a guide being moved, Done) was pressed, or,
     /// for a guide, the canvas outside the frame was tapped.
     var onGuide: (() -> Void)?
-    private let copyButton: UIButton
-    private let cancelButton: UIButton
-    private let guideButton: UIButton
-    private let placeButton: UIButton
+    /// Two fingers tapped: undo.
+    var onUndo: (() -> Void)?
+
+    private let tray = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterial))
+    private let handleArea = UIView()
+    private let grabber = UIView()
+    private let bar = UIStackView()
+    private var trayHidden = false
+    private static let handleHeight: CGFloat = 22
+
+    private let cancelButton = PieceOverlay.iconButton("xmark", label: "Cancel")
+    private let copyButton = PieceOverlay.iconButton("doc.on.doc", label: "Copy")
+    private let tearButton = PieceOverlay.iconButton(nil, label: "Tear", image: PieceOverlay.tornEdgeIcon())
+    private let hueButton = PieceOverlay.iconButton("paintpalette", label: "Hue")
+    private let tintButton = PieceOverlay.iconButton("drop.halffull", label: "Tint")
+    private let guideButton = PieceOverlay.iconButton("pencil.and.outline", label: "Create Guide")
+    private let removeButton = PieceOverlay.iconButton("trash", label: "Remove")
+    private let placeButton = PieceOverlay.iconButton("checkmark", label: "Place", filled: true)
     /// The piece is the guide, taken up to be moved (Edit Guide).
     private var editingGuide = false
-    private let tearButton: UIButton
-    private let removeButton: UIButton
-    /// Over Finish Tearing while tearing: the tear's Size and Scale.
-    private let tearPanel = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterial))
+
+    /// Over the tray: the sliders of Tear, Hue or Tint, or the repeats'
+    /// spacing, one at a time.
+    private enum Panel { case tear, hue, tint, spacing }
+    private var panelKind: Panel?
+    /// Hue or Tint was pressed: its panel shows until pressed again.
+    private var chosenPanel: Panel?
+    private let panel = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterial))
+    private var panelPages: [Panel: UIView] = [:]
     private let sizeSlider = UISlider()
     private let scaleSlider = UISlider()
     private let sizeValue = UILabel()
     private let scaleValue = UILabel()
+    private let hueSlider = UISlider()
+    private let hueValue = UILabel()
+    private let tintHueSlider = UISlider()
+    private let tintAmountSlider = UISlider()
+    private let tintSwatch = UIView()
+    private let tintValue = UILabel()
+    private let acrossSlider = UISlider()
+    private let downSlider = UISlider()
+    private let acrossValue = UILabel()
+    private let downValue = UILabel()
+    private let copiesLabel = UILabel()
+
     /// The tear tool is on: touches tear the piece instead of moving it.
     private(set) var tearing = false
     private var tearTouch: UITouch?
@@ -321,46 +361,32 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
 
     private let frameLayer = CAShapeLayer()
     private let frameShade = CAShapeLayer()
+    private let gridLayer = CAShapeLayer()
     private let handleLayer = CAShapeLayer()
+    private let repeatLayer = CAShapeLayer()
+    /// The piece's corners in view points (clockwise from its top left),
+    /// and the grid of copies' outer corners (the same with no copies).
     private var corners: [CGPoint] = []
+    private var outer: [CGPoint] = []
     private var knob: CGPoint?
-    private enum Grab { case move, scale, turn }
+    private var repeatHandles: [CGPoint] = []
+    private enum Grab { case move, scale, turn, repeats(corner: Int) }
     private var grab: Grab?
     private var grabStart = CGPoint.zero
     private var startPose: Renderer.PiecePose?
+    private var startGrid: PieceGrid?
     private var twoFingerStart: (pose: Renderer.PiecePose, centroid: CGPoint)?
     private let pinch = UIPinchGestureRecognizer()
     private let twist = UIRotationGestureRecognizer()
+    private let undoTap = UITapGestureRecognizer()
     private static let knobDistance: CGFloat = 32
     private static let grabRadius: CGFloat = 28
+    /// How far a repeat handle stands off its corner (view points).
+    private static let repeatDistance: CGFloat = 30
+    /// New copies' spacing, as a share of the piece's width and height.
+    private static let usualGap = SIMD2<Float>(0.1, 0.1)
 
     override init(frame: CGRect) {
-        // Between Cancel and Place, for cut marks only (see `update`).
-        var copy = UIButton.Configuration.gray()
-        copy.title = "Copy"
-        copy.cornerStyle = .capsule
-        copyButton = UIButton(configuration: copy)
-        var tear = UIButton.Configuration.gray()
-        tear.title = "Tear"
-        tear.cornerStyle = .capsule
-        tearButton = UIButton(configuration: tear)
-        var remove = UIButton.Configuration.gray()
-        remove.title = "Remove"
-        remove.cornerStyle = .capsule
-        remove.baseForegroundColor = .systemRed
-        removeButton = UIButton(configuration: remove)
-        var cancel = UIButton.Configuration.gray()
-        cancel.title = "Cancel"
-        cancel.cornerStyle = .capsule
-        cancelButton = UIButton(configuration: cancel)
-        var guide = UIButton.Configuration.gray()
-        guide.title = "Create Guide"
-        guide.cornerStyle = .capsule
-        guideButton = UIButton(configuration: guide)
-        var place = UIButton.Configuration.filled()
-        place.title = "Place"
-        place.cornerStyle = .capsule
-        placeButton = UIButton(configuration: place)
         super.init(frame: frame)
         backgroundColor = .clear
         frameShade.strokeColor = UIColor(white: 0, alpha: 0.45).cgColor
@@ -369,23 +395,39 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         frameLayer.strokeColor = UIColor.white.cgColor
         frameLayer.fillColor = nil
         frameLayer.lineWidth = 1.5
+        gridLayer.strokeColor = UIColor.white.withAlphaComponent(0.85).cgColor
+        gridLayer.fillColor = nil
+        gridLayer.lineWidth = 1
+        gridLayer.lineDashPattern = [5, 4]
+        gridLayer.shadowColor = UIColor.black.cgColor
+        gridLayer.shadowOpacity = 0.5
+        gridLayer.shadowRadius = 1
+        gridLayer.shadowOffset = .zero
         handleLayer.fillColor = UIColor.white.cgColor
         handleLayer.strokeColor = UIColor.tintColor.cgColor
         handleLayer.lineWidth = 2
-        for l in [frameShade, frameLayer, handleLayer] { layer.addSublayer(l) }
+        repeatLayer.fillColor = UIColor.white.cgColor
+        repeatLayer.strokeColor = UIColor.tintColor.cgColor
+        repeatLayer.lineWidth = 1.5
+        for l in [frameShade, frameLayer, gridLayer, handleLayer, repeatLayer] { layer.addSublayer(l) }
 
         let drag = UIPanGestureRecognizer(target: self, action: #selector(dragged(_:)))
         drag.maximumNumberOfTouches = 1
         pinch.addTarget(self, action: #selector(twoFingers(_:)))
         twist.addTarget(self, action: #selector(twoFingers(_:)))
         let tap = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
+        undoTap.addTarget(self, action: #selector(twoFingerTapped))
+        undoTap.numberOfTouchesRequired = 2
+        undoTap.require(toFail: pinch)
+        undoTap.require(toFail: twist)
         let touchTypes = [UITouch.TouchType.direct, .pencil, .indirectPointer].map { NSNumber(value: $0.rawValue) }
-        for g in [drag, pinch, twist, tap] as [UIGestureRecognizer] {
+        for g in [drag, pinch, twist, tap, undoTap] as [UIGestureRecognizer] {
             g.delegate = self
             g.allowedTouchTypes = touchTypes
             addGestureRecognizer(g)
         }
-        gestures = [drag, pinch, twist, tap]
+        undoTap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        gestures = [drag, pinch, twist, tap, undoTap]
 
         cancelButton.addAction(UIAction { [weak self] _ in self?.onCancel?() }, for: .touchUpInside)
         guideButton.addAction(UIAction { [weak self] _ in self?.onGuide?() }, for: .touchUpInside)
@@ -393,27 +435,154 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         copyButton.addAction(UIAction { [weak self] _ in self?.onCopy?() }, for: .touchUpInside)
         removeButton.addAction(UIAction { [weak self] _ in self?.onRemove?() }, for: .touchUpInside)
         tearButton.addAction(UIAction { [weak self] _ in self?.onTear?() }, for: .touchUpInside)
-        let bar = UIStackView(arrangedSubviews: [cancelButton, copyButton, tearButton, removeButton, guideButton,
-                                              placeButton])
-        bar.axis = .horizontal
-        bar.spacing = 12
-        bar.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(bar)
-        NSLayoutConstraint.activate([
-            bar.centerXAnchor.constraint(equalTo: centerXAnchor),
-            bar.bottomAnchor.constraint(equalTo: safeAreaLayoutGuide.bottomAnchor, constant: -24),
-        ])
-        buildTearPanel(over: bar)
+        hueButton.addAction(UIAction { [weak self] _ in self?.choosePanel(.hue) }, for: .touchUpInside)
+        tintButton.addAction(UIAction { [weak self] _ in self?.choosePanel(.tint) }, for: .touchUpInside)
+        buildTray()
+        buildPanel()
     }
 
-    /// Size: how wide the tear is at a medium press (4 to 60 points).
-    /// Scale: how large its wander and fibres are (a quarter to four times
-    /// the usual, evenly by ratio). Each pull keeps the scale it began with.
-    private func buildTearPanel(over bar: UIView) {
-        tearPanel.layer.cornerRadius = 14
-        tearPanel.clipsToBounds = true
-        tearPanel.isHidden = true
-        tearPanel.translatesAutoresizingMaskIntoConstraints = false
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not used")
+    }
+
+    private var viewScale: CGFloat { (superview ?? self).contentScaleFactor }
+
+    // MARK: The tray
+
+    private static func iconButton(_ symbol: String?, label: String, image: UIImage? = nil,
+                                   filled: Bool = false) -> UIButton {
+        var c = filled ? UIButton.Configuration.filled() : UIButton.Configuration.plain()
+        c.image = image ?? symbol.flatMap {
+            UIImage(systemName: $0, withConfiguration: UIImage.SymbolConfiguration(pointSize: 17, weight: .medium))
+        }
+        c.cornerStyle = .capsule
+        c.contentInsets = NSDirectionalEdgeInsets(top: 10, leading: 10, bottom: 10, trailing: 10)
+        let b = UIButton(configuration: c)
+        b.accessibilityLabel = label
+        b.toolTip = label
+        b.widthAnchor.constraint(equalToConstant: 44).isActive = true
+        b.heightAnchor.constraint(equalToConstant: 44).isActive = true
+        return b
+    }
+
+    /// Tear's icon: a sheet whose top edge is torn.
+    private static func tornEdgeIcon() -> UIImage {
+        let size = CGSize(width: 22, height: 22)
+        let image = UIGraphicsImageRenderer(size: size).image { _ in
+            let p = UIBezierPath()
+            p.move(to: CGPoint(x: 4, y: 19))
+            p.addLine(to: CGPoint(x: 4, y: 8))
+            let xs: [CGFloat] = [6.3, 8.6, 10.9, 13.2, 15.5, 17.8]
+            for (i, x) in xs.enumerated() { p.addLine(to: CGPoint(x: x, y: i % 2 == 0 ? 5 : 8.5)) }
+            p.addLine(to: CGPoint(x: 18, y: 7))
+            p.addLine(to: CGPoint(x: 18, y: 19))
+            p.close()
+            p.lineWidth = 1.7
+            p.lineJoinStyle = .round
+            UIColor.black.setStroke()
+            p.stroke()
+        }
+        return image.withRenderingMode(.alwaysTemplate)
+    }
+
+    private func buildTray() {
+        tray.layer.cornerRadius = 20
+        tray.clipsToBounds = true
+        tray.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(tray)
+        handleArea.translatesAutoresizingMaskIntoConstraints = false
+        handleArea.accessibilityLabel = "Hide tools"
+        handleArea.isAccessibilityElement = true
+        handleArea.accessibilityTraits = .button
+        grabber.backgroundColor = .tertiaryLabel
+        grabber.layer.cornerRadius = 2.5
+        grabber.translatesAutoresizingMaskIntoConstraints = false
+        handleArea.addSubview(grabber)
+        for v in [cancelButton, copyButton, tearButton, hueButton, tintButton, guideButton, removeButton,
+                  placeButton] {
+            bar.addArrangedSubview(v)
+        }
+        bar.axis = .horizontal
+        bar.spacing = 6
+        bar.alignment = .center
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        tray.contentView.addSubview(handleArea)
+        tray.contentView.addSubview(bar)
+        NSLayoutConstraint.activate([
+            tray.centerXAnchor.constraint(equalTo: centerXAnchor),
+            tray.bottomAnchor.constraint(equalTo: safeAreaLayoutGuide.bottomAnchor, constant: -16),
+            handleArea.topAnchor.constraint(equalTo: tray.contentView.topAnchor),
+            handleArea.leadingAnchor.constraint(equalTo: tray.contentView.leadingAnchor),
+            handleArea.trailingAnchor.constraint(equalTo: tray.contentView.trailingAnchor),
+            handleArea.heightAnchor.constraint(equalToConstant: Self.handleHeight),
+            grabber.centerXAnchor.constraint(equalTo: handleArea.centerXAnchor),
+            grabber.centerYAnchor.constraint(equalTo: handleArea.centerYAnchor, constant: 2),
+            grabber.widthAnchor.constraint(equalToConstant: 36),
+            grabber.heightAnchor.constraint(equalToConstant: 5),
+            bar.topAnchor.constraint(equalTo: handleArea.bottomAnchor),
+            bar.leadingAnchor.constraint(equalTo: tray.contentView.leadingAnchor, constant: 10),
+            bar.trailingAnchor.constraint(equalTo: tray.contentView.trailingAnchor, constant: -10),
+            bar.bottomAnchor.constraint(equalTo: tray.contentView.bottomAnchor, constant: -8),
+        ])
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleTapped))
+        let pull = UIPanGestureRecognizer(target: self, action: #selector(handlePulled(_:)))
+        handleArea.addGestureRecognizer(tap)
+        handleArea.addGestureRecognizer(pull)
+    }
+
+    @objc private func handleTapped() {
+        setTrayHidden(!trayHidden, animated: true)
+    }
+
+    /// Drag the handle down to put the tray away, up to bring it back.
+    @objc private func handlePulled(_ g: UIPanGestureRecognizer) {
+        let down = trayHeightBelowHandle
+        switch g.state {
+        case .changed:
+            let base: CGFloat = trayHidden ? down : 0
+            let y = min(max(base + g.translation(in: self).y, 0), down)
+            tray.transform = CGAffineTransform(translationX: 0, y: y)
+            panel.alpha = 1 - y / max(down, 1)
+        case .ended, .cancelled:
+            let base: CGFloat = trayHidden ? down : 0
+            let y = base + g.translation(in: self).y + g.velocity(in: self).y * 0.15
+            setTrayHidden(y > down / 2, animated: true)
+        default:
+            break
+        }
+    }
+
+    private var trayHeightBelowHandle: CGFloat { max(tray.bounds.height - Self.handleHeight, 0) }
+
+    private func setTrayHidden(_ hidden: Bool, animated: Bool) {
+        trayHidden = hidden
+        handleArea.accessibilityLabel = hidden ? "Show tools" : "Hide tools"
+        let apply = {
+            self.tray.transform = hidden ? CGAffineTransform(translationX: 0, y: self.trayHeightBelowHandle) : .identity
+            self.panel.alpha = hidden ? 0 : 1
+        }
+        if animated {
+            UIView.animate(withDuration: 0.25, delay: 0, options: [.beginFromCurrentState, .curveEaseOut],
+                           animations: apply)
+        } else {
+            apply()
+        }
+        panel.isUserInteractionEnabled = !hidden
+    }
+
+    // MARK: The panel over the tray
+
+    private func buildPanel() {
+        panel.layer.cornerRadius = 14
+        panel.clipsToBounds = true
+        panel.isHidden = true
+        panel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(panel)
+
+        // Tear: Size, how wide the tear is at a medium press (4 to 60
+        // points); Scale, how large its wander and fibres are (a quarter to
+        // four times the usual, evenly by ratio). Each pull keeps the scale
+        // it began with.
         sizeSlider.minimumValue = 4
         sizeSlider.maximumValue = 60
         sizeSlider.value = renderer?.tearSize ?? 12
@@ -424,40 +593,159 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         scaleSlider.accessibilityLabel = "Tear scale"
         sizeSlider.addAction(UIAction { [weak self] _ in self?.tearSlid() }, for: .valueChanged)
         scaleSlider.addAction(UIAction { [weak self] _ in self?.tearSlid() }, for: .valueChanged)
-        var rows: [UIView] = []
-        for (name, slider, value) in [("Size", sizeSlider, sizeValue), ("Scale", scaleSlider, scaleValue)] {
-            let label = UILabel()
-            label.text = name
-            label.font = .preferredFont(forTextStyle: .subheadline)
-            label.widthAnchor.constraint(equalToConstant: 44).isActive = true
-            value.font = .monospacedDigitSystemFont(ofSize: 15, weight: .regular)
-            value.textAlignment = .right
-            value.widthAnchor.constraint(equalToConstant: 52).isActive = true
-            let row = UIStackView(arrangedSubviews: [label, slider, value])
-            row.spacing = 10
-            row.alignment = .center
-            rows.append(row)
-        }
-        let column = UIStackView(arrangedSubviews: rows)
-        column.axis = .vertical
-        column.spacing = 6
-        column.translatesAutoresizingMaskIntoConstraints = false
-        tearPanel.contentView.addSubview(column)
-        addSubview(tearPanel)
-        let middle = tearPanel.centerXAnchor.constraint(equalTo: tearButton.centerXAnchor)
-        middle.priority = .defaultHigh
-        NSLayoutConstraint.activate([
-            column.leadingAnchor.constraint(equalTo: tearPanel.contentView.leadingAnchor, constant: 14),
-            column.trailingAnchor.constraint(equalTo: tearPanel.contentView.trailingAnchor, constant: -14),
-            column.topAnchor.constraint(equalTo: tearPanel.contentView.topAnchor, constant: 10),
-            column.bottomAnchor.constraint(equalTo: tearPanel.contentView.bottomAnchor, constant: -10),
-            tearPanel.widthAnchor.constraint(equalToConstant: 300),
-            tearPanel.bottomAnchor.constraint(equalTo: bar.topAnchor, constant: -12),
-            middle,
-            tearPanel.leadingAnchor.constraint(greaterThanOrEqualTo: safeAreaLayoutGuide.leadingAnchor, constant: 12),
-            tearPanel.trailingAnchor.constraint(lessThanOrEqualTo: safeAreaLayoutGuide.trailingAnchor, constant: -12),
-        ])
+        panelPages[.tear] = Self.column([Self.row("Size", sizeSlider, sizeValue),
+                                         Self.row("Scale", scaleSlider, scaleValue)])
         showTearValues()
+
+        // Hue: half a turn round the wheel either way.
+        hueSlider.minimumValue = -0.5
+        hueSlider.maximumValue = 0.5
+        hueSlider.accessibilityLabel = "Hue shift"
+        let rainbow = Self.rainbow(width: 240)
+        hueSlider.setMinimumTrackImage(rainbow, for: .normal)
+        hueSlider.setMaximumTrackImage(rainbow, for: .normal)
+        hueSlider.addAction(UIAction { [weak self] _ in self?.styleSlid() }, for: .valueChanged)
+        panelPages[.hue] = Self.column([Self.row("Hue", hueSlider, hueValue),
+                                        Self.resetButton("No Shift") { [weak self] in self?.reset(.hue) }])
+
+        // Tint: a colour off the strip, and how far it goes.
+        tintHueSlider.minimumValue = 0
+        tintHueSlider.maximumValue = 1
+        tintHueSlider.accessibilityLabel = "Tint colour"
+        tintHueSlider.setMinimumTrackImage(rainbow, for: .normal)
+        tintHueSlider.setMaximumTrackImage(rainbow, for: .normal)
+        tintAmountSlider.minimumValue = 0
+        tintAmountSlider.maximumValue = 1
+        tintAmountSlider.accessibilityLabel = "Tint strength"
+        for s in [tintHueSlider, tintAmountSlider] {
+            s.addAction(UIAction { [weak self] _ in self?.styleSlid() }, for: .valueChanged)
+        }
+        tintSwatch.layer.cornerRadius = 9
+        tintSwatch.layer.borderWidth = 1
+        tintSwatch.layer.borderColor = UIColor.separator.cgColor
+        tintSwatch.widthAnchor.constraint(equalToConstant: 18).isActive = true
+        tintSwatch.heightAnchor.constraint(equalToConstant: 18).isActive = true
+        let swatchRow = Self.row("Colour", tintHueSlider, nil)
+        swatchRow.addArrangedSubview(tintSwatch)
+        panelPages[.tint] = Self.column([swatchRow, Self.row("Strength", tintAmountSlider, tintValue),
+                                         Self.resetButton("No Tint") { [weak self] in self?.reset(.tint) }])
+
+        // Repeats: the gaps between copies, none to twice the piece.
+        for (s, name) in [(acrossSlider, "Spacing across"), (downSlider, "Spacing down")] {
+            s.minimumValue = 0
+            s.maximumValue = 2
+            s.accessibilityLabel = name
+            s.addAction(UIAction { [weak self] _ in self?.styleSlid() }, for: .valueChanged)
+        }
+        copiesLabel.font = .preferredFont(forTextStyle: .footnote)
+        copiesLabel.textColor = .secondaryLabel
+        let copiesRow = UIStackView(arrangedSubviews: [copiesLabel, UIView(),
+                                                       Self.resetButton("No Copies") { [weak self] in
+                                                           self?.reset(.spacing)
+                                                       }])
+        copiesRow.alignment = .center
+        panelPages[.spacing] = Self.column([Self.row("Across", acrossSlider, acrossValue),
+                                            Self.row("Down", downSlider, downValue), copiesRow])
+
+        // Each slider's change can be undone: the piece is noted as a drag starts.
+        for s in [hueSlider, tintHueSlider, tintAmountSlider, acrossSlider, downSlider] {
+            s.addAction(UIAction { [weak self] _ in self?.renderer?.notePieceEdit() }, for: .touchDown)
+        }
+        for page in panelPages.values {
+            page.translatesAutoresizingMaskIntoConstraints = false
+            page.isHidden = true
+            panel.contentView.addSubview(page)
+            NSLayoutConstraint.activate([
+                page.leadingAnchor.constraint(equalTo: panel.contentView.leadingAnchor, constant: 14),
+                page.trailingAnchor.constraint(equalTo: panel.contentView.trailingAnchor, constant: -14),
+                page.topAnchor.constraint(equalTo: panel.contentView.topAnchor, constant: 10),
+                page.bottomAnchor.constraint(equalTo: panel.contentView.bottomAnchor, constant: -10),
+            ])
+        }
+        NSLayoutConstraint.activate([
+            panel.widthAnchor.constraint(equalToConstant: 320),
+            panel.bottomAnchor.constraint(equalTo: tray.topAnchor, constant: -10),
+            panel.centerXAnchor.constraint(equalTo: tray.centerXAnchor),
+        ])
+    }
+
+    private static func row(_ name: String, _ slider: UISlider, _ value: UILabel?) -> UIStackView {
+        let label = UILabel()
+        label.text = name
+        label.font = .preferredFont(forTextStyle: .subheadline)
+        label.widthAnchor.constraint(equalToConstant: 66).isActive = true
+        var views: [UIView] = [label, slider]
+        if let v = value {
+            v.font = .monospacedDigitSystemFont(ofSize: 15, weight: .regular)
+            v.textAlignment = .right
+            v.widthAnchor.constraint(equalToConstant: 52).isActive = true
+            views.append(v)
+        }
+        let row = UIStackView(arrangedSubviews: views)
+        row.spacing = 10
+        row.alignment = .center
+        return row
+    }
+
+    private static func column(_ rows: [UIView]) -> UIStackView {
+        let c = UIStackView(arrangedSubviews: rows)
+        c.axis = .vertical
+        c.spacing = 6
+        return c
+    }
+
+    private static func resetButton(_ title: String, action: @escaping () -> Void) -> UIButton {
+        var c = UIButton.Configuration.gray()
+        c.title = title
+        c.cornerStyle = .capsule
+        c.buttonSize = .small
+        return UIButton(configuration: c, primaryAction: UIAction { _ in action() })
+    }
+
+    private static func rainbow(width: CGFloat) -> UIImage {
+        let size = CGSize(width: width, height: 6)
+        let image = UIGraphicsImageRenderer(size: size).image { ctx in
+            let n = 48
+            for i in 0..<n {
+                let c = PaperPresets.hueColor(CGFloat(i) / CGFloat(n))
+                UIColor(red: c[0], green: c[1], blue: c[2], alpha: 1).setFill()
+                ctx.fill(CGRect(x: width * CGFloat(i) / CGFloat(n), y: 0, width: width / CGFloat(n) + 1, height: 6))
+            }
+        }
+        return image.resizableImage(withCapInsets: .zero, resizingMode: .stretch)
+    }
+
+    /// Hue or Tint pressed: its panel opens, or closes if it was open.
+    private func choosePanel(_ p: Panel) {
+        chosenPanel = chosenPanel == p ? nil : p
+        if trayHidden { setTrayHidden(false, animated: true) }
+        showPanel()
+    }
+
+    /// The panel that shows: the tear's while tearing, else Hue's or
+    /// Tint's when chosen, else the spacing while there are copies.
+    private func showPanel() {
+        var kind: Panel?
+        if tearing {
+            kind = .tear
+        } else if editingGuide {
+            kind = nil
+        } else if let c = chosenPanel {
+            kind = c
+        } else if renderer?.pieceStyle?.grid != nil {
+            kind = .spacing
+        }
+        panelKind = kind
+        for (k, page) in panelPages { page.isHidden = k != kind }
+        panel.isHidden = kind == nil
+        showStyle()
+        let tint = UIColor.tintColor
+        for (b, p) in [(hueButton, Panel.hue), (tintButton, Panel.tint)] {
+            b.configuration?.baseForegroundColor = kind == p ? .white : nil
+            b.configuration?.background.backgroundColor = kind == p ? tint : nil
+        }
+        tearButton.configuration?.baseForegroundColor = tearing ? .white : nil
+        tearButton.configuration?.background.backgroundColor = tearing ? tint : nil
     }
 
     private func tearSlid() {
@@ -471,37 +759,103 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         scaleValue.text = String(format: "%.2g×", Double(exp2(scaleSlider.value)))
     }
 
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) is not used")
+    /// The sliders of the panel showing set the piece's colour or spacing.
+    private func styleSlid() {
+        guard let r = renderer, var style = r.pieceStyle else { return }
+        switch panelKind {
+        case .hue:
+            // Snaps to no shift near the middle.
+            var h = hueSlider.value
+            if abs(h) < 0.01 { h = 0 }
+            style.hue = h
+        case .tint:
+            let c = PaperPresets.hueColor(CGFloat(tintHueSlider.value))
+            style.tint = SIMD4<Float>(Float(c[0]), Float(c[1]), Float(c[2]), tintAmountSlider.value)
+        case .spacing:
+            style.grid?.gap = SIMD2<Float>(acrossSlider.value, downSlider.value)
+        default:
+            return
+        }
+        r.setPieceStyle(style)
+        showStyle()
+        refresh()
     }
 
-    private var viewScale: CGFloat { (superview ?? self).contentScaleFactor }
+    /// No Shift, No Tint, No Copies.
+    private func reset(_ kind: Panel) {
+        guard let r = renderer, var style = r.pieceStyle else { return }
+        r.notePieceEdit()
+        switch kind {
+        case .hue: style.hue = 0
+        case .tint: style.tint = PieceStyle().tint
+        case .spacing: style.grid = nil
+        case .tear: return
+        }
+        r.setPieceStyle(style)
+        showPanel()
+        refresh()
+    }
 
-    /// Copy and Remove show for cut marks, not a pasted image; Copy is
-    /// used once (after it, the frame holds the copy). Tear shows for
-    /// both; while tearing it reads Finish Tearing, and Copy and Remove
-    /// wait.
+    /// The sliders and labels as the piece's colour and repeats stand.
+    private func showStyle() {
+        guard let style = renderer?.pieceStyle else { return }
+        hueSlider.value = style.hue
+        hueValue.text = "\(Int((style.hue * 360).rounded()))°"
+        tintAmountSlider.value = style.tint.w
+        tintValue.text = "\(Int((style.tint.w * 100).rounded()))%"
+        if style.tint.w > 0 {
+            tintSwatch.backgroundColor = UIColor(red: CGFloat(style.tint.x), green: CGFloat(style.tint.y),
+                                                 blue: CGFloat(style.tint.z), alpha: 1)
+        } else {
+            tintSwatch.backgroundColor = .clear
+        }
+        if let g = style.grid {
+            acrossSlider.value = g.gap.x
+            downSlider.value = g.gap.y
+            acrossValue.text = "\(Int((g.gap.x * 100).rounded()))%"
+            downValue.text = "\(Int((g.gap.y * 100).rounded()))%"
+            copiesLabel.text = "\(g.columns.count) × \(g.rows.count)"
+        }
+        hueButton.accessibilityValue = style.hue == 0 ? nil : hueValue.text
+        tintButton.accessibilityValue = style.tint.w == 0 ? nil : tintValue.text
+    }
+
+    // MARK: State from the controller
+
+    /// Copy and Remove show for cut marks, not a pasted image; Copy is used
+    /// once (after it, the frame holds the copy). While tearing, Copy,
+    /// Remove, Guide and Place wait.
     ///
-    /// For the guide taken up to be moved (`guide`), the bar is Tear,
-    /// Delete Guide, Done (back to a guide, as a tap outside the frame
-    /// does) and Release Guide (placed on the page). Otherwise Create Guide
-    /// sits before Place.
+    /// For the guide taken up to be moved (`guide`), Cancel, Copy, Hue and
+    /// Tint go; Remove deletes the guide, Guide (filled) holds it again (as
+    /// a tap outside the frame does) and Place releases it onto the page.
     func update(cut: Bool, copied: Bool, tearing: Bool, guide: Bool = false) {
         editingGuide = guide
         cancelButton.isHidden = guide
         copyButton.isHidden = !cut || guide
         removeButton.isHidden = !cut && !guide
+        hueButton.isHidden = guide
+        tintButton.isHidden = guide
         copyButton.isEnabled = !copied && !tearing
         removeButton.isEnabled = !tearing
         guideButton.isEnabled = !tearing
         placeButton.isEnabled = !tearing
-        copyButton.configuration?.title = copied ? "Copied" : "Copy"
-        removeButton.configuration?.title = guide ? "Delete Guide" : "Remove"
-        guideButton.configuration = Self.barButton(guide ? "Done" : "Create Guide", filled: guide)
-        placeButton.configuration = Self.barButton(guide ? "Release Guide" : "Place", filled: !guide)
-        tearButton.configuration?.title = tearing ? "Finish Tearing" : "Tear"
-        tearButton.configuration?.baseForegroundColor = tearing ? .white : nil
-        tearButton.configuration?.baseBackgroundColor = tearing ? .tintColor : nil
+        hueButton.isEnabled = !tearing
+        tintButton.isEnabled = !tearing
+        copyButton.accessibilityLabel = copied ? "Copied" : "Copy"
+        copyButton.configuration?.image = UIImage(systemName: copied ? "doc.on.doc.fill" : "doc.on.doc",
+                                                  withConfiguration: UIImage.SymbolConfiguration(pointSize: 17,
+                                                                                                 weight: .medium))
+        removeButton.accessibilityLabel = guide ? "Delete Guide" : "Remove"
+        removeButton.toolTip = removeButton.accessibilityLabel
+        removeButton.configuration?.baseForegroundColor = .systemRed
+        guideButton.accessibilityLabel = guide ? "Done" : "Create Guide"
+        guideButton.toolTip = guideButton.accessibilityLabel
+        placeButton.accessibilityLabel = guide ? "Release Guide" : "Place"
+        placeButton.toolTip = placeButton.accessibilityLabel
+        tearButton.accessibilityLabel = tearing ? "Finish Tearing" : "Tear"
+        tearButton.toolTip = tearButton.accessibilityLabel
+        if guide { chosenPanel = nil }
         if tearing != self.tearing {
             self.tearing = tearing
             if !tearing { endTear() }
@@ -512,23 +866,26 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
                 scaleSlider.value = log2(renderer?.tearScale ?? 1)
                 showTearValues()
             }
-            tearPanel.isHidden = !tearing
-            refresh()
         }
+        showPanel()
+        refresh()
     }
 
-    private static func barButton(_ title: String, filled: Bool) -> UIButton.Configuration {
-        var c = filled ? UIButton.Configuration.filled() : UIButton.Configuration.gray()
-        c.title = title
-        c.cornerStyle = .capsule
-        return c
+    /// A new piece floats: the tray comes out with nothing chosen.
+    func reset() {
+        chosenPanel = nil
+        setTrayHidden(false, animated: false)
+        showPanel()
     }
+
+    // MARK: Tearing
 
     // Touches stop here: none reach the canvas view to draw or cut. While
     // tearing, one touch at a time (the Pencil or a finger) tears.
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard tearing, tearTouch == nil, let t = touches.first(where: { t in
-            !(t.view is UIControl) && t.view?.isDescendant(of: tearPanel) != true
+            !(t.view is UIControl) && t.view?.isDescendant(of: panel) != true &&
+                t.view?.isDescendant(of: tray) != true
         }) else { return }
         tearTouch = t
         tear(t, event: event)
@@ -568,8 +925,11 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         renderer?.tearEnded()
     }
 
+    // MARK: The frame
+
     override func layoutSubviews() {
         super.layoutSubviews()
+        if trayHidden { tray.transform = CGAffineTransform(translationX: 0, y: trayHeightBelowHandle) }
         refresh()
     }
 
@@ -581,11 +941,16 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         defer { CATransaction.commit() }
         guard corners.count == 4 else {
             knob = nil
+            outer = []
+            repeatHandles = []
             frameLayer.path = nil
             frameShade.path = nil
+            gridLayer.path = nil
             handleLayer.path = nil
+            repeatLayer.path = nil
             return
         }
+        outer = gridCorners()
         // The knob stands off the middle of the top edge, away from the centre.
         let mid = CGPoint(x: (corners[0].x + corners[1].x) / 2, y: (corners[0].y + corners[1].y) / 2)
         let c = center(of: corners)
@@ -601,6 +966,15 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         outline.addLine(to: k)
         frameLayer.path = outline
         frameShade.path = outline
+        // The copies' outer edge, dashed.
+        if outer != corners {
+            let g = CGMutablePath()
+            g.addLines(between: outer)
+            g.closeSubpath()
+            gridLayer.path = g
+        } else {
+            gridLayer.path = nil
+        }
         // While tearing, the frame alone, dashed, and no handles.
         if tearing {
             let frame = CGMutablePath()
@@ -610,6 +984,8 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
             frameShade.path = frame
             frameLayer.lineDashPattern = [6, 4]
             handleLayer.path = nil
+            repeatLayer.path = nil
+            repeatHandles = []
             return
         }
         frameLayer.lineDashPattern = nil
@@ -617,16 +993,64 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         for p in corners { handles.addEllipse(in: CGRect(x: p.x - 6, y: p.y - 6, width: 12, height: 12)) }
         handles.addEllipse(in: CGRect(x: k.x - 7, y: k.y - 7, width: 14, height: 14))
         handleLayer.path = handles
+        // The repeat handles: off the copies' outer corners, away from the
+        // middle (the guide being moved has none).
+        guard !editingGuide else {
+            repeatHandles = []
+            repeatLayer.path = nil
+            return
+        }
+        let oc = center(of: outer)
+        repeatHandles = outer.map { p in
+            var d = CGPoint(x: p.x - oc.x, y: p.y - oc.y)
+            let l = hypot(d.x, d.y)
+            d = l > 0.01 ? CGPoint(x: d.x / l, y: d.y / l) : CGPoint(x: 0, y: -1)
+            return CGPoint(x: p.x + d.x * Self.repeatDistance, y: p.y + d.y * Self.repeatDistance)
+        }
+        // Each drawn as a small square holding a 2 x 2 grid.
+        let r = CGMutablePath()
+        for p in repeatHandles {
+            let box = CGRect(x: p.x - 8, y: p.y - 8, width: 16, height: 16)
+            r.addRoundedRect(in: box, cornerWidth: 3, cornerHeight: 3)
+            r.move(to: CGPoint(x: box.midX, y: box.minY + 3))
+            r.addLine(to: CGPoint(x: box.midX, y: box.maxY - 3))
+            r.move(to: CGPoint(x: box.minX + 3, y: box.midY))
+            r.addLine(to: CGPoint(x: box.maxX - 3, y: box.midY))
+        }
+        repeatLayer.path = r
+    }
+
+    /// The piece's axes on screen: a step across and down its width and height.
+    private var axes: (x: CGPoint, y: CGPoint)? {
+        guard corners.count == 4 else { return nil }
+        return (CGPoint(x: corners[1].x - corners[0].x, y: corners[1].y - corners[0].y),
+                CGPoint(x: corners[3].x - corners[0].x, y: corners[3].y - corners[0].y))
+    }
+
+    /// The grid of copies' outer corners on screen (the piece's own with no copies).
+    private func gridCorners() -> [CGPoint] {
+        guard let g = renderer?.pieceStyle?.grid, let a = axes else { return corners }
+        let px = CGPoint(x: a.x.x * CGFloat(1 + g.gap.x), y: a.x.y * CGFloat(1 + g.gap.x))
+        let py = CGPoint(x: a.y.x * CGFloat(1 + g.gap.y), y: a.y.y * CGFloat(1 + g.gap.y))
+        func shifted(_ p: CGPoint, _ i: Int, _ j: Int) -> CGPoint {
+            CGPoint(x: p.x + px.x * CGFloat(i) + py.x * CGFloat(j), y: p.y + px.y * CGFloat(i) + py.y * CGFloat(j))
+        }
+        return [shifted(corners[0], g.columns.lowerBound, g.rows.lowerBound),
+                shifted(corners[1], g.columns.upperBound, g.rows.lowerBound),
+                shifted(corners[2], g.columns.upperBound, g.rows.upperBound),
+                shifted(corners[3], g.columns.lowerBound, g.rows.upperBound)]
     }
 
     private func center(of pts: [CGPoint]) -> CGPoint {
         CGPoint(x: pts.map(\.x).reduce(0, +) / CGFloat(pts.count), y: pts.map(\.y).reduce(0, +) / CGFloat(pts.count))
     }
 
+    /// Inside the piece, or inside its grid of copies.
     private func isInside(_ p: CGPoint) -> Bool {
-        guard corners.count == 4 else { return false }
+        let shape = outer.count == 4 ? outer : corners
+        guard shape.count == 4 else { return false }
         let path = CGMutablePath()
-        path.addLines(between: corners)
+        path.addLines(between: shape)
         path.closeSubpath()
         return path.contains(p)
     }
@@ -634,6 +1058,12 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
     private func grabKind(at p: CGPoint) -> Grab? {
         if let k = knob, hypot(p.x - k.x, p.y - k.y) <= Self.grabRadius { return .turn }
         if corners.contains(where: { hypot(p.x - $0.x, p.y - $0.y) <= Self.grabRadius }) { return .scale }
+        if let i = repeatHandles.indices.min(by: { a, b in
+            hypot(p.x - repeatHandles[a].x, p.y - repeatHandles[a].y) <
+                hypot(p.x - repeatHandles[b].x, p.y - repeatHandles[b].y)
+        }), hypot(p.x - repeatHandles[i].x, p.y - repeatHandles[i].y) <= 24 {
+            return .repeats(corner: i)
+        }
         return isInside(p) ? .move : nil
     }
 
@@ -651,6 +1081,8 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
             grabStart = CGPoint(x: p.x - t.x, y: p.y - t.y)
             grab = grabKind(at: grabStart)
             startPose = r.piecePose
+            startGrid = r.pieceStyle?.grid
+            if grab != nil { r.notePieceEdit() }
         case .changed:
             guard let kind = grab, let start = startPose else { return }
             var pose = start
@@ -664,13 +1096,51 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
             case .turn:
                 let a0 = atan2(grabStart.y - c.y, grabStart.x - c.x), a1 = atan2(p.y - c.y, p.x - c.x)
                 pose.rotation = start.rotation + Float(a1 - a0)
+            case .repeats(let corner):
+                dragRepeats(corner: corner, by: CGPoint(x: p.x - grabStart.x, y: p.y - grabStart.y))
+                return
             }
             r.setPiecePose(pose)
             refresh()
         default:
             grab = nil
             startPose = nil
+            startGrid = nil
         }
+    }
+
+    /// A repeat handle dragged by `d` (view points): copies are added
+    /// (or taken away) that way, one for each step of the piece and its
+    /// spacing the handle has gone, across and down.
+    private func dragRepeats(corner: Int, by d: CGPoint) {
+        guard let r = renderer, var style = r.pieceStyle, let a = axes else { return }
+        let w = hypot(a.x.x, a.x.y), h = hypot(a.y.x, a.y.y)
+        guard w > 0.5, h > 0.5 else { return }
+        let start = startGrid ?? PieceGrid(columns: 0...0, rows: 0...0, gap: Self.usualGap)
+        // Along the piece's own axes, in steps of a copy and its gap.
+        let along = (d.x * a.x.x + d.y * a.x.y) / w / (w * CGFloat(1 + start.gap.x))
+        let down = (d.x * a.y.x + d.y * a.y.y) / h / (h * CGFloat(1 + start.gap.y))
+        // Top left, top right, bottom right, bottom left: which way each grows.
+        let right = corner == 1 || corner == 2, below = corner == 2 || corner == 3
+        var grid = start
+        let nx = Int(along.rounded()), ny = Int(down.rounded())
+        if right {
+            grid.columns = start.columns.lowerBound...max(start.columns.upperBound + nx, 0)
+        } else {
+            grid.columns = min(start.columns.lowerBound + nx, 0)...start.columns.upperBound
+        }
+        if below {
+            grid.rows = start.rows.lowerBound...max(start.rows.upperBound + ny, 0)
+        } else {
+            grid.rows = min(start.rows.lowerBound + ny, 0)...start.rows.upperBound
+        }
+        guard grid.count <= PieceGrid.maxCopies else { return }
+        let next: PieceGrid? = grid.count > 1 ? grid : nil
+        guard next != style.grid else { return }
+        style.grid = next
+        r.setPieceStyle(style)
+        showPanel()
+        refresh()
     }
 
     @objc private func twoFingers(_ g: UIGestureRecognizer) {
@@ -683,6 +1153,7 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         let centroid = g.location(in: self)
         if twoFingerStart == nil, let pose = r.piecePose {
             twoFingerStart = (pose, centroid)
+            r.notePieceEdit()
             // Each gesture counts from here.
             pinch.scale = 1
             twist.rotation = 0
@@ -701,14 +1172,25 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         if grabKind(at: p) == nil { if editingGuide { onGuide?() } else { onPlace?() } }
     }
 
+    @objc private func twoFingerTapped() {
+        onUndo?()
+    }
+
+    /// After Undo: the frame, panel and sliders as the piece now stands.
+    func pieceChanged() {
+        showPanel()
+        refresh()
+    }
+
     func gestureRecognizer(_ g: UIGestureRecognizer,
                            shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
         (g === pinch && other === twist) || (g === twist && other === pinch)
     }
 
     func gestureRecognizer(_ g: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        // The buttons take their own taps.
-        !(touch.view is UIControl) && !(touch.view?.superview is UIControl)
+        // The tray and panel take their own touches.
+        if let v = touch.view, v.isDescendant(of: tray) || v.isDescendant(of: panel) { return false }
+        return !(touch.view is UIControl) && !(touch.view?.superview is UIControl)
     }
 }
 

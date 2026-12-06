@@ -444,7 +444,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         case pieceImage(Piece, image: MTLTexture)
         case place(Piece, at: PiecePose, torn: Bool)
         case pieceAbort(Piece)
-        case tear(Piece, from: SIMD3<Float>, to: SIMD3<Float>, scale: Float)
+        /// Into the tear texture it names (the piece's when it was queued:
+        /// Undo can swap in a new one).
+        case tear(Piece, MTLTexture, from: SIMD3<Float>, to: SIMD3<Float>, scale: Float)
         /// Cut marks as a picture, for a guide (k_pieceRaster).
         case pieceRaster(Piece, completion: (CGImage?) -> Void)
     }
@@ -941,6 +943,11 @@ final class Renderer: NSObject, MTKViewDelegate {
         /// A guide made from cut marks: a picture of marks still on the
         /// page, so releasing it only takes it away.
         var guideOfMarks = false
+        /// Its colour change and repeats (the transform tools): shown while
+        /// it floats and applied where it is placed.
+        var style = PieceStyle()
+        /// What Undo goes back to while it floats, oldest first.
+        var history: [PieceState] = []
 
         init(source: Source, base: MTLTexture, surf: MTLTexture?, stain: MTLTexture?, lead: MTLTexture?,
              mask: MTLTexture?, size: SIMD2<Float>, origin: SIMD2<Int>, pose: PiecePose) {
@@ -955,6 +962,14 @@ final class Renderer: NSObject, MTKViewDelegate {
             self.start = pose
             self.pose = pose
         }
+    }
+
+    /// A floating piece as Undo restores it: where it sat, how many of its
+    /// tears it had, and its colour and repeats.
+    struct PieceState: Equatable {
+        var pose: PiecePose
+        var tears: Int
+        var style: PieceStyle
     }
 
     private var piece: Piece?
@@ -1021,6 +1036,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         if p.isImage {
             releaseGuide()
+            // A guide shows the image as it is: no colour change or repeats.
+            p.style = PieceStyle()
+            p.history = []
             p.isGuide = true
             piece = nil
             guide = p
@@ -1073,7 +1091,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         guard !g.guideOfMarks, case .image(let image) = g.source else { return }
         let k = document.scale
         document.recordImage(image, at: Placement(center: g.pose.center / k, scale: g.pose.scale / k,
-                                                  rotation: g.pose.rotation),
+                                                  rotation: g.pose.rotation, style: g.style),
                              tears: g.tears, time: documentTime(CACurrentMediaTime()))
         edits.append(.place(g, at: g.pose, torn: true))
         needsPresent = true
@@ -1105,7 +1123,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             DispatchQueue.main.async { completion(nil) }
             return
         }
-        bindPiece(enc, p)
+        bindPiece(enc, p, styled: true)
         enc.setTexture(p.tear ?? untorn, index: Int(TEX_PIECE_TEAR))
         enc.setTexture(target, index: Int(TEX_PIECE_IMAGE))
         dispatchRect(enc, "k_pieceRaster", width: w, height: h)
@@ -1200,6 +1218,74 @@ final class Renderer: NSObject, MTKViewDelegate {
         needsPresent = true
     }
 
+    /// The floating piece's colour change and repeats (nil when none floats).
+    var pieceStyle: PieceStyle? { piece?.style }
+
+    /// Recolours or repeats the floating piece (see PieceStyle); shown at
+    /// once, applied when it is placed. Not for the guide being moved.
+    func setPieceStyle(_ style: PieceStyle) {
+        guard let p = piece, p.ready, !p.isGuide else { return }
+        var s = style
+        s.hue = s.hue.isFinite ? min(max(s.hue, -0.5), 0.5) : 0
+        s.tint = s.tint.clamped(lowerBound: SIMD4<Float>(repeating: 0), upperBound: SIMD4<Float>(repeating: 1))
+        if !s.tint.x.isFinite || !s.tint.y.isFinite || !s.tint.z.isFinite || !s.tint.w.isFinite {
+            s.tint = PieceStyle().tint
+        }
+        if var g = s.grid {
+            g.gap = g.gap.clamped(lowerBound: SIMD2<Float>(0, 0), upperBound: SIMD2<Float>(4, 4))
+            if !g.gap.x.isFinite || !g.gap.y.isFinite { g.gap = SIMD2<Float>(0.1, 0.1) }
+            g.columns = min(g.columns.lowerBound, 0)...max(g.columns.upperBound, 0)
+            g.rows = min(g.rows.lowerBound, 0)...max(g.rows.upperBound, 0)
+            s.grid = g.count > 1 && g.count <= PieceGrid.maxCopies ? g : (g.count > 1 ? p.style.grid : nil)
+        }
+        p.style = s
+        needsPresent = true
+    }
+
+    /// Remembers the floating piece as it is now, for Undo: called before
+    /// each change to it (a drag, a pinch, a slider, Copy). One that turns
+    /// out to change nothing is passed over when undoing.
+    func notePieceEdit() {
+        guard let p = piece, p.ready else { return }
+        let now = state(of: p)
+        if p.history.last != now { p.history.append(now) }
+        if p.history.count > 200 { p.history.removeFirst() }
+    }
+
+    private func state(of p: Piece) -> PieceState {
+        PieceState(pose: p.pose, tears: p.tears.count, style: p.style)
+    }
+
+    /// Undo while a piece floats: it goes back to how it was before its
+    /// latest change (where it sat, a tear, its colour or repeats). False
+    /// when there is nothing to take back.
+    @discardableResult
+    func undoPieceEdit() -> Bool {
+        guard let p = piece, p.ready else { return false }
+        tearEnded()
+        let now = state(of: p)
+        while let last = p.history.popLast() {
+            if last == now { continue }
+            p.pose = last.pose
+            p.style = last.style
+            if last.tears < p.tears.count { retear(p, keeping: last.tears) }
+            needsPresent = true
+            return true
+        }
+        return false
+    }
+
+    /// Tears the piece again from whole along its first `n` pulls (Undo).
+    private func retear(_ p: Piece, keeping n: Int) {
+        let kept = Array(p.tears.prefix(max(n, 0)))
+        if kept.isEmpty {
+            p.tears = []
+            p.tear = tearing != nil ? untornTexture(for: p) : nil
+        } else {
+            applyTears(kept, to: p)
+        }
+    }
+
     /// The floating piece's corners in view points, clockwise from its top
     /// left (as it was before turning).
     func pieceCorners(scale: CGFloat) -> [CGPoint]? {
@@ -1214,7 +1300,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         guard let p = piece else { return }
         guard p.ready else { cancelPiece(); return }
         tearEnded()
-        if case .lift = p.source, p.pose == p.start, p.tears.isEmpty { cancelPiece(); return }
+        if case .lift = p.source, p.pose == p.start, p.tears.isEmpty, p.style.isPlain { cancelPiece(); return }
         piece = nil
         tearing = nil
         let time = documentTime(CACurrentMediaTime())
@@ -1222,11 +1308,13 @@ final class Renderer: NSObject, MTKViewDelegate {
         switch p.source {
         case .lift(let outline):
             document.recordLift(outline: outline.map { $0 / k },
-                                to: Placement(center: p.pose.center / k, scale: p.pose.scale, rotation: p.pose.rotation),
+                                to: Placement(center: p.pose.center / k, scale: p.pose.scale, rotation: p.pose.rotation,
+                                              style: p.style),
                                 mode: p.copied ? .copy : .move, tears: p.tears, time: time)
         case .image(let image):
             document.recordImage(image, at: Placement(center: p.pose.center / k, scale: p.pose.scale / k,
-                                                      rotation: p.pose.rotation), tears: p.tears, time: time)
+                                                      rotation: p.pose.rotation, style: p.style),
+                                 tears: p.tears, time: time)
         }
         edits.append(.place(p, at: p.pose, torn: true))
         needsPresent = true
@@ -1329,6 +1417,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         let points = tearSize * (0.4 + 1.2 * min(max(force, 0), 1)) / (1 + speed / 1800)
         let r = points * Float(scale) / max(displayMapping().scale, 1e-4) / k / p.tearUnit
         guard r.isFinite, q.x.isFinite, q.y.isFinite else { return }
+        if t.pull.isEmpty { notePieceEdit() }
         t.radius = t.pull.isEmpty ? r : t.radius * 0.75 + r * 0.25
         let point = SIMD3<Float>(q.x, q.y, t.radius)
         if let prev = t.pull.last {
@@ -1372,7 +1461,8 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     /// One stretch of a pull, torn on the GPU with the next frame.
     private func tear(_ p: Piece, from a: SIMD3<Float>, to b: SIMD3<Float>, scale: Float) {
-        enqueue(.tear(p, from: a, to: b, scale: scale))
+        guard let tex = p.tear else { return }
+        enqueue(.tear(p, tex, from: a, to: b, scale: scale))
     }
 
     /// Tears the stretch of a pull from `a` to `b` (tear units: x, y and
@@ -1380,9 +1470,9 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// least of what was left and what this leaves, so pulls and stretches
     /// can come in any order and tear the same (splat::tearLeft has the
     /// look). Over the piece pixels within its reach only.
-    private func encodeTear(_ enc: MTLComputeCommandEncoder, piece p: Piece, from a: SIMD3<Float>,
-                            to b: SIMD3<Float>, scale: Float) {
-        guard let tex = p.tear, let r = Renderer.tearRect(width: tex.width, height: tex.height, unit: p.tearUnit,
+    private func encodeTear(_ enc: MTLComputeCommandEncoder, piece p: Piece, into tex: MTLTexture,
+                            from a: SIMD3<Float>, to b: SIMD3<Float>, scale: Float) {
+        guard let r = Renderer.tearRect(width: tex.width, height: tex.height, unit: p.tearUnit,
                                                          origin: p.tearOrigin, from: a, to: b,
                                                          scale: scale) else { return }
         var T = SplatTearUniforms()
@@ -1431,18 +1521,25 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     /// The piece's corners in canvas pixels, clockwise from its top left,
     /// where it sits or at `pose`.
-    private static func corners(of p: Piece, at pose: PiecePose? = nil) -> [SIMD2<Float>] {
+    private static func corners(of p: Piece, at pose: PiecePose? = nil, grid: PieceGrid? = nil) -> [SIMD2<Float>] {
         let pose = pose ?? p.pose
         let c = cos(pose.rotation) * pose.scale, s = sin(pose.rotation) * pose.scale
         let h = p.size * 0.5
-        return [SIMD2(-h.x, -h.y), SIMD2(h.x, -h.y), SIMD2(h.x, h.y), SIMD2(-h.x, h.y)].map { q in
+        var lo = -h, hi = h
+        if let g = grid {
+            // The copies' outer corners.
+            let pitch = p.size * (SIMD2<Float>(1, 1) + g.gap)
+            lo += pitch * SIMD2<Float>(Float(g.columns.lowerBound), Float(g.rows.lowerBound))
+            hi += pitch * SIMD2<Float>(Float(g.columns.upperBound), Float(g.rows.upperBound))
+        }
+        return [SIMD2(lo.x, lo.y), SIMD2(hi.x, lo.y), SIMD2(hi.x, hi.y), SIMD2(lo.x, hi.y)].map { q in
             pose.center + SIMD2(c * q.x - s * q.y, s * q.x + c * q.y)
         }
     }
 
     /// The canvas pixels the piece placed at `pose` can touch.
-    private func placedRect(_ p: Piece, at pose: PiecePose) -> PixelRect {
-        let pts = Renderer.corners(of: p, at: pose)
+    private func placedRect(_ p: Piece, at pose: PiecePose, styled: Bool = false) -> PixelRect {
+        let pts = Renderer.corners(of: p, at: pose, grid: styled ? p.style.grid : nil)
         let lo = pts.reduce(SIMD2<Float>(repeating: .infinity)) { pointwiseMin($0, $1) }
         let hi = pts.reduce(SIMD2<Float>(repeating: -.infinity)) { pointwiseMax($0, $1) }
         guard lo.x.isFinite, hi.x.isFinite, lo.y.isFinite, hi.y.isFinite else {
@@ -1453,7 +1550,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                          y1: min(Int(hi.y.rounded(.up)) + 2, canvasHeight))
     }
 
-    private func pieceUniforms(_ p: Piece, at pose: PiecePose? = nil) -> SplatPieceUniforms {
+    private func pieceUniforms(_ p: Piece, at pose: PiecePose? = nil, styled: Bool = false) -> SplatPieceUniforms {
         let pose = pose ?? p.pose
         var P = SplatPieceUniforms()
         let scale = max(pose.scale, 1e-4)
@@ -1465,6 +1562,15 @@ final class Renderer: NSObject, MTKViewDelegate {
         P.origin = SIMD2<Int32>(Int32(p.origin.x), Int32(p.origin.y))
         P.taps = Int32(min(4, max(1, Int((1 / scale - 0.01).rounded(.up)))))
         P.image = p.isImage ? 1 : 0
+        if styled {
+            P.hue = p.style.hue
+            P.tint = p.style.tint
+            if let g = p.style.grid, g.count > 1 {
+                P.pitch = p.size * (SIMD2<Float>(1, 1) + g.gap)
+                P.grid = SIMD4<Int32>(Int32(g.columns.lowerBound), Int32(g.rows.lowerBound),
+                                      Int32(g.columns.upperBound), Int32(g.rows.upperBound))
+            }
+        }
         return P
     }
 
@@ -1595,8 +1701,15 @@ final class Renderer: NSObject, MTKViewDelegate {
         return PlacedImage(data: [UInt8](out as Data), width: w, height: h)
     }
 
+    /// Takes back the latest stroke, Dry, move or placement. While a piece
+    /// floats, its own changes instead; with none left, cut marks go back
+    /// and a pasted image goes (the guide being moved stays).
     func undo() {
-        guard replay == nil, piece == nil else { return }
+        if let p = piece {
+            if !undoPieceEdit(), p.ready, !p.isGuide { cancelPiece() }
+            return
+        }
+        guard replay == nil else { return }
         if strokes.isActive { strokeEnded(nil) }
         document.undo()
         enqueue(.undo)
@@ -2147,6 +2260,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 if let made = makeImagePiece(image) {
                     made.piece.pose = PiecePose(center: at.center * r.doc.scale, scale: at.scale * r.doc.scale,
                                                 rotation: at.rotation)
+                    made.piece.style = at.style
                     applyTears(tears, to: made.piece)
                     enqueue(.pieceImage(made.piece, image: made.texture))
                     enqueue(.place(made.piece, at: made.piece.pose, torn: true))
@@ -2156,6 +2270,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 if let p = makeLiftPiece(outline: outline.map { $0 * r.doc.scale }) {
                     let pose = PiecePose(center: to.center * r.doc.scale, scale: to.scale, rotation: to.rotation)
                     p.tearUnit = r.doc.scale
+                    p.style = to.style
                     applyTears(tears, to: p)
                     enqueue(.lift(p, completion: nil))
                     switch mode {
@@ -2386,8 +2501,8 @@ final class Renderer: NSObject, MTKViewDelegate {
                 compute?.endEncoding()
                 compute = nil
                 encodePieceRaster(cb, piece: p, completion: completion)
-            case .tear(let p, let a, let b, let scale):
-                encodeTear(encoder(), piece: p, from: a, to: b, scale: scale)
+            case .tear(let p, let tex, let a, let b, let scale):
+                encodeTear(encoder(), piece: p, into: tex, from: a, to: b, scale: scale)
             case .place(let p, let pose, let torn):
                 metrics?.touchdowns.removeAll()
                 encodePlace(cb, compute: &compute, piece: p, at: pose, torn: torn)
@@ -2519,12 +2634,16 @@ final class Renderer: NSObject, MTKViewDelegate {
                     if let t = guideTint { du.guideTint = SIMD4<Float>(Renderer.linear(t), 1) }
                 }
                 if let f = floating {
-                    let P = pieceUniforms(f.0)
+                    let P = pieceUniforms(f.0, styled: true)
                     du.floating = 1
                     du.pieceCenter = P.center
                     du.pieceAxisX = P.axisX
                     du.pieceAxisY = P.axisY
                     du.pieceSize = P.size
+                    du.pieceTint = P.tint
+                    du.pieceHue = P.hue
+                    du.piecePitch = P.pitch
+                    du.pieceGrid = P.grid
                 }
                 re.setRenderPipelineState(pipe)
                 re.setFragmentBytes(&du, length: MemoryLayout<SplatDisplayUniforms>.stride, index: 0)
@@ -3432,8 +3551,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         oilTiles.clear()
     }
 
-    private func bindPiece(_ enc: MTLComputeCommandEncoder, _ p: Piece, at pose: PiecePose? = nil) {
-        var P = pieceUniforms(p, at: pose)
+    private func bindPiece(_ enc: MTLComputeCommandEncoder, _ p: Piece, at pose: PiecePose? = nil,
+                           styled: Bool = false) {
+        var P = pieceUniforms(p, at: pose, styled: styled)
         enc.setBytes(&P, length: MemoryLayout<SplatPieceUniforms>.stride, index: Int(BUF_PIECE))
         let empty = emptyPiece ?? p.base
         enc.setTexture(p.base, index: Int(TEX_PIECE_BASE))
@@ -3502,14 +3622,16 @@ final class Renderer: NSObject, MTKViewDelegate {
                              at pose: PiecePose, torn: Bool) {
         guard canvasWidth > 0 else { return }
         if p.isImage { openUndoLevel() }
-        let rect = placedRect(p, at: pose)
+        // Where it is placed (torn), with its colour and repeats; put back
+        // (Copy's original, Cancel), as it was.
+        let rect = placedRect(p, at: pose, styled: torn)
         encodeDryEverything(cb, compute: &compute, saving: rect)
         guard !rect.isEmpty else { return }
         var tiles: [UInt32] = []
         grid.forEachTile(rect) { tiles.append(grid.packed($0)) }
         let enc = compute!
         setUniforms(enc, uniforms())
-        bindPiece(enc, p, at: pose)
+        bindPiece(enc, p, at: pose, styled: torn)
         enc.setTexture(torn ? p.tear ?? untorn : untorn, index: Int(TEX_PIECE_TEAR))
         bindPieceCanvas(enc)
         upload(tiles, to: enc, index: Int(BUF_TILES))

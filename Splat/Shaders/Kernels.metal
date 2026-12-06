@@ -1072,6 +1072,7 @@ kernel void k_pieceRaster(constant SplatPieceUniforms& P            [[buffer(BUF
     piece.surf = pSurf.read(gid) * left;
     piece.stain = pStain.read(gid) * left;
     piece.lead = pLead.read(gid) * left;
+    piece = splat::pieceAdjusted(piece, P.hue, P.tint);
     float4 look = splat::pieceLook(piece);
     float a = saturate(1.0f - look.w);
     float3 rgb = a > 1e-4f ? splat::linearToSrgb(saturate(max(look.xyz, float3(0.0f)) / a)) * a : float3(0.0f);
@@ -1120,6 +1121,7 @@ static inline splat::Piece samplePiece(float2 cp, constant SplatPieceUniforms& P
             float2 o = (splat::f2(float(i), float(j)) + 0.5f) / float(n) - 0.5f;
             float2 d = cp + o - P.center;
             float2 q = splat::f2(dot(P.axisX, d), dot(P.axisY, d)) + P.size * 0.5f;
+            q = splat::pieceRepeat(q, P.size, P.pitch, P.grid);
             float2 uv = q / P.size;
             float left = pTear.sample(e, uv).x;
             acc.base += pBase.sample(s, uv) * left;
@@ -1132,7 +1134,7 @@ static inline splat::Piece samplePiece(float2 cp, constant SplatPieceUniforms& P
     }
     float k = 1.0f / float(n * n);
     acc.base *= k; acc.surf *= k; acc.stain *= k; acc.lead *= k;
-    return acc;
+    return splat::pieceAdjusted(acc, P.hue, P.tint);
 }
 
 // Places the piece where it has been moved, turned and scaled to. Over
@@ -1391,6 +1393,7 @@ fragment float4 f_display(DisplayVertexOut in                     [[stage_in]],
         constexpr sampler s(filter::linear, address::clamp_to_zero);
         float2 d = cp - D.pieceCenter;
         float2 q = splat::f2(dot(D.pieceAxisX, d), dot(D.pieceAxisY, d)) + D.pieceSize * 0.5f;
+        q = splat::pieceRepeat(q, D.pieceSize, D.piecePitch, D.pieceGrid);
         if (q.x > -2.0f && q.y > -2.0f && q.x < D.pieceSize.x + 2.0f && q.y < D.pieceSize.y + 2.0f) {
             float2 uv = q / D.pieceSize;
             // What tearing has left of it (see samplePiece).
@@ -1401,6 +1404,7 @@ fragment float4 f_display(DisplayVertexOut in                     [[stage_in]],
             piece.surf = pSurf.sample(s, uv) * left;
             piece.stain = pStain.sample(s, uv) * left;
             piece.lead = pLead.sample(s, uv) * left;
+            piece = splat::pieceAdjusted(piece, D.pieceHue, D.pieceTint);
             if (!splat::pieceIsEmpty(piece)) {
                 float4 look = splat::pieceLook(piece);
                 float3 under = splat::srgbToLinear(c.xyz);

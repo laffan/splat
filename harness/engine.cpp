@@ -1072,6 +1072,7 @@ void Engine::placePiece(const PieceTex& piece)
                     float2 o = (f2(float(i), float(j)) + 0.5f) / float(n) - 0.5f;
                     float2 d = f2(float(x), float(y)) + 0.5f + o - P.center;
                     float2 q = f2(splat::dot(P.axisX, d), splat::dot(P.axisY, d)) + P.size * 0.5f;
+                    q = splat::pieceRepeat(q, P.size, P.pitch, P.grid);
                     float2 uv = q / P.size;
                     acc.base += sampleZero(piece.base, uv);
                     if (P.image == 0) {
@@ -1082,6 +1083,7 @@ void Engine::placePiece(const PieceTex& piece)
                 }
             float k = 1.0f / float(n * n);
             acc.base *= k; acc.surf *= k; acc.stain *= k; acc.lead *= k;
+            acc = splat::pieceAdjusted(acc, P.hue, P.tint);
             if (splat::pieceIsEmpty(acc)) continue;
             splat::PieceCanvas cv{base.read(x, y), surf.read(x, y), stain.read(x, y), lead.read(x, y),
                                   soluble.read(x, y).x};

@@ -267,7 +267,13 @@ typedef struct {
     float guide;             // 1: a guide is shown
     float guideOpacity;
     simd_float2 turnPivot;
-} SplatDisplayUniforms;      // 192 bytes
+    // The floating piece's colour and repeats, as SplatPieceUniforms'.
+    simd_float4 pieceTint;
+    simd_float2 piecePitch;
+    float pieceHue;
+    float pieceGridPad0;
+    simd_int4 pieceGrid;
+} SplatDisplayUniforms;      // 240 bytes
 
 // ---------------------------------------------------------------------------
 // A piece being lifted or placed (k_liftPiece, k_pieceFromImage,
@@ -282,7 +288,17 @@ typedef struct {
     simd_int2 origin;        // k_liftPiece: canvas pixel of piece pixel (0, 0)
     int   taps;              // k_placePiece: n x n samples per canvas pixel (shrinking)
     int   image;             // 1: only TEX_PIECE_BASE holds anything (a pasted image)
-} SplatPieceUniforms;        // 48 bytes
+    // Where it is placed or shown (k_placePiece, k_pieceRaster): its
+    // colour turned by `hue` (turns) and tinted (rgb sRGB, a = how far),
+    // see splat::pieceAdjusted; and repeated in a grid of copies `pitch`
+    // piece pixels apart, columns grid.x...grid.z and rows grid.y...grid.w
+    // (see splat::pieceRepeat; all zero: the piece alone).
+    simd_float4 tint;
+    simd_float2 pitch;
+    float hue;
+    float piecePad0;
+    simd_int4 grid;
+} SplatPieceUniforms;        // 96 bytes
 
 // ---------------------------------------------------------------------------
 // The tear tool (k_tear): one stretch of a pull from a to b (x, y and the

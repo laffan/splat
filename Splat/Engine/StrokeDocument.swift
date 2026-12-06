@@ -70,19 +70,63 @@ public struct RecordedStroke {
 }
 
 /// Where a piece lands: its centre in reference pixels, its scale and how
-/// far it is turned (radians, clockwise on screen).
+/// far it is turned (radians, clockwise on screen), and how it was
+/// recoloured and repeated.
 public struct Placement: Equatable {
     public var center: SIMD2<Float>
     /// Lifted marks: times their size. An image: reference pixels per
     /// image pixel.
     public var scale: Float
     public var rotation: Float
+    public var style: PieceStyle
 
-    public init(center: SIMD2<Float>, scale: Float, rotation: Float) {
+    public init(center: SIMD2<Float>, scale: Float, rotation: Float, style: PieceStyle = PieceStyle()) {
         self.center = center
         self.scale = scale
         self.rotation = rotation
+        self.style = style
     }
+}
+
+/// The transform tools' colour change and repeats for a placed piece. Once
+/// placed, the copies are marks like any others.
+public struct PieceStyle: Equatable {
+    /// How far its colours turn round the wheel (turns, -0.5...0.5;
+    /// positive goes red to yellow to green).
+    public var hue: Float
+    /// A tint (sRGB) and how far it goes (w, 0...1): its middle tones take
+    /// the tint, its darks stay dark and its lights light.
+    public var tint: SIMD4<Float>
+    /// Copies laid in a grid with the piece, nil: the piece alone.
+    public var grid: PieceGrid?
+
+    public init(hue: Float = 0, tint: SIMD4<Float> = SIMD4<Float>(1, 1, 1, 0), grid: PieceGrid? = nil) {
+        self.hue = hue
+        self.tint = tint
+        self.grid = grid
+    }
+
+    public var isPlain: Bool { hue == 0 && tint.w == 0 && grid == nil }
+}
+
+/// A grid of copies of a piece, on the piece's own axes (turned with it):
+/// columns `columns` (0 is the piece itself; negative ones to its left)
+/// and rows `rows` (negative ones above it), `gap` apart as fractions of
+/// the piece's width and height.
+public struct PieceGrid: Equatable {
+    public var columns: ClosedRange<Int>
+    public var rows: ClosedRange<Int>
+    public var gap: SIMD2<Float>
+
+    public init(columns: ClosedRange<Int>, rows: ClosedRange<Int>, gap: SIMD2<Float>) {
+        self.columns = columns
+        self.rows = rows
+        self.gap = gap
+    }
+
+    public var count: Int { columns.count * rows.count }
+    /// The most copies a grid holds (the piece among them).
+    public static let maxCopies = 400
 }
 
 /// What the scissors did with the marks they lifted.
@@ -505,9 +549,11 @@ extension StrokeDocument {
     // (event 7: a lift with its mode; a plain move is still event 6).
     // 6: torn pieces (events 8 and 9: an image or a lift with its tears).
     // 7: each pull's tear scale (an f32 after its point count).
+    // 8: recoloured and repeated pieces (events 10 and 11: an image or a
+    // lift with its tears and its style; see write(_ style:)).
     // A document with no tears is still written as version 5, so the
     // versions before tearing still open it.
-    private static let fileVersion: UInt32 = 7
+    private static let fileVersion: UInt32 = 8
 
     public enum FileError: Error { case notADocument, newerVersion, damaged }
 
@@ -519,7 +565,13 @@ extension StrokeDocument {
             default: return false
             }
         }
-        w.u32(Self.magic); w.u32(torn ? Self.fileVersion : 5)
+        let styled = events.contains { e in
+            switch e {
+            case .image(_, let at, _, _), .lift(_, let at, _, _, _): return !at.style.isPlain
+            default: return false
+            }
+        }
+        w.u32(Self.magic); w.u32(styled ? Self.fileVersion : torn ? 7 : 5)
         withUnsafeBytes(of: id.uuid) { w.data.append(contentsOf: $0) }
         w.f64(modified.timeIntervalSince1970)
         w.string(name)
@@ -553,6 +605,19 @@ extension StrokeDocument {
                 w.u8(3); w.f32(seconds ?? .nan); w.f64(time)
             case .move(let offset, let time):
                 w.u8(4); w.f32(offset.x); w.f32(offset.y); w.f64(time)
+            case .image(let image, let at, let tears, let time) where !at.style.isPlain:
+                w.u8(10); Self.write(at, to: &w); Self.write(at.style, to: &w)
+                w.u32(UInt32(image.width)); w.u32(UInt32(image.height))
+                w.u32(UInt32(image.data.count)); w.data.append(contentsOf: image.data)
+                Self.write(tears, to: &w)
+                w.f64(time)
+            case .lift(let outline, let to, let mode, let tears, let time) where !to.style.isPlain:
+                w.u8(11); w.u8(mode.rawValue)
+                Self.write(to, to: &w); Self.write(to.style, to: &w)
+                w.u32(UInt32(outline.count))
+                for p in outline { w.f32(p.x); w.f32(p.y) }
+                Self.write(tears, to: &w)
+                w.f64(time)
             case .image(let image, let at, let tears, let time):
                 w.u8(tears.isEmpty ? 5 : 8); Self.write(at, to: &w)
                 w.u32(UInt32(image.width)); w.u32(UInt32(image.height))
@@ -636,21 +701,23 @@ extension StrokeDocument {
                 let offset = SIMD2<Float>(try r.f32(), try r.f32())
                 guard offset.x.isFinite, offset.y.isFinite else { throw FileError.damaged }
                 doc.append(.move(offset: offset, time: try r.f64()), undoable: false)
-            case 5, 8:
-                let at = try readPlacement(&r)
+            case 5, 8, 10:
+                var at = try readPlacement(&r)
+                if tag == 10 { at.style = try readStyle(&r) }
                 let width = Int(try r.u32()), height = Int(try r.u32())
                 let n = Int(try r.u32())
                 guard width > 0, height > 0, n <= r.remaining else { throw FileError.damaged }
                 let image = PlacedImage(data: try r.bytes(n), width: width, height: height)
-                let tears = tag == 8 ? try readTears(&r, scaled: version >= 7) : []
+                let tears = tag != 5 ? try readTears(&r, scaled: version >= 7) : []
                 doc.append(.image(image, at: at, tears: tears, time: try r.f64()), undoable: false)
-            case 6, 7, 9:
+            case 6, 7, 9, 11:
                 var mode = LiftMode.move
                 if tag != 6 {
                     guard let m = LiftMode(rawValue: try r.u8()) else { throw FileError.damaged }
                     mode = m
                 }
-                let to = try readPlacement(&r)
+                var to = try readPlacement(&r)
+                if tag == 11 { to.style = try readStyle(&r) }
                 let n = Int(try r.u32())
                 guard n >= 3, n <= r.remaining / 8 else { throw FileError.damaged }
                 var outline: [SIMD2<Float>] = []
@@ -660,7 +727,7 @@ extension StrokeDocument {
                     guard p.x.isFinite, p.y.isFinite else { throw FileError.damaged }
                     outline.append(p)
                 }
-                let tears = tag == 9 ? try readTears(&r, scaled: version >= 7) : []
+                let tears = tag >= 9 ? try readTears(&r, scaled: version >= 7) : []
                 doc.append(.lift(outline: outline, to: to, mode: mode, tears: tears, time: try r.f64()),
                            undoable: false)
             default:
@@ -676,6 +743,39 @@ extension StrokeDocument {
 extension StrokeDocument {
     fileprivate static func write(_ p: Placement, to w: inout ByteWriter) {
         w.f32(p.center.x); w.f32(p.center.y); w.f32(p.scale); w.f32(p.rotation)
+    }
+
+    /// The hue (f32), the tint (4 f32), then a u8: 1 when a grid follows
+    /// (its first and last column and row, 4 i32, and its gap, 2 f32).
+    fileprivate static func write(_ style: PieceStyle, to w: inout ByteWriter) {
+        w.f32(style.hue)
+        for i in 0..<4 { w.f32(style.tint[i]) }
+        if let g = style.grid {
+            w.u8(1)
+            for v in [g.columns.lowerBound, g.columns.upperBound, g.rows.lowerBound, g.rows.upperBound] {
+                w.i32(Int32(v))
+            }
+            w.f32(g.gap.x); w.f32(g.gap.y)
+        } else {
+            w.u8(0)
+        }
+    }
+
+    fileprivate static func readStyle(_ r: inout ByteReader) throws -> PieceStyle {
+        var style = PieceStyle()
+        style.hue = try r.f32()
+        for i in 0..<4 { style.tint[i] = try r.f32() }
+        guard style.hue.isFinite, style.tint.x.isFinite, style.tint.y.isFinite, style.tint.z.isFinite,
+              style.tint.w.isFinite else { throw FileError.damaged }
+        if try r.u8() != 0 {
+            let c0 = Int(try r.i32()), c1 = Int(try r.i32()), r0 = Int(try r.i32()), r1 = Int(try r.i32())
+            let gap = SIMD2<Float>(try r.f32(), try r.f32())
+            guard c0 <= 0, c1 >= 0, r0 <= 0, r1 >= 0, c1 - c0 < PieceGrid.maxCopies, r1 - r0 < PieceGrid.maxCopies,
+                  (c1 - c0 + 1) * (r1 - r0 + 1) <= PieceGrid.maxCopies,
+                  gap.x.isFinite, gap.y.isFinite, gap.x >= 0, gap.y >= 0 else { throw FileError.damaged }
+            style.grid = PieceGrid(columns: c0...c1, rows: r0...r1, gap: gap)
+        }
+        return style
     }
 
     fileprivate static func write(_ tears: [TearStroke], to w: inout ByteWriter) {

@@ -339,6 +339,7 @@ final class CanvasViewController: UIViewController {
         pieceOverlay.onRemove = { [weak self] in self?.removePiece() }
         pieceOverlay.onTear = { [weak self] in self?.toggleTearing() }
         pieceOverlay.onGuide = { [weak self] in self?.createGuide() }
+        pieceOverlay.onUndo = { [weak self] in self?.undoTapped() }
         guideOverlay.renderer = r
         guideOverlay.frame = cv.bounds
         guideOverlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -1952,6 +1953,7 @@ final class CanvasViewController: UIViewController {
         placing = true
         updateCanvasGestures()
         guideOverlay.closePanel()
+        pieceOverlay.reset()
         pieceOverlay.update(cut: r.pieceIsCut, copied: r.pieceIsCopied, tearing: false, guide: r.pieceIsGuide)
         pieceOverlay.isHidden = false
         pieceOverlay.refresh()
@@ -2107,14 +2109,18 @@ final class CanvasViewController: UIViewController {
         place.discoverabilityTitle = "Place"
         let cancel = UIKeyCommand(input: UIKeyCommand.inputEscape, modifierFlags: [], action: #selector(cancelKey))
         cancel.discoverabilityTitle = "Cancel"
-        guard renderer?.pieceIsCut == true else { return [place, cancel] }
+        let undo = UIKeyCommand(input: "z", modifierFlags: .command, action: #selector(undoKey))
+        undo.discoverabilityTitle = "Undo"
+        guard renderer?.pieceIsCut == true else { return [place, cancel, undo] }
         // Cut marks: Delete removes them, Command-D copies them.
         let remove = UIKeyCommand(input: "\u{8}", modifierFlags: [], action: #selector(removeKey))
         remove.discoverabilityTitle = "Remove"
         let copy = UIKeyCommand(input: "d", modifierFlags: .command, action: #selector(copyKey))
         copy.discoverabilityTitle = "Copy"
-        return [place, cancel, copy, remove]
+        return [place, cancel, undo, copy, remove]
     }
+
+    @objc private func undoKey() { undoTapped() }
 
     @objc private func placeKey() { finishPlacing(apply: true) }
     @objc private func cancelKey() { finishPlacing(apply: false) }
@@ -3159,7 +3165,22 @@ final class CanvasViewController: UIViewController {
         g.setTranslation(.zero, in: cv)
     }
 
-    @objc private func undoTapped() { renderer?.undo() }
+    /// Undo. While a piece floats, its own latest change goes back (a
+    /// move, a tear, its colour or copies); with none left, it is dropped
+    /// as Cancel drops it.
+    @objc private func undoTapped() {
+        guard let r = renderer else { return }
+        r.undo()
+        if placing {
+            if r.isPlacing {
+                pieceOverlay.update(cut: r.pieceIsCut, copied: r.pieceIsCopied, tearing: r.isTearing,
+                                    guide: r.pieceIsGuide)
+                pieceOverlay.pieceChanged()
+            } else {
+                pieceEnded()
+            }
+        }
+    }
 
     @objc private func twoFingerTapped() {
         // Fingers resting on the glass while the Pencil draws are not an undo.
