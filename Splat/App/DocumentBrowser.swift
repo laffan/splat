@@ -4,14 +4,14 @@
 // Drawings returns to. Notebooks lie closed at the top, each drawn as a
 // leather notebook the shape of its folded page (NotebookCover, from three
 // pictures in Assets.xcassets/Notebook); the scraps lie in a loose pile
-// under them. The covers and pictures alone show; a pointer or a hovering
-// Pencil over one shows its name and size, and on a notebook a Pages
-// link that turns the cover into a list of its pages to open one at.
-// Tap one to open it (a notebook at the page last open), with its cover
-// or picture and the progress shown over the desk until it is ready.
-// Hold a scrap for Export, Rename and Delete, a notebook for Decorate
-// (paint its cover in oils, CoverDecoratorViewController), Rename and
-// Delete; move the finger while holding to put the desk in order, as the
+// under them. The covers and pictures alone show (a pointer or a hovering
+// Pencil over one makes it glow). Tap one to open it (a notebook at the
+// page last open), with its cover or picture and the progress shown over
+// the desk until it is ready. Hold a scrap for View Info, Export, Rename
+// and Delete, a notebook for View Info, Pages (its cover turns into a list
+// of its pages to open one at), Decorate (paint its cover in oils,
+// CoverDecoratorViewController), Rename and Delete; move the finger while
+// holding to put the desk in order, as the
 // brush presets are: everything jiggles, each with a delete badge, and a
 // tap on the desk ends it. New starts a notebook or a scrap.
 
@@ -623,8 +623,17 @@ final class DocumentBrowserViewController: UIViewController, UIContextMenuIntera
               !v.ownsTouch(at: location) else { return nil }
         switch v.item {
         case .notebook(let n):
-            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
-                UIMenu(children: [
+            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self, weak v] _ in
+                guard let v = v else { return nil }
+                return UIMenu(children: [
+                    UIAction(title: "View Info", image: UIImage(systemName: "info.circle")) { _ in
+                        self?.showInfo(for: v.item, from: v)
+                    },
+                    UIAction(title: "Pages", image: UIImage(systemName: "book.pages")) { _ in
+                        guard let self = self else { return }
+                        // After the menu has gone, so the list isn't under it.
+                        DispatchQueue.main.async { self.togglePages(v) }
+                    },
                     UIAction(title: "Decorate", image: UIImage(systemName: "paintbrush.pointed")) { _ in
                         self?.onDecorate?(n.id)
                     },
@@ -642,6 +651,10 @@ final class DocumentBrowserViewController: UIViewController, UIContextMenuIntera
                     UIAction(title: "PNG, transparent") { _ in self?.onExport?(e.id, true, source()) },
                 ])
                 return UIMenu(children: [
+                    UIAction(title: "View Info", image: UIImage(systemName: "info.circle")) { _ in
+                        guard let v = v else { return }
+                        self?.showInfo(for: v.item, from: v)
+                    },
                     export,
                     UIAction(title: "Rename", image: UIImage(systemName: "pencil")) { _ in self?.askRename(e) },
                     UIAction(title: "Delete", image: UIImage(systemName: "trash"), attributes: .destructive) { _ in
@@ -664,6 +677,76 @@ final class DocumentBrowserViewController: UIViewController, UIContextMenuIntera
                                 dismissalPreviewForItemWithIdentifier identifier: any NSCopying) -> UITargetedPreview? {
         guard let v = interaction.view as? DeskItemView, v.window != nil else { return nil }
         return UITargetedPreview(view: v, parameters: v.menuParameters())
+    }
+
+    // MARK: Info
+
+    /// View Info: what a notebook or scrap is, in a popover beside it.
+    private func showInfo(for item: DocumentLibrary.Item, from v: UIView) {
+        // The library's copy: the item on the desk may be older.
+        let rows = infoRows(item)
+        let title: String
+        switch item {
+        case .notebook(let n): title = library.notebook(n.id)?.name ?? n.name
+        case .scrap(let e): title = library.entry(e.id)?.name ?? e.name
+        }
+        let info = InfoViewController(title: title, rows: rows)
+        info.modalPresentationStyle = .popover
+        if let pop = info.popoverPresentationController {
+            pop.sourceView = v
+            pop.sourceRect = v.bounds.insetBy(dx: DeskItemView.pad, dy: DeskItemView.pad)
+            pop.permittedArrowDirections = [.left, .right, .up, .down]
+        }
+        // After the menu has gone.
+        DispatchQueue.main.async { [weak self] in self?.present(info, animated: true) }
+    }
+
+    private static let infoDate: DateFormatter = {
+        let f = DateFormatter()
+        f.dateStyle = .long
+        f.timeStyle = .short
+        return f
+    }()
+
+    private static func bytesText(_ n: Int) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(n), countStyle: .file)
+    }
+
+    private static func dateText(_ d: Date?) -> String {
+        d.map { infoDate.string(from: $0) } ?? "Not recorded"
+    }
+
+    /// A drawing's or notebook's details, label and value.
+    private func infoRows(_ item: DocumentLibrary.Item) -> [(String, String)] {
+        switch item {
+        case .notebook(let old):
+            let n = library.notebook(old.id) ?? old
+            let c = n.canvasSize
+            var rows: [(String, String)] = [("Kind", "Notebook")]
+            rows.append(("Pages", "\(n.pages.count)"))
+            if let dpi = n.dpi, dpi > 0 {
+                rows.append(("Page size", Self.sizeText(n)))
+            }
+            // A spread is two pages side by side.
+            rows.append(("Spread", "\(c.width) × \(c.height) px"))
+            rows.append(("Page", "\(c.width / 2) × \(c.height) px"))
+            rows.append(("File size", Self.bytesText(library.bytesOnDisk(n.id))))
+            rows.append(("Created", Self.dateText(n.created)))
+            let edited = n.pages.compactMap { library.entry($0)?.modified }.max() ?? n.modified
+            rows.append(("Last edited", Self.dateText(max(edited, n.modified))))
+            if let cover = n.cover { rows.append(("Cover decorated", Self.dateText(cover))) }
+            return rows
+        case .scrap(let old):
+            let e = library.entry(old.id) ?? old
+            var rows: [(String, String)] = [("Kind", "Scrap")]
+            rows.append(("Dimensions", "\(e.width) × \(e.height) px"))
+            let mp = Double(e.width * e.height) / 1_000_000
+            rows.append(("Megapixels", String(format: "%.1f", mp)))
+            rows.append(("File size", Self.bytesText(library.bytesOnDisk(e.id))))
+            rows.append(("Created", Self.dateText(e.created)))
+            rows.append(("Last edited", Self.dateText(e.modified)))
+            return rows
+        }
     }
 
     private func askDelete(_ item: DocumentLibrary.Item) {
@@ -727,9 +810,8 @@ final class DocumentBrowserViewController: UIViewController, UIContextMenuIntera
 /// One thing on the desk: a notebook's cover, or a scrap's picture on a
 /// card of paper. Its view has room all round its `body` for the shadow,
 /// so a glow or a lifted preview is never cut off; only the body takes
-/// touches. Pointed at, it shows a tag with its name and size (and on a
-/// notebook the Pages link); a notebook's cover glows, a scrap's card is
-/// edged.
+/// touches. Pointed at, a notebook's cover glows and a scrap's card is
+/// edged. (Its name tag no longer shows on hover; View Info has it.)
 private final class DeskItemView: UIView {
     let item: DocumentLibrary.Item
     var isNotebook: Bool { if case .notebook = item { return true } else { return false } }
@@ -881,30 +963,21 @@ private final class DeskItemView: UIView {
 
     // MARK: Pointing
 
-    /// Shows the tag at once; hides it a moment after the pointer leaves
-    /// (a Pencil stops hovering as it touches down, and the tap on Pages
-    /// must still land), unless the list of pages is open.
-    /// The glow (or a scrap's edge) follows the pointer exactly.
+    /// Pointed at: the glow (or a scrap's edge) follows the pointer
+    /// exactly. No tag shows (View Info in the item's menu has its
+    /// details).
     func setHovering(_ on: Bool) {
+        guard on != hovering else { return }
         hovering = on
         hideTimer?.invalidate()
         setHighlight(on)
-        if on {
-            showTag(true)
-        } else {
-            hideTimer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: false) { [weak self] _ in
-                guard let self = self, !self.hovering, self.pagesList == nil else { return }
-                self.showTag(false)
-            }
-        }
+        onHoverChanged?(on)
     }
 
-    /// Takes the tag away at once (the pointer has moved on to another
-    /// item), unless the list of pages is open.
+    /// The pointer has moved on to another item.
     func dismissTag() {
-        guard !hovering, pagesList == nil else { return }
-        hideTimer?.invalidate()
-        showTag(false)
+        guard !hovering else { return }
+        setHighlight(false)
     }
 
     private func showTag(_ on: Bool) {
@@ -1046,7 +1119,8 @@ private final class DeskItemView: UIView {
         config?.title = "Pages"
         pagesButton.configuration = config
         UIView.animate(withDuration: 0.2, animations: { list.alpha = 0 }) { _ in list.removeFromSuperview() }
-        if !hovering { setHovering(false) }
+        // The tag (name and the Cover link) shows only with the list.
+        showTag(false)
     }
 
     private func layoutPages() {
@@ -2102,5 +2176,66 @@ final class CanvasShapePreview: UIView {
             fold.lineWidth = 1
             fold.stroke()
         }
+    }
+}
+
+/// View Info: a notebook's or scrap's details, a label and a value a row,
+/// in a popover.
+final class InfoViewController: UIViewController {
+    private let heading: String
+    private let rows: [(String, String)]
+
+    init(title: String, rows: [(String, String)]) {
+        heading = title
+        self.rows = rows
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+        let titleLabel = UILabel()
+        titleLabel.text = heading
+        titleLabel.font = .systemFont(ofSize: 17, weight: .semibold)
+        titleLabel.numberOfLines = 2
+        let grid = UIStackView()
+        grid.axis = .vertical
+        grid.spacing = 8
+        for (label, value) in rows {
+            let l = UILabel()
+            l.text = label
+            l.font = .systemFont(ofSize: 14)
+            l.textColor = .secondaryLabel
+            l.setContentHuggingPriority(.required, for: .horizontal)
+            l.setContentCompressionResistancePriority(.required, for: .horizontal)
+            l.widthAnchor.constraint(greaterThanOrEqualToConstant: 110).isActive = true
+            let v = UILabel()
+            v.text = value
+            v.font = .monospacedDigitSystemFont(ofSize: 14, weight: .regular)
+            v.textAlignment = .right
+            v.numberOfLines = 2
+            let row = UIStackView(arrangedSubviews: [l, v])
+            row.axis = .horizontal
+            row.spacing = 16
+            row.alignment = .firstBaseline
+            grid.addArrangedSubview(row)
+        }
+        let stack = UIStackView(arrangedSubviews: [titleLabel, grid])
+        stack.axis = .vertical
+        stack.spacing = 14
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 18),
+            stack.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 20),
+            stack.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -20),
+            stack.widthAnchor.constraint(equalToConstant: 320),
+        ])
+        let fit = stack.systemLayoutSizeFitting(CGSize(width: 320, height: UIView.layoutFittingCompressedSize.height),
+                                                withHorizontalFittingPriority: .required,
+                                                verticalFittingPriority: .fittingSizeLevel)
+        preferredContentSize = CGSize(width: 360, height: fit.height + 36)
     }
 }

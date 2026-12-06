@@ -32,6 +32,9 @@ final class DocumentLibrary {
         var width: Int
         var height: Int
         var modified: Date
+        /// When the drawing was first saved (nil for drawings saved before
+        /// this was kept).
+        var created: Date? = nil
     }
 
     /// A notebook: pages of one size, in order.
@@ -53,6 +56,9 @@ final class DocumentLibrary {
         var dpi: Float? = nil
         /// When the cover was last decorated (nil: never).
         var cover: Date? = nil
+        /// When the notebook was made (nil for notebooks made before this
+        /// was kept).
+        var created: Date? = nil
 
         var size: SIMD2<Float> { SIMD2<Float>(width, height) }
         /// The closed notebook's shape: one folded page, width over height.
@@ -177,7 +183,7 @@ final class DocumentLibrary {
     /// A new notebook with no pages yet (the first is added at once).
     func createNotebook(name: String, size: SIMD2<Float>, scale: Float, dpi: Float? = nil) -> Notebook {
         let n = Notebook(id: UUID(), name: name, width: size.x, height: size.y, scale: scale, pages: [],
-                         currentPage: nil, modified: Date(), dpi: dpi)
+                         currentPage: nil, modified: Date(), dpi: dpi, created: Date())
         writeNotebook(n)
         return n
     }
@@ -255,6 +261,27 @@ final class DocumentLibrary {
         return (attrs?[.size] as? NSNumber)?.intValue ?? 0
     }
 
+    /// Bytes on disk of everything kept for a drawing (its strokes,
+    /// details, thumbnail and saved canvas), or for a notebook (its pages
+    /// and its cover too).
+    func bytesOnDisk(_ id: UUID) -> Int {
+        func size(_ u: URL) -> Int {
+            let attrs = try? FileManager.default.attributesOfItem(atPath: u.path)
+            return (attrs?[.size] as? NSNumber)?.intValue ?? 0
+        }
+        if let n = notebook(id) {
+            return ["notebook", "cover.png", "cover"].reduce(0) { $0 + size(url(id, $1)) }
+                + n.pages.reduce(0) { $0 + bytesOnDisk($1) }
+        }
+        return ["splat", "json", "jpg", "canvas"].reduce(0) { $0 + size(url(id, $1)) }
+    }
+
+    /// When a drawing's files were last written (its strokes), or nil.
+    func strokesWritten(_ id: UUID) -> Date? {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url(id, "splat").path)
+        return attrs?[.modificationDate] as? Date
+    }
+
     func thumbnail(_ id: UUID) -> UIImage? {
         UIImage(contentsOfFile: url(id, "jpg").path)
     }
@@ -263,7 +290,11 @@ final class DocumentLibrary {
     /// the strokes are encoded now, written in the background.
     func save(_ doc: StrokeDocument) {
         let size = doc.canvasSize
-        let entry = Entry(id: doc.id, name: doc.name, width: size.width, height: size.height, modified: doc.modified)
+        // A drawing already listed keeps the date it was first saved (none
+        // for one saved before that was kept); a new one starts now.
+        let created: Date? = entries.first(where: { $0.id == doc.id }).map { $0.created } ?? Date()
+        let entry = Entry(id: doc.id, name: doc.name, width: size.width, height: size.height, modified: doc.modified,
+                          created: created)
         let data = doc.encoded()
         if let i = entries.firstIndex(where: { $0.id == doc.id }) { entries.remove(at: i) }
         entries.insert(entry, at: 0)
