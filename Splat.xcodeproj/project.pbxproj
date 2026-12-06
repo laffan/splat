@@ -56,6 +56,7 @@
 		D2B1C3A4E5F60718293A4B54 /* LayersPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "LayersPanel.swift"; sourceTree = "<group>"; };
 		D2B1C3A4E5F60718293A4B56 /* PSDCodec.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "PSDCodec.c"; sourceTree = "<group>"; };
 		D2B1C3A4E5F60718293A4B57 /* PSDCodec.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "PSDCodec.h"; sourceTree = "<group>"; };
+		D2B1C3A4E5F60718293A4B58 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "Info.plist"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -92,6 +93,7 @@
 				D9EE146D61DB24F0808A7F5E /* Engine */,
 				951F2DC6E7FD8987C1EAD216 /* Shaders */,
 				C1A0B2C3D4E5F60718293A48 /* Assets.xcassets */,
+				D2B1C3A4E5F60718293A4B58 /* Info.plist */,
 			);
 			path = Splat;
 			sourceTree = "<group>";
@@ -292,6 +294,7 @@
 				CURRENT_PROJECT_VERSION = "1";
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = "YES";
+				INFOPLIST_FILE = "Splat/Info.plist";
 				INFOPLIST_KEY_CFBundleDisplayName = "Splat";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = "YES";
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = "YES";
@@ -327,6 +330,7 @@
 				CURRENT_PROJECT_VERSION = "1";
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = "YES";
+				INFOPLIST_FILE = "Splat/Info.plist";
 				INFOPLIST_KEY_CFBundleDisplayName = "Splat";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = "YES";
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = "YES";

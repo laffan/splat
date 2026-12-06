@@ -223,6 +223,8 @@ final class CanvasViewController: UIViewController {
     private var afterOpen: (() -> Void)?
     /// A document is being read from disk.
     private var opening = false
+    /// A Photoshop file is being read and turned into a scrap.
+    private var importing = false
     /// The drawing being opened was picked on the desk, which stays up
     /// (its cover and the progress over it) until the canvas is ready.
     private var revealOnOpen = false
@@ -412,6 +414,10 @@ final class CanvasViewController: UIViewController {
         for name in [UIApplication.willResignActiveNotification, UIApplication.didEnterBackgroundNotification] {
             center.addObserver(self, selector: #selector(appWillPause), name: name, object: nil)
         }
+        // Photoshop files sent from other apps, including one that
+        // launched Splat.
+        center.addObserver(self, selector: #selector(incomingFileArrived), name: IncomingFiles.arrived, object: nil)
+        DispatchQueue.main.async { [weak self] in self?.incomingFileArrived() }
     }
 
     override func viewDidLayoutSubviews() {
@@ -3740,15 +3746,47 @@ final class CanvasViewController: UIViewController {
         present(picker, animated: true)
     }
 
+    /// Imports the files other apps have sent, one at a time, once
+    /// nothing else is opening or importing.
+    @objc private func incomingFileArrived() {
+        guard IncomingFiles.pending.first != nil else { return }
+        guard renderer != nil, !opening, !importing else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.incomingFileArrived() }
+            return
+        }
+        guard let url = IncomingFiles.take() else { return }
+        let ext = url.pathExtension.lowercased()
+        guard ext == "psd" || ext == "psb" else {
+            Self.removeInboxCopy(url)
+            showMessage("Could not import", "Splat opens Photoshop files (.psd) from other apps.")
+            incomingFileArrived()
+            return
+        }
+        // A menu or sheet left open would stand in the way of opening it.
+        if presentedViewController != nil { dismiss(animated: false) }
+        importPhotoshop(at: url)
+    }
+
+    /// iPadOS hands Splat a copy of a shared file in Documents/Inbox;
+    /// once read, the copy is not needed.
+    private static func removeInboxCopy(_ url: URL) {
+        guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+        let inbox = docs.appendingPathComponent("Inbox", isDirectory: true).standardizedFileURL.path
+        guard url.standardizedFileURL.path.hasPrefix(inbox + "/") else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
     /// Reads a Photoshop file and makes a layered scrap of it, then opens it.
     fileprivate func importPhotoshop(at url: URL) {
-        guard renderer != nil, !opening else { return }
+        guard renderer != nil, !opening, !importing else { return }
+        importing = true
         let name = url.deletingPathExtension().lastPathComponent
         browser?.setBusy("Reading \(name)")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let access = url.startAccessingSecurityScopedResource()
             let result = Result { try PSDFile.read(try Data(contentsOf: url, options: .mappedIfSafe)) }
             if access { url.stopAccessingSecurityScopedResource() }
+            Self.removeInboxCopy(url)
             DispatchQueue.main.async { self?.finishImport(result, name: name) }
         }
     }
@@ -3759,6 +3797,7 @@ final class CanvasViewController: UIViewController {
         case .success(let p):
             picture = p
         case .failure(let error):
+            importing = false
             browser?.setBusy(nil)
             var reason = "The file could not be read."
             if case PSDFile.Failure.unreadable(let why)? = error as? PSDFile.Failure, !why.isEmpty { reason = why }
@@ -3781,6 +3820,7 @@ final class CanvasViewController: UIViewController {
             self?.browser?.setBusy(String(format: "Importing %.0f%%", p * 100))
         }, completion: { [weak self] id in
             guard let self = self else { return }
+            self.importing = false
             self.browser?.setBusy(nil)
             self.browser?.refresh()
             guard let id = id else {
