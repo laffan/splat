@@ -324,8 +324,37 @@ struct PaperSample {
     float  line;     // printed rule coverage 0..1
 };
 
+// A colour of full saturation and value at `h` round the wheel (0..1), sRGB.
+SPL_INLINE float3 hueColor(float h)
+{
+    float3 k = f3(abs(fract(h + 1.0f) * 6.0f - 3.0f) - 1.0f,
+                  2.0f - abs(fract(h + 1.0f) * 6.0f - 2.0f),
+                  2.0f - abs(fract(h + 1.0f) * 6.0f - 4.0f));
+    return clamp(k, f3(0.0f, 0.0f, 0.0f), f3(1.0f, 1.0f, 1.0f));
+}
+
+// A paper set in the canvas settings: the bristol's white turning to the
+// cotton sheet's with its texture, light or slate, then tinted.
+SPL_INLINE float3 customPaperWhite(int kind)
+{
+    float t = float(SPLAT_SURFACE_GRAIN(kind)) / 127.0f;
+    bool dark = SPLAT_SURFACE_IS_DARK(kind);
+    float3 c = dark ? lerp(f3(0.145f, 0.157f, 0.173f), f3(0.157f, 0.157f, 0.165f), t)
+                    : lerp(f3(0.976f, 0.976f, 0.966f), f3(0.965f, 0.950f, 0.912f), t);
+    float k = float(SPLAT_SURFACE_TINT(kind)) / 15.0f;
+    if (k > 0.0f) {
+        float3 hue = hueColor(float(SPLAT_SURFACE_HUE(kind)) / 64.0f);
+        // Light stock takes the hue as a wash (pastel at full strength);
+        // slate takes a cast of it.
+        c = dark ? lerp(c, c * 0.55f + hue * 0.20f, k)
+                 : c * (1.0f - 0.42f * k * (f3(1.0f, 1.0f, 1.0f) - hue));
+    }
+    return srgbToLinear(c);
+}
+
 SPL_INLINE float3 paperWhite(int kind)
 {
+    if (SPLAT_SURFACE_IS_CUSTOM(kind)) return customPaperWhite(kind);
     int t = SPLAT_SURFACE_TEXTURE(kind);
     if (SPLAT_SURFACE_IS_DARK(kind)) {
         // Nearly black slate grey; the cotton sheet a touch warmer.
@@ -340,7 +369,8 @@ SPL_INLINE float3 paperWhite(int kind)
 // Linear reflectance of the bare paper from the stored shade and rule.
 SPL_INLINE float3 paperAlbedo(int kind, float shade, float line)
 {
-    bool dot = SPLAT_SURFACE_TEXTURE(kind) == SPLAT_SURFACE_DOT;
+    bool dot = SPLAT_SURFACE_IS_CUSTOM(kind) ? SPLAT_SURFACE_PATTERN(kind) == SPLAT_PATTERN_DOT
+                                             : SPLAT_SURFACE_TEXTURE(kind) == SPLAT_SURFACE_DOT;
     float3 rule;
     if (SPLAT_SURFACE_IS_DARK(kind)) {
         // Printed lighter than the slate, and quieter than on white.
@@ -459,15 +489,82 @@ SPL_INLINE PaperSample paperWatercolor(float2 p, float mm)
 // takes water and pigment a little differently.
 SPL_INLINE float paperSizing(int kind, float2 p, float mm)
 {
-    kind = SPLAT_SURFACE_TEXTURE(kind);
-    float scale = kind == SPLAT_SURFACE_WATERCOLOR ? 3.2f
-                : (kind == SPLAT_SURFACE_GRAPH || kind == SPLAT_SURFACE_DOT ? 1.8f : 2.6f);
+    float scale;
+    if (SPLAT_SURFACE_IS_CUSTOM(kind)) {
+        scale = 2.6f + 0.6f * float(SPLAT_SURFACE_GRAIN(kind)) / 127.0f;
+    } else {
+        kind = SPLAT_SURFACE_TEXTURE(kind);
+        scale = kind == SPLAT_SURFACE_WATERCOLOR ? 3.2f
+              : (kind == SPLAT_SURFACE_GRAPH || kind == SPLAT_SURFACE_DOT ? 1.8f : 2.6f);
+    }
     float n = fbm(p / (scale * mm), 3, 131U) + 0.35f * fbm(p / (0.7f * mm), 2, 137U);
     return clamp(n * 2.2f, -1.0f, 1.0f);
 }
 
+// A rule `halfWidth` mm wide either side of the lines d = n * pitch (d
+// in pixels across the rule), antialiased over a pixel.
+SPL_INLINE float paperRule(float d, float pitch, float halfWidth)
+{
+    float g = abs(fract(d / pitch) - 0.5f) * pitch;
+    return 1.0f - smoothstep(halfWidth - 0.55f, halfWidth + 0.55f, g);
+}
+
+// The printed pattern's coverage (0..1) for a paper set in the settings:
+// the same rules as the graph and dot papers, spaced `spacing` times.
+SPL_INLINE float paperPattern(int pattern, float spacing, float2 p, float mm)
+{
+    if (pattern == SPLAT_PATTERN_NONE) return 0.0f;
+    float gl = fbm(p / (0.3f * mm), 2, 71U);
+    float halfWidth = 0.085f * mm;
+    if (pattern == SPLAT_PATTERN_DOT) {
+        float pitch = 5.0f * mm * spacing;
+        float2 gp = (fract(p / pitch + f2(0.37f, 0.61f)) - float2(0.5f)) * pitch;
+        float r = 0.24f * mm;
+        float spot = 1.0f - smoothstep(r - 0.6f, r + 0.6f, length(gp));
+        return saturate(spot * (0.85f + 0.2f * gl)) * 0.9f;
+    }
+    float line;
+    if (pattern == SPLAT_PATTERN_GRID) {
+        float pitch = 6.35f * mm * spacing;
+        float2 q = p + f2(0.37f, 0.61f) * pitch;
+        line = max(paperRule(q.x, pitch, halfWidth), paperRule(q.y, pitch, halfWidth));
+    } else if (pattern == SPLAT_PATTERN_LINES) {
+        float pitch = 7.1f * mm * spacing;
+        line = paperRule(p.y + 0.61f * pitch, pitch, halfWidth);
+    } else {
+        // Isometric: vertical rules `pitch` apart and rules at +-30 degrees
+        // through the same crossings, so they meet in equilateral triangles.
+        float pitch = 5.0f * mm * spacing;
+        float2 q = p + f2(0.37f, 0.61f) * pitch;
+        // (the vertical rules shifted half a pitch to pass through them)
+        float a = paperRule(q.x + 0.5f * pitch, pitch, halfWidth);
+        float b = paperRule(q.x * 0.5f + q.y * 0.8660254f, pitch, halfWidth);
+        float c = paperRule(q.x * 0.5f - q.y * 0.8660254f, pitch, halfWidth);
+        line = max(a, max(b, c));
+    }
+    return saturate(line * (0.80f + 0.25f * gl)) * 0.85f;
+}
+
+// A paper set in the canvas settings: the bristol's grain giving way to
+// the cold-press sheet's as its texture rises, with its pattern printed.
+SPL_INLINE PaperSample paperCustom(int kind, float2 p, float mm)
+{
+    float t = float(SPLAT_SURFACE_GRAIN(kind)) / 127.0f;
+    PaperSample s = paperFlat(p, mm);
+    if (t > 0.0f) {
+        PaperSample w = paperWatercolor(p, mm);
+        s.height = mix(s.height, w.height, t);
+        s.absorb = mix(s.absorb, w.absorb, t);
+        s.shade = mix(s.shade, w.shade, t);
+    }
+    float spacing = 0.5f * exp2(float(SPLAT_SURFACE_SPACING(kind)) * 0.1f);
+    s.line = paperPattern(SPLAT_SURFACE_PATTERN(kind), spacing, p, mm);
+    return s;
+}
+
 SPL_INLINE PaperSample paperSample(int kind, float2 p, float mm)
 {
+    if (SPLAT_SURFACE_IS_CUSTOM(kind)) return paperCustom(kind, p, mm);
     kind = SPLAT_SURFACE_TEXTURE(kind);
     if (kind == SPLAT_SURFACE_GRAPH) return paperGraph(p, mm);
     if (kind == SPLAT_SURFACE_DOT) return paperDot(p, mm);

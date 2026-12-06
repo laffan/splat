@@ -116,38 +116,123 @@ struct ToolState {
     }
 }
 
-/// The paper: a texture (SPLAT_SURFACE_FLAT ... DOT) in light or dark stock.
-/// Stored in documents as `texture | SPLAT_SURFACE_DARK_BIT` when dark.
-struct SurfaceKind: Equatable, CustomStringConvertible {
+/// The paper: one of four textures (SPLAT_SURFACE_FLAT ... DOT) in light
+/// or dark stock, or one set in the canvas settings (`custom`): a texture
+/// from smooth bristol to cold-press watercolour (`grain`), a printed
+/// pattern at a spacing, and a tint. Stored in documents as one Int32:
+/// `texture | SPLAT_SURFACE_DARK_BIT` when dark, the settings' fields
+/// packed above SPLAT_SURFACE_CUSTOM_BIT (see SplatTypes.h).
+struct SurfaceKind: Equatable, Codable, CustomStringConvertible {
     enum Texture: Int, CaseIterable {
         case flat = 0
         case graph = 1
         case watercolor = 2
         case dot = 3
     }
+    enum Pattern: Int, CaseIterable {
+        case none = 0
+        case grid = 1
+        case dot = 2
+        case lines = 3
+        case isometric = 4
+    }
     var texture: Texture
     var dark: Bool
+    /// Set in the canvas settings: the fields below say what it is, and
+    /// `texture` is the nearest of the four (the dry time goes by it).
+    var custom = false
+    /// Smooth (0) .. cold press (127).
+    var grain = 0
+    var pattern: Pattern = .none
+    /// 0.5x * 2^(step / 10): 10 is the pattern's usual size.
+    var spacing = SurfaceKind.usualSpacing
+    /// 0..<64 round the colour wheel.
+    var hue = 0
+    /// 0 (untinted) .. 15.
+    var tint = 0
+
+    static let usualSpacing = 10
+    static let maxGrain = 127
+    static let maxSpacing = 30
+    static let hues = 64
+    static let maxTint = 15
 
     init(_ texture: Texture, dark: Bool = false) {
         self.texture = texture
         self.dark = dark
     }
 
+    /// A paper from the canvas settings.
+    init(grain: Int, pattern: Pattern, spacing: Int, hue: Int, tint: Int, dark: Bool) {
+        self.grain = min(max(grain, 0), Self.maxGrain)
+        self.texture = self.grain >= 64 ? .watercolor : .flat
+        self.dark = dark
+        self.custom = true
+        self.pattern = pattern
+        self.spacing = min(max(spacing, 0), 31)
+        self.hue = ((hue % Self.hues) + Self.hues) % Self.hues
+        self.tint = min(max(tint, 0), Self.maxTint)
+    }
+
     init?(rawValue: Int) {
         // 4 was a "dark" texture (flat stock) before light/dark applied to all.
         if rawValue == 4 { self.init(.flat, dark: true); return }
-        guard let t = Texture(rawValue: rawValue & ~Int(SPLAT_SURFACE_DARK_BIT)) else { return nil }
-        self.init(t, dark: rawValue & Int(SPLAT_SURFACE_DARK_BIT) != 0)
+        let dark = rawValue & Int(SPLAT_SURFACE_DARK_BIT) != 0
+        if rawValue & Int(SPLAT_SURFACE_CUSTOM_BIT) != 0 {
+            self.init(grain: (rawValue >> 6) & 127, pattern: Pattern(rawValue: (rawValue >> 13) & 7) ?? .none,
+                      spacing: (rawValue >> 16) & 31, hue: (rawValue >> 21) & 63, tint: (rawValue >> 27) & 15,
+                      dark: dark)
+            return
+        }
+        guard let t = Texture(rawValue: rawValue & 15) else { return nil }
+        self.init(t, dark: dark)
     }
 
-    var rawValue: Int { texture.rawValue | (dark ? Int(SPLAT_SURFACE_DARK_BIT) : 0) }
+    var rawValue: Int {
+        var v = texture.rawValue | (dark ? Int(SPLAT_SURFACE_DARK_BIT) : 0)
+        if custom {
+            v |= Int(SPLAT_SURFACE_CUSTOM_BIT) | grain << 6 | pattern.rawValue << 13 | spacing << 16
+                | hue << 21 | tint << 27
+        }
+        return v
+    }
+
+    /// This paper as the settings show it: the four papers as the texture
+    /// and pattern they have (graph paper is fairly smooth).
+    var asCustom: SurfaceKind {
+        if custom { return self }
+        switch texture {
+        case .flat: return SurfaceKind(grain: 0, pattern: .none, spacing: Self.usualSpacing, hue: 0, tint: 0, dark: dark)
+        case .graph: return SurfaceKind(grain: 20, pattern: .grid, spacing: Self.usualSpacing, hue: 0, tint: 0, dark: dark)
+        case .dot: return SurfaceKind(grain: 20, pattern: .dot, spacing: Self.usualSpacing, hue: 0, tint: 0, dark: dark)
+        case .watercolor:
+            return SurfaceKind(grain: Self.maxGrain, pattern: .none, spacing: Self.usualSpacing, hue: 0, tint: 0, dark: dark)
+        }
+    }
+
+    /// How many times the pattern's usual size.
+    var spacingScale: Float { 0.5 * pow(2, Float(spacing) / 10) }
 
     static let flat = SurfaceKind(.flat)
     static let graph = SurfaceKind(.graph)
     static let watercolor = SurfaceKind(.watercolor)
     static let dot = SurfaceKind(.dot)
 
-    var description: String { "\(texture)\(dark ? " dark" : "")" }
+    var description: String {
+        guard custom else { return "\(texture)\(dark ? " dark" : "")" }
+        return "grain \(grain) \(pattern) x\(spacingScale) hue \(hue) tint \(tint)\(dark ? " dark" : "")"
+    }
+
+    // Codable as its stored Int.
+    init(from decoder: Decoder) throws {
+        let v = try decoder.singleValueContainer().decode(Int.self)
+        self = SurfaceKind(rawValue: v) ?? .flat
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
 }
 
 final class Renderer: NSObject, MTKViewDelegate {
@@ -584,6 +669,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         guard replay == nil else { return }
         if strokes.isActive { strokeEnded(nil) }
         document.recordSurface(s.rawValue, time: documentTime(CACurrentMediaTime()))
+        // A slider's changes faster than the frames: only the newest paper is made.
+        if case .surface = edits.last { edits.removeLast() }
         enqueue(.surface(s))
     }
 

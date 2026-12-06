@@ -285,6 +285,13 @@ public final class StrokeDocument {
 
     public func recordSurface(_ kind: Int, time: Double) {
         endStroke()
+        // A slider dragged in the canvas settings changes the paper many
+        // times over: nothing came between, so the last change gives way.
+        if case .surface = events.last {
+            modified = Date()
+            events[events.count - 1] = .surface(kind: kind, time: time)
+            return
+        }
         append(.surface(kind: kind, time: time), undoable: false)
     }
 

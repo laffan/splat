@@ -64,8 +64,8 @@ final class CanvasViewController: UIViewController {
                                                          .oil: "Solvent"]
     private var canvasButton = UIButton()
     private var canvasSettings: CanvasSettingsViewController?
-    private let surfaceControl = UISegmentedControl(items: ["Flat", "Graph", "Watercolor", "Dot"])
-    private let toneControl = UISegmentedControl(items: ["Light", "Dark"])
+    /// The paper's tabs in the canvas settings, and its presets.
+    private let paperControls = PaperControls()
     // The selected tool's settings, shown under its icon in the sidebar.
     private let sizeScrub = ScrubControl(title: "Size")
     private let loadScrub = ScrubControl(title: "Load")
@@ -475,16 +475,10 @@ final class CanvasViewController: UIViewController {
         panel.clipsToBounds = true
         view.addSubview(panel)
 
-        // Canvas settings: a dropdown (popover) with a tab per kind of setting.
-        surfaceControl.selectedSegmentIndex = 0
-        surfaceControl.addTarget(self, action: #selector(surfaceChanged), for: .valueChanged)
-        // Light or dark stock, for any texture.
-        toneControl.selectedSegmentIndex = 0
-        toneControl.addTarget(self, action: #selector(surfaceChanged), for: .valueChanged)
-        toneControl.setContentHuggingPriority(.required, for: .horizontal)
-        let backgroundPage = UIStackView(arrangedSubviews: [surfaceControl, toneControl])
-        backgroundPage.axis = .horizontal
-        backgroundPage.spacing = 12
+        // Canvas settings: a dropdown (popover) with a tab per kind of
+        // setting: the paper's tint, texture, pattern and appearance, then
+        // the canvas's scale; the paper presets under every tab.
+        paperControls.onChange = { [weak self] s in self?.surfaceChanged(s) }
         // New canvas at a multiple of the screen's resolution.
         scaleControl.selectedSegmentIndex = 0
         scaleControl.addTarget(self, action: #selector(scaleChanged), for: .valueChanged)
@@ -492,7 +486,13 @@ final class CanvasViewController: UIViewController {
         let scalePage = UIStackView(arrangedSubviews: [scaleControl, canvasLabel])
         scalePage.axis = .vertical
         scalePage.spacing = 8
-        canvasSettings = CanvasSettingsViewController(tabs: [("Background", backgroundPage), ("Scale", scalePage)])
+        let settings = CanvasSettingsViewController(tabs: [
+            ("Tint", paperControls.tintPage), ("Texture", paperControls.texturePage),
+            ("Pattern", paperControls.patternPage), ("Appearance", paperControls.appearancePage),
+            ("Scale", scalePage),
+        ], footer: paperControls.presetsView)
+        paperControls.host = settings
+        canvasSettings = settings
 
         // Back to the drawings, the canvas settings and a menu of Export,
         // Clear and Replay, joined in one piece.
@@ -2230,9 +2230,7 @@ final class CanvasViewController: UIViewController {
     }
 
     // The paper changes under the existing marks.
-    @objc private func surfaceChanged() {
-        guard let texture = SurfaceKind.Texture(rawValue: surfaceControl.selectedSegmentIndex) else { return }
-        let next = SurfaceKind(texture, dark: toneControl.selectedSegmentIndex == 1)
+    private func surfaceChanged(_ next: SurfaceKind) {
         guard next != currentSurface else { return }
         currentSurface = next
         renderer?.setSurface(next)
@@ -2397,8 +2395,7 @@ final class CanvasViewController: UIViewController {
     private func afterLoad() {
         squareUpIfNewItem()
         currentSurface = renderer.flatMap { SurfaceKind(rawValue: $0.latestDocument.currentSurface) } ?? .flat
-        surfaceControl.selectedSegmentIndex = currentSurface.texture.rawValue
-        toneControl.selectedSegmentIndex = currentSurface.dark ? 1 : 0
+        paperControls.show(currentSurface)
         updateCanvasControls()
         updateDryTimeControl()
         renderer?.showsFold = currentNotebook != nil
@@ -2426,8 +2423,7 @@ final class CanvasViewController: UIViewController {
         editsEnabled = !busy
         dryTimeScrub.isEnabled = !busy
         scaleControl.isEnabled = !busy
-        surfaceControl.isEnabled = !busy
-        toneControl.isEnabled = !busy
+        paperControls.isEnabled = !busy
         progressLabel.text = p.map { String(format: "\(verb) %.0f%%", $0 * 100) }
         progressBar.isHidden = !busy
         if let p = p { progressBar.setProgress(Float(p), animated: false) }
@@ -3502,17 +3498,437 @@ final class EyedropperMagnifier: UIView {
     func clear() { picture.image = nil }
 }
 
+// MARK: - Canvas settings: the paper
+
+/// A paper kept from the canvas settings, for any drawing (PaperPresets.json).
+struct PaperPreset: Codable, Equatable {
+    var name: String
+    var surface: SurfaceKind
+}
+
+enum PaperPresets {
+    static func load() -> [PaperPreset] {
+        guard let url = ToolPreset.settingsFile("PaperPresets.json"), let data = try? Data(contentsOf: url),
+              let list = try? JSONDecoder().decode([PaperPreset].self, from: data) else { return [] }
+        return list
+    }
+
+    static func save(_ list: [PaperPreset]) {
+        guard let url = ToolPreset.settingsFile("PaperPresets.json"),
+              let data = try? JSONEncoder().encode(list) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+
+    /// The paper's colour as the canvas shows it (SplatCore's
+    /// customPaperWhite), sRGB.
+    static func paperColor(_ s: SurfaceKind) -> UIColor {
+        let p = s.asCustom
+        let t = CGFloat(p.grain) / CGFloat(SurfaceKind.maxGrain)
+        func mix(_ a: [CGFloat], _ b: [CGFloat], _ f: CGFloat) -> [CGFloat] { zip(a, b).map { $0 + ($1 - $0) * f } }
+        var c = p.dark ? mix([0.145, 0.157, 0.173], [0.157, 0.157, 0.165], t)
+                       : mix([0.976, 0.976, 0.966], [0.965, 0.950, 0.912], t)
+        let k = CGFloat(p.tint) / CGFloat(SurfaceKind.maxTint)
+        if k > 0 {
+            let hue = hueColor(CGFloat(p.hue) / CGFloat(SurfaceKind.hues))
+            if p.dark {
+                c = mix(c, zip(c, hue).map { $0 * 0.55 + $1 * 0.20 }, k)
+            } else {
+                c = zip(c, hue).map { $0 * (1 - 0.42 * k * (1 - $1)) }
+            }
+        }
+        return UIColor(red: c[0], green: c[1], blue: c[2], alpha: 1)
+    }
+
+    static func hueColor(_ h: CGFloat) -> [CGFloat] {
+        let f = (h - floor(h)) * 6
+        return [abs(f - 3) - 1, 2 - abs(f - 2), 2 - abs(f - 4)].map { min(max($0, 0), 1) }
+    }
+
+    /// A small picture of the paper: its colour, its grain as speckle and
+    /// its pattern.
+    static func swatch(_ s: SurfaceKind, size: CGSize) -> UIImage {
+        let p = s.asCustom
+        let format = UIGraphicsImageRendererFormat.default()
+        return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+            let g = ctx.cgContext
+            let rect = CGRect(origin: .zero, size: size)
+            paperColor(p).setFill()
+            g.fill(rect)
+            // Grain: speckle, the same each time.
+            var seed: UInt32 = 2_463_534_242
+            func next() -> CGFloat {
+                seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5
+                return CGFloat(seed % 10_000) / 10_000
+            }
+            let grain = CGFloat(p.grain) / CGFloat(SurfaceKind.maxGrain)
+            if grain > 0 {
+                let n = Int(size.width * size.height / 14)
+                for _ in 0..<n {
+                    let x = next() * size.width, y = next() * size.height, r = 0.6 + 1.6 * next() * grain
+                    let shade: CGFloat = next() < 0.5 ? 0 : 1
+                    UIColor(white: shade, alpha: 0.10 * grain).setFill()
+                    g.fillEllipse(in: CGRect(x: x - r, y: y - r, width: 2 * r, height: 2 * r))
+                }
+            }
+            let rule = p.pattern == .dot
+                ? (p.dark ? UIColor(red: 0.36, green: 0.38, blue: 0.41, alpha: 1)
+                          : UIColor(red: 0.62, green: 0.65, blue: 0.70, alpha: 1))
+                : (p.dark ? UIColor(red: 0.24, green: 0.33, blue: 0.42, alpha: 1)
+                          : UIColor(red: 0.56, green: 0.74, blue: 0.88, alpha: 1))
+            rule.set()
+            g.setLineWidth(0.75)
+            let pitch = 8 * CGFloat(p.spacingScale)
+            switch p.pattern {
+            case .none:
+                break
+            case .grid:
+                var x = pitch / 2
+                while x < size.width { g.move(to: CGPoint(x: x, y: 0)); g.addLine(to: CGPoint(x: x, y: size.height)); x += pitch }
+                var y = pitch / 2
+                while y < size.height { g.move(to: CGPoint(x: 0, y: y)); g.addLine(to: CGPoint(x: size.width, y: y)); y += pitch }
+                g.strokePath()
+            case .lines:
+                var y = pitch * 0.9
+                while y < size.height { g.move(to: CGPoint(x: 0, y: y)); g.addLine(to: CGPoint(x: size.width, y: y)); y += pitch * 1.1 }
+                g.strokePath()
+            case .dot:
+                var y = pitch / 2
+                while y < size.height {
+                    var x = pitch / 2
+                    while x < size.width { g.fillEllipse(in: CGRect(x: x - 0.9, y: y - 0.9, width: 1.8, height: 1.8)); x += pitch }
+                    y += pitch
+                }
+            case .isometric:
+                var x: CGFloat = 0
+                while x < size.width { g.move(to: CGPoint(x: x, y: 0)); g.addLine(to: CGPoint(x: x, y: size.height)); x += pitch }
+                // Rules at 30 degrees either way through the same crossings.
+                let rise = tan(CGFloat.pi / 6)
+                let step = pitch / cos(CGFloat.pi / 6)
+                var c = -size.width * rise
+                while c < size.height + size.width * rise {
+                    g.move(to: CGPoint(x: 0, y: c)); g.addLine(to: CGPoint(x: size.width, y: c + size.width * rise))
+                    g.move(to: CGPoint(x: 0, y: c)); g.addLine(to: CGPoint(x: size.width, y: c - size.width * rise))
+                    c += step
+                }
+                g.strokePath()
+            }
+        }
+    }
+}
+
+/// The paper's part of the canvas settings: a page each for its tint,
+/// texture, pattern and appearance (light or dark), and the presets under
+/// them, shared by every drawing. Sliders change the paper as they move.
+final class PaperControls: NSObject {
+    var onChange: ((SurfaceKind) -> Void)?
+    /// Presents the presets' name prompts.
+    weak var host: UIViewController?
+    private(set) var surface = SurfaceKind.flat.asCustom
+
+    let tintPage = UIStackView()
+    let texturePage = UIStackView()
+    let patternPage = UIStackView()
+    let appearancePage = UIStackView()
+    let presetsView = UIStackView()
+
+    private let hueSlider = UISlider()
+    private let tintSlider = UISlider()
+    private let tintSwatch = UIView()
+    private let grainSlider = UISlider()
+    private let patternControl = UISegmentedControl(items: ["None", "Grid", "Dot", "Lines", "Isometric"])
+    private let spacingSlider = UISlider()
+    private let spacingLabel = UILabel()
+    private let toneControl = UISegmentedControl(items: ["Light", "Dark"])
+    private let presetStack = UIStackView()
+    private let presetEmpty = UILabel()
+    private var presets = PaperPresets.load()
+
+    var isEnabled = true {
+        didSet {
+            let controls: [UIControl] = [hueSlider, tintSlider, grainSlider, spacingSlider, patternControl, toneControl]
+            for c in controls { c.isEnabled = isEnabled }
+            spacingSlider.isEnabled = isEnabled && surface.pattern != .none
+            presetStack.isUserInteractionEnabled = isEnabled
+        }
+    }
+
+    override init() {
+        super.init()
+        build()
+        show(surface)
+    }
+
+    private static func caption(_ text: String, width: CGFloat? = nil) -> UILabel {
+        let l = UILabel()
+        l.text = text
+        l.font = .systemFont(ofSize: 13)
+        l.textColor = .secondaryLabel
+        l.setContentHuggingPriority(.required, for: .horizontal)
+        if let w = width { l.widthAnchor.constraint(equalToConstant: w).isActive = true }
+        return l
+    }
+
+    private static func row(_ views: [UIView]) -> UIStackView {
+        let r = UIStackView(arrangedSubviews: views)
+        r.axis = .horizontal
+        r.spacing = 10
+        r.alignment = .center
+        return r
+    }
+
+    private func page(_ s: UIStackView, _ rows: [UIView]) {
+        for r in rows { s.addArrangedSubview(r) }
+        s.axis = .vertical
+        s.spacing = 10
+    }
+
+    private func build() {
+        // Tint: a hue round the wheel and how strongly the paper takes it.
+        hueSlider.minimumValue = 0
+        hueSlider.maximumValue = Float(SurfaceKind.hues - 1)
+        let rainbow = Self.rainbow(width: 240)
+        hueSlider.setMinimumTrackImage(rainbow, for: .normal)
+        hueSlider.setMaximumTrackImage(rainbow, for: .normal)
+        tintSlider.minimumValue = 0
+        tintSlider.maximumValue = Float(SurfaceKind.maxTint)
+        tintSwatch.layer.cornerRadius = 6
+        tintSwatch.layer.borderWidth = 1
+        tintSwatch.layer.borderColor = UIColor.separator.cgColor
+        tintSwatch.widthAnchor.constraint(equalToConstant: 44).isActive = true
+        tintSwatch.heightAnchor.constraint(equalToConstant: 44).isActive = true
+        let sliders = UIStackView(arrangedSubviews: [
+            Self.row([Self.caption("Hue", width: 62), hueSlider]),
+            Self.row([Self.caption("Strength", width: 62), tintSlider, Self.caption("Strong")]),
+        ])
+        sliders.axis = .vertical
+        sliders.spacing = 8
+        page(tintPage, [Self.row([tintSwatch, sliders])])
+
+        // Texture: smooth bristol to cold-press watercolour.
+        grainSlider.minimumValue = 0
+        grainSlider.maximumValue = Float(SurfaceKind.maxGrain)
+        page(texturePage, [Self.row([Self.caption("Smooth"), grainSlider, Self.caption("Cold press")])])
+
+        // Pattern, and its spacing (graph, dot, lines, isometric).
+        spacingSlider.minimumValue = 0
+        spacingSlider.maximumValue = Float(SurfaceKind.maxSpacing)
+        spacingLabel.font = .monospacedDigitSystemFont(ofSize: 13, weight: .regular)
+        spacingLabel.textAlignment = .right
+        spacingLabel.widthAnchor.constraint(equalToConstant: 48).isActive = true
+        page(patternPage, [patternControl, Self.row([Self.caption("Spacing"), spacingSlider, spacingLabel])])
+
+        page(appearancePage, [toneControl])
+
+        for s in [hueSlider, tintSlider, grainSlider, spacingSlider] {
+            s.addTarget(self, action: #selector(changed), for: .valueChanged)
+        }
+        patternControl.addTarget(self, action: #selector(changed), for: .valueChanged)
+        toneControl.addTarget(self, action: #selector(changed), for: .valueChanged)
+
+        // Presets: kept papers, for any drawing.
+        let title = UILabel()
+        title.text = "Presets"
+        title.font = .systemFont(ofSize: 13, weight: .semibold)
+        title.textColor = .secondaryLabel
+        let save = UIButton(type: .system)
+        save.setImage(UIImage(systemName: "plus.circle"), for: .normal)
+        save.setTitle(" Save Paper", for: .normal)
+        save.titleLabel?.font = .systemFont(ofSize: 13)
+        save.addTarget(self, action: #selector(saveTapped), for: .touchUpInside)
+        save.setContentHuggingPriority(.required, for: .horizontal)
+        let header = Self.row([title, UIView(), save])
+        presetStack.axis = .horizontal
+        presetStack.spacing = 10
+        presetStack.alignment = .top
+        presetEmpty.text = "Save this paper to use it in any drawing."
+        presetEmpty.font = .systemFont(ofSize: 13)
+        presetEmpty.textColor = .tertiaryLabel
+        let scroll = UIScrollView()
+        scroll.showsHorizontalScrollIndicator = false
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        presetStack.translatesAutoresizingMaskIntoConstraints = false
+        scroll.addSubview(presetStack)
+        NSLayoutConstraint.activate([
+            presetStack.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
+            presetStack.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
+            presetStack.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
+            presetStack.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor),
+            presetStack.heightAnchor.constraint(equalTo: scroll.frameLayoutGuide.heightAnchor),
+            scroll.heightAnchor.constraint(equalToConstant: 62),
+        ])
+        let rule = UIView()
+        rule.backgroundColor = .separator
+        rule.heightAnchor.constraint(equalToConstant: 1 / UIScreen.main.scale).isActive = true
+        presetsView.axis = .vertical
+        presetsView.spacing = 8
+        for v in [rule, header, presetEmpty, scroll] { presetsView.addArrangedSubview(v) }
+        rebuildPresets()
+    }
+
+    private static func rainbow(width: CGFloat) -> UIImage {
+        let size = CGSize(width: width, height: 6)
+        let image = UIGraphicsImageRenderer(size: size).image { ctx in
+            let n = 48
+            for i in 0..<n {
+                let c = PaperPresets.hueColor(CGFloat(i) / CGFloat(n))
+                UIColor(red: c[0], green: c[1], blue: c[2], alpha: 1).setFill()
+                ctx.fill(CGRect(x: width * CGFloat(i) / CGFloat(n), y: 0, width: width / CGFloat(n) + 1, height: 6))
+            }
+        }
+        return image.resizableImage(withCapInsets: .zero, resizingMode: .stretch)
+    }
+
+    /// Sets the controls to `s` (as the settings see it), sending nothing.
+    func show(_ s: SurfaceKind) {
+        surface = s.asCustom
+        hueSlider.value = Float(surface.hue)
+        tintSlider.value = Float(surface.tint)
+        grainSlider.value = Float(surface.grain)
+        patternControl.selectedSegmentIndex = surface.pattern.rawValue
+        spacingSlider.value = Float(surface.spacing)
+        toneControl.selectedSegmentIndex = surface.dark ? 1 : 0
+        refreshLabels()
+    }
+
+    private func refreshLabels() {
+        tintSwatch.backgroundColor = PaperPresets.paperColor(surface)
+        spacingLabel.text = String(format: "%.2g×", surface.spacingScale)
+        spacingSlider.isEnabled = isEnabled && surface.pattern != .none
+        spacingLabel.textColor = surface.pattern == .none ? .tertiaryLabel : .label
+    }
+
+    @objc private func changed() {
+        let next = SurfaceKind(grain: Int(grainSlider.value.rounded()),
+                               pattern: SurfaceKind.Pattern(rawValue: patternControl.selectedSegmentIndex) ?? .none,
+                               spacing: Int(spacingSlider.value.rounded()),
+                               hue: Int(hueSlider.value.rounded()), tint: Int(tintSlider.value.rounded()),
+                               dark: toneControl.selectedSegmentIndex == 1)
+        guard next != surface else { return }
+        surface = next
+        refreshLabels()
+        onChange?(next)
+    }
+
+    private func apply(_ preset: PaperPreset) {
+        show(preset.surface)
+        onChange?(surface)
+    }
+
+    private func rebuildPresets() {
+        for v in presetStack.arrangedSubviews { v.removeFromSuperview() }
+        presetEmpty.isHidden = !presets.isEmpty
+        presetStack.superview?.isHidden = presets.isEmpty
+        for (i, preset) in presets.enumerated() {
+            let tile = UIButton(type: .custom)
+            tile.accessibilityLabel = preset.name
+            let image = UIImageView(image: PaperPresets.swatch(preset.surface, size: CGSize(width: 64, height: 40)))
+            image.layer.cornerRadius = 6
+            image.layer.borderWidth = 1
+            image.layer.borderColor = UIColor.separator.cgColor
+            image.clipsToBounds = true
+            let name = UILabel()
+            name.text = preset.name
+            name.font = .systemFont(ofSize: 11)
+            name.textColor = .secondaryLabel
+            name.textAlignment = .center
+            name.lineBreakMode = .byTruncatingTail
+            for v in [image, name] {
+                v.isUserInteractionEnabled = false
+                v.translatesAutoresizingMaskIntoConstraints = false
+                tile.addSubview(v)
+            }
+            NSLayoutConstraint.activate([
+                tile.widthAnchor.constraint(equalToConstant: 64),
+                tile.heightAnchor.constraint(equalToConstant: 60),
+                image.topAnchor.constraint(equalTo: tile.topAnchor),
+                image.leadingAnchor.constraint(equalTo: tile.leadingAnchor),
+                image.trailingAnchor.constraint(equalTo: tile.trailingAnchor),
+                image.heightAnchor.constraint(equalToConstant: 40),
+                name.topAnchor.constraint(equalTo: image.bottomAnchor, constant: 3),
+                name.leadingAnchor.constraint(equalTo: tile.leadingAnchor),
+                name.trailingAnchor.constraint(equalTo: tile.trailingAnchor),
+            ])
+            tile.addAction(UIAction { [weak self] _ in self?.apply(preset) }, for: .touchUpInside)
+            tile.addInteraction(UIContextMenuInteraction(delegate: self))
+            tile.tag = i
+            presetStack.addArrangedSubview(tile)
+        }
+    }
+
+    @objc private func saveTapped() {
+        let alert = UIAlertController(title: "Save Paper", message: "For any drawing, from the canvas settings.",
+                                      preferredStyle: .alert)
+        alert.addTextField { $0.text = "Paper \(self.presets.count + 1)"; $0.clearButtonMode = .whileEditing }
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Save", style: .default) { [weak self, weak alert] _ in
+            guard let self = self else { return }
+            let name = alert?.textFields?.first?.text?.trimmingCharacters(in: .whitespaces) ?? ""
+            self.presets.append(PaperPreset(name: name.isEmpty ? "Paper \(self.presets.count + 1)" : name,
+                                            surface: self.surface))
+            PaperPresets.save(self.presets)
+            self.rebuildPresets()
+        })
+        host?.present(alert, animated: true)
+    }
+
+    private func rename(_ i: Int) {
+        guard i < presets.count else { return }
+        let alert = UIAlertController(title: "Rename Paper", message: nil, preferredStyle: .alert)
+        alert.addTextField { $0.text = self.presets[i].name; $0.clearButtonMode = .whileEditing }
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Rename", style: .default) { [weak self, weak alert] _ in
+            guard let self = self, i < self.presets.count else { return }
+            let name = alert?.textFields?.first?.text?.trimmingCharacters(in: .whitespaces) ?? ""
+            guard !name.isEmpty else { return }
+            self.presets[i].name = name
+            PaperPresets.save(self.presets)
+            self.rebuildPresets()
+        })
+        host?.present(alert, animated: true)
+    }
+}
+
+extension PaperControls: UIContextMenuInteractionDelegate {
+    func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
+                                configurationForMenuAtLocation location: CGPoint) -> UIContextMenuConfiguration? {
+        guard let i = interaction.view?.tag, i < presets.count else { return nil }
+        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+            UIMenu(children: [
+                UIAction(title: "Update to This Paper", image: UIImage(systemName: "arrow.triangle.2.circlepath")) { _ in
+                    guard let self = self, i < self.presets.count else { return }
+                    self.presets[i].surface = self.surface
+                    PaperPresets.save(self.presets)
+                    self.rebuildPresets()
+                },
+                UIAction(title: "Rename", image: UIImage(systemName: "pencil")) { _ in self?.rename(i) },
+                UIAction(title: "Delete", image: UIImage(systemName: "trash"), attributes: .destructive) { _ in
+                    guard let self = self, i < self.presets.count else { return }
+                    self.presets.remove(at: i)
+                    PaperPresets.save(self.presets)
+                    self.rebuildPresets()
+                },
+            ])
+        }
+    }
+}
+
+/// The canvas settings: a tab per kind of setting, each tab's page in the
+/// same place, and a section under them that every tab shows (the
+/// paper's presets).
 private final class CanvasSettingsViewController: UIViewController {
 
     private let tabControl: UISegmentedControl
     private let pages: [UIView]
+    private let footer: UIView?
+    private static let pageHeight: CGFloat = 84
 
-    init(tabs: [(String, UIView)]) {
+    init(tabs: [(String, UIView)], footer: UIView? = nil) {
         tabControl = UISegmentedControl(items: tabs.map { $0.0 })
         pages = tabs.map { $0.1 }
+        self.footer = footer
         super.init(nibName: nil, bundle: nil)
         modalPresentationStyle = .popover
-        preferredContentSize = CGSize(width: 540, height: 132)
+        preferredContentSize = CGSize(width: 540, height: 14 + 32 + 14 + Self.pageHeight + (footer == nil ? 0 : 108) + 14)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
@@ -3521,7 +3937,18 @@ private final class CanvasSettingsViewController: UIViewController {
         super.viewDidLoad()
         tabControl.selectedSegmentIndex = 0
         tabControl.addTarget(self, action: #selector(tabChanged), for: .valueChanged)
-        let stack = UIStackView(arrangedSubviews: [tabControl as UIView] + pages)
+        let holder = UIView()
+        for page in pages {
+            page.translatesAutoresizingMaskIntoConstraints = false
+            holder.addSubview(page)
+            NSLayoutConstraint.activate([
+                page.topAnchor.constraint(equalTo: holder.topAnchor),
+                page.leadingAnchor.constraint(equalTo: holder.leadingAnchor),
+                page.trailingAnchor.constraint(equalTo: holder.trailingAnchor),
+            ])
+        }
+        holder.heightAnchor.constraint(equalToConstant: Self.pageHeight).isActive = true
+        let stack = UIStackView(arrangedSubviews: [tabControl as UIView, holder] + (footer.map { [$0] } ?? []))
         stack.axis = .vertical
         stack.spacing = 14
         stack.translatesAutoresizingMaskIntoConstraints = false

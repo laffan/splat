@@ -35,6 +35,27 @@
 #define SPLAT_SURFACE_DARK_BIT    16
 #define SPLAT_SURFACE_TEXTURE(k)  ((k) & 15)
 #define SPLAT_SURFACE_IS_DARK(k)  (((k) & SPLAT_SURFACE_DARK_BIT) != 0)
+// Or'd in: a paper set in the canvas settings (Tint, Texture, Pattern),
+// its fields packed in the bits above. The low bits still name the
+// nearest of the four papers (flat, or watercolour for a rough texture),
+// which the dry-time table goes by.
+#define SPLAT_SURFACE_CUSTOM_BIT  32
+#define SPLAT_SURFACE_IS_CUSTOM(k) (((k) & SPLAT_SURFACE_CUSTOM_BIT) != 0)
+// Texture 0 (smooth bristol) .. 127 (cold-press watercolour).
+#define SPLAT_SURFACE_GRAIN(k)    (((k) >> 6) & 127)
+// SPLAT_PATTERN_*, printed on the stock.
+#define SPLAT_SURFACE_PATTERN(k)  (((k) >> 13) & 7)
+// Pattern spacing step 0..31: 0.5x * 8^(step / 30), so step 10 is 1x.
+#define SPLAT_SURFACE_SPACING(k)  (((k) >> 16) & 31)
+// Tint: hue 0..63 round the colour wheel, strength 0 (none) .. 15.
+#define SPLAT_SURFACE_HUE(k)      (((k) >> 21) & 63)
+#define SPLAT_SURFACE_TINT(k)     (((k) >> 27) & 15)
+
+#define SPLAT_PATTERN_NONE        0
+#define SPLAT_PATTERN_GRID        1   // quarter-inch graph rule
+#define SPLAT_PATTERN_DOT         2   // 5 mm dot grid
+#define SPLAT_PATTERN_LINES       3   // ruled lines, 7 mm apart
+#define SPLAT_PATTERN_ISOMETRIC   4   // triangles: vertical rule and rules at 30 degrees
 
 // Simulation / dirty-region tile edge in pixels. Kernels that run over tile
 // lists use one threadgroup of SPLAT_TILE_SIZE x SPLAT_TILE_SIZE per tile.
@@ -282,7 +303,7 @@ typedef struct {
 // ---------------------------------------------------------------------------
 #if !defined(__METAL_VERSION__)
 
-static inline SplatSurfaceParams SplatDefaultSurface(int kind)
+static inline SplatSurfaceParams SplatPaperSurface(int kind)
 {
     SplatSurfaceParams p;
     kind = SPLAT_SURFACE_TEXTURE(kind);   // dark stock handles like light
@@ -346,6 +367,20 @@ static inline SplatSurfaceParams SplatDefaultSurface(int kind)
     p.feather = 1.0f;
     p.tray = p.padS2 = 0.0f;
     return p;
+}
+
+// The paper's physics. A paper set in the canvas settings handles as the
+// bristol and the cold-press sheet mixed by its texture.
+static inline SplatSurfaceParams SplatDefaultSurface(int kind)
+{
+    if (!SPLAT_SURFACE_IS_CUSTOM(kind)) return SplatPaperSurface(kind);
+    SplatSurfaceParams a = SplatPaperSurface(SPLAT_SURFACE_FLAT);
+    SplatSurfaceParams b = SplatPaperSurface(SPLAT_SURFACE_WATERCOLOR);
+    float t = (float)SPLAT_SURFACE_GRAIN(kind) / 127.0f;
+    float* pa = (float*)&a;
+    const float* pb = (const float*)&b;
+    for (unsigned i = 0; i < sizeof(SplatSurfaceParams) / sizeof(float); ++i) pa[i] += (pb[i] - pa[i]) * t;
+    return a;
 }
 
 // Dry time: drying sped up (k > 1) or slowed (k < 1). Water evaporates and
