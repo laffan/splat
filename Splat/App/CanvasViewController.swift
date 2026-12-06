@@ -3928,7 +3928,7 @@ private final class CanvasSettingsViewController: UIViewController {
         self.footer = footer
         super.init(nibName: nil, bundle: nil)
         modalPresentationStyle = .popover
-        preferredContentSize = CGSize(width: 540, height: 14 + 32 + 14 + Self.pageHeight + (footer == nil ? 0 : 108) + 14)
+        preferredContentSize = CGSize(width: 540, height: 14 + 32 + 14 + Self.pageHeight + (footer == nil ? 0 : 116) + 14)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
