@@ -150,6 +150,9 @@ final class CanvasViewController: UIViewController {
     private static let scales: [Float] = [1, 1.5, 2, 2.5, 3, 4]
     private let scaleControl = UISegmentedControl(items: ["1×", "1.5×", "2×", "2.5×", "3×", "4×"])
     private let canvasLabel = UILabel()
+    /// In a notebook, the Scale tab shows the canvas and its page sizes
+    /// in place of the scales (every page keeps the notebook's size).
+    private let canvasDiagram = CanvasDiagramView()
     private let progressLabel = UILabel()
     private let progressBar = UIProgressView(progressViewStyle: .default)
     private var editButtons: [UIButton] = []
@@ -484,7 +487,8 @@ final class CanvasViewController: UIViewController {
         scaleControl.selectedSegmentIndex = 0
         scaleControl.addTarget(self, action: #selector(scaleChanged), for: .valueChanged)
         canvasLabel.font = .monospacedDigitSystemFont(ofSize: 13, weight: .regular)
-        let scalePage = UIStackView(arrangedSubviews: [scaleControl, canvasLabel])
+        canvasDiagram.isHidden = true
+        let scalePage = UIStackView(arrangedSubviews: [scaleControl, canvasLabel, canvasDiagram])
         scalePage.axis = .vertical
         scalePage.spacing = 8
         let settings = CanvasSettingsViewController(tabs: [
@@ -2394,10 +2398,19 @@ final class CanvasViewController: UIViewController {
         guard let r = renderer else { return }
         let doc = r.latestDocument
         let size = doc.canvasSize
-        let page = currentNotebook != nil
-        canvasLabel.text = page
-            ? "Now \(size.width) × \(size.height) px. Every page of a notebook keeps its size."
-            : "Now \(size.width) × \(size.height) px. A scale starts a new, blank canvas."
+        let notebook = currentNotebook
+        let page = notebook != nil
+        canvasLabel.text = "Now \(size.width) × \(size.height) px. A scale starts a new, blank canvas."
+        if page {
+            canvasDiagram.dpi = notebook?.dpi
+            canvasDiagram.canvas = size
+        }
+        if scaleControl.isHidden != page || canvasDiagram.isHidden == page {
+            scaleControl.isHidden = page
+            canvasLabel.isHidden = page
+            canvasDiagram.isHidden = !page
+            canvasSettings?.fitContent()
+        }
         let base = doc.size
         for (i, s) in Self.scales.enumerated() {
             let c = StrokeDocument.canvasSize(size: base, scale: s)
@@ -3996,6 +4009,138 @@ extension PaperControls: UIContextMenuInteractionDelegate {
 /// the selected tab's page under them, its sections headed in small
 /// capitals; and the paper presets under every tab. Dark and nearly opaque,
 /// like the app's trays, so its blue controls stand out.
+/// A notebook's canvas drawn to its shape, for the Scale tab: the open
+/// spread with its fold, the whole canvas's size along its edges and one
+/// page's size inside the left page, in pixels and, for a notebook made
+/// to a print size, inches.
+private final class CanvasDiagramView: UIView {
+    var canvas = (width: 1, height: 1) { didSet { update() } }
+    /// Dots per inch (nil: no print size, so pixels only).
+    var dpi: Float? { didSet { update() } }
+
+    private static let height: CGFloat = 220
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isOpaque = false
+        contentMode = .redraw
+        isAccessibilityElement = true
+        heightAnchor.constraint(equalToConstant: Self.height).isActive = true
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func inches(_ px: Int) -> String? {
+        guard let d = dpi, d > 0 else { return nil }
+        let v = Double(px) / Double(d)
+        let t = v == v.rounded() ? "\(Int(v))" : String(format: "%.2f", v)
+            .replacingOccurrences(of: "\\.?0+$", with: "", options: .regularExpression)
+        return t
+    }
+
+    private func size(_ w: Int, _ h: Int) -> (px: String, inch: String?) {
+        let px = "\(w) × \(h) px"
+        guard let iw = inches(w), let ih = inches(h) else { return (px, nil) }
+        return (px, "\(iw) × \(ih) in")
+    }
+
+    private func length(_ px: Int) -> String {
+        inches(px).map { "\(px) px · \($0) in" } ?? "\(px) px"
+    }
+
+    private func update() {
+        let c = size(canvas.width, canvas.height)
+        let p = size(canvas.width / 2, canvas.height)
+        accessibilityLabel = "Canvas \(c.px)\(c.inch.map { ", \($0)" } ?? ""). Page \(p.px)\(p.inch.map { ", \($0)" } ?? "")"
+        setNeedsDisplay()
+    }
+
+    override func draw(_ rect: CGRect) {
+        guard let ctx = UIGraphicsGetCurrentContext() else { return }
+        let small = UIFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        let dim: [NSAttributedString.Key: Any] = [.font: small, .foregroundColor: UIColor.secondaryLabel]
+        // Room for the width above and the height on the left.
+        let area = bounds.inset(by: UIEdgeInsets(top: 26, left: 30, bottom: 6, right: 30))
+        let aspect = CGFloat(canvas.width) / CGFloat(max(1, canvas.height))
+        var w = area.width, h = w / aspect
+        if h > area.height { h = area.height; w = h * aspect }
+        let spread = CGRect(x: area.midX - w / 2, y: area.minY, width: w, height: h).integral
+
+        // The paper and its fold.
+        UIColor.white.withAlphaComponent(0.08).setFill()
+        UIBezierPath(rect: spread).fill()
+        let left = CGRect(x: spread.minX, y: spread.minY, width: spread.width / 2, height: spread.height)
+        tintColor.withAlphaComponent(0.18).setFill()
+        UIBezierPath(rect: left).fill()
+        UIColor.secondaryLabel.setStroke()
+        let edge = UIBezierPath(rect: spread.insetBy(dx: 0.5, dy: 0.5))
+        edge.lineWidth = 1
+        edge.stroke()
+        let fold = UIBezierPath()
+        fold.move(to: CGPoint(x: spread.midX, y: spread.minY))
+        fold.addLine(to: CGPoint(x: spread.midX, y: spread.maxY))
+        fold.setLineDash([4, 3], count: 2, phase: 0)
+        fold.lineWidth = 1
+        fold.stroke()
+
+        // The canvas's width above it, its height up its left side.
+        func dimension(from a: CGPoint, to b: CGPoint) {
+            let line = UIBezierPath()
+            line.move(to: a)
+            line.addLine(to: b)
+            line.lineWidth = 1
+            UIColor.tertiaryLabel.setStroke()
+            line.stroke()
+        }
+        let top = spread.minY - 8
+        dimension(from: CGPoint(x: spread.minX, y: top), to: CGPoint(x: spread.maxX, y: top))
+        for x in [spread.minX, spread.maxX] {
+            dimension(from: CGPoint(x: x, y: top - 4), to: CGPoint(x: x, y: top + 4))
+        }
+        let wText = length(canvas.width) as NSString
+        let wSize = wText.size(withAttributes: dim)
+        let wRect = CGRect(x: spread.midX - wSize.width / 2 - 6, y: top - wSize.height / 2,
+                           width: wSize.width + 12, height: wSize.height)
+        ctx.saveGState()
+        ctx.setBlendMode(.clear)
+        ctx.fill(wRect)
+        ctx.restoreGState()
+        wText.draw(at: CGPoint(x: wRect.minX + 6, y: wRect.minY), withAttributes: dim)
+
+        let side = spread.minX - 8
+        dimension(from: CGPoint(x: side, y: spread.minY), to: CGPoint(x: side, y: spread.maxY))
+        for y in [spread.minY, spread.maxY] {
+            dimension(from: CGPoint(x: side - 4, y: y), to: CGPoint(x: side + 4, y: y))
+        }
+        let hText = length(canvas.height) as NSString
+        let hSize = hText.size(withAttributes: dim)
+        ctx.saveGState()
+        ctx.translateBy(x: side, y: spread.midY)
+        ctx.rotate(by: -.pi / 2)
+        let hRect = CGRect(x: -hSize.width / 2 - 6, y: -hSize.height / 2, width: hSize.width + 12, height: hSize.height)
+        ctx.saveGState()
+        ctx.setBlendMode(.clear)
+        ctx.fill(hRect)
+        ctx.restoreGState()
+        hText.draw(at: CGPoint(x: hRect.minX + 6, y: hRect.minY), withAttributes: dim)
+        ctx.restoreGState()
+
+        // One page's size, in the left page.
+        let page = size(canvas.width / 2, canvas.height)
+        let body: [NSAttributedString.Key: Any] = [.font: small, .foregroundColor: UIColor.label]
+        let head: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: 13, weight: .semibold),
+                                                   .foregroundColor: UIColor.label]
+        var lines: [(String, [NSAttributedString.Key: Any])] = [("Page", head), (page.px, body)]
+        if let inch = page.inch { lines.append((inch, body)) }
+        let sizes = lines.map { ($0.0 as NSString).size(withAttributes: $0.1) }
+        var y = left.midY - sizes.reduce(0) { $0 + $1.height + 2 } / 2
+        for (l, s) in zip(lines, sizes) {
+            (l.0 as NSString).draw(at: CGPoint(x: left.midX - s.width / 2, y: y), withAttributes: l.1)
+            y += s.height + 2
+        }
+    }
+}
+
 private final class CanvasSettingsViewController: UIViewController {
 
     struct Tab {
