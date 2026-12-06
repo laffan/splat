@@ -162,6 +162,80 @@ enum ColorPresets {
     }
 }
 
+/// The colours and brushes used last on the canvas, newest first, kept
+/// across launches (RecentColors.json, RecentBrushes.json).
+enum Recents {
+    static let colorLimit = 5
+    static let brushLimit = 8
+
+    static func loadColors() -> [[Float]] {
+        guard let url = ToolPreset.settingsFile("RecentColors.json"), let data = try? Data(contentsOf: url),
+              let list = try? JSONDecoder().decode([[Float]].self, from: data) else { return [] }
+        return Array(list.filter { $0.count == 3 }.prefix(colorLimit))
+    }
+
+    static func saveColors(_ list: [[Float]]) {
+        guard let url = ToolPreset.settingsFile("RecentColors.json"),
+              let data = try? JSONEncoder().encode(list) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+
+    static func loadBrushes() -> [ToolPreset] {
+        guard let url = ToolPreset.settingsFile("RecentBrushes.json"), let data = try? Data(contentsOf: url),
+              let list = try? JSONDecoder().decode([ToolPreset].self, from: data) else { return [] }
+        return Array(list.prefix(brushLimit))
+    }
+
+    static func saveBrushes(_ list: [ToolPreset]) {
+        guard let url = ToolPreset.settingsFile("RecentBrushes.json"),
+              let data = try? JSONEncoder().encode(list) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+
+    /// `rgb` first in `list`, a colour within a step of it taken out.
+    static func adding(_ rgb: [Float], to list: [[Float]]) -> [[Float]] {
+        var out = list.filter { c in !(c.count == 3 && zip(c, rgb).allSatisfy { abs($0 - $1) < 1.5 / 255 }) }
+        out.insert(rgb, at: 0)
+        return Array(out.prefix(colorLimit))
+    }
+
+    /// `brush` first in `list`, the same brush taken out (its colour too:
+    /// a brush used in another colour is the same brush).
+    static func adding(_ brush: ToolPreset, to list: [ToolPreset]) -> [ToolPreset] {
+        var out = list.filter { !$0.sameBrush(as: brush) }
+        out.insert(brush, at: 0)
+        return Array(out.prefix(brushLimit))
+    }
+}
+
+extension ToolPreset {
+    /// The same tool and settings, whatever the colour.
+    func sameBrush(as o: ToolPreset) -> Bool {
+        var a = self, b = o
+        a.color = []
+        b.color = []
+        return a == b
+    }
+
+    /// The settings in a few words, as the sliders name them.
+    var summary: String {
+        func pc(_ v: Float) -> String { "\(Int((v * 100).rounded()))%" }
+        let size = "\(Int((radius * 2).rounded())) px"
+        switch kind {
+        case .pencil:
+            return [size, (soluble ?? false) ? "Water-soluble" : nil].compactMap { $0 }.joined(separator: " · ")
+        case .ink:
+            return "\(size) · Load \(pc(load)) · Water \(pc(water)) · Presence \(pc(presence))"
+        case .oil:
+            return "\(size) · Load \(pc(load)) · Density \(pc(paintDensity))"
+        case .sponge:
+            let shapes = ["Round", "Square", "Torn"]
+            let s = shapes[min(max(Int((shape ?? 0).rounded()), 0), 2)]
+            return "\(size) · Absorb \(pc(load)) · Softness \(pc(paintDensity)) · \(s)"
+        }
+    }
+}
+
 /// A saved set of colours, put back in place of the saved colours.
 struct ColorGroup: Codable, Equatable {
     var name: String
@@ -1198,5 +1272,125 @@ enum ToolArt {
         if tintCache.count > 64 { tintCache.removeAll() }
         tintCache[key] = image
         return image
+    }
+}
+
+/// The brushes used last, newest first: each row the tool's picture with
+/// its name and settings under it. Tapping a row picks it and closes.
+final class RecentBrushesViewController: UIViewController {
+    struct Row {
+        let image: UIImage?
+        let title: String
+        let summary: String
+        let color: UIColor?
+    }
+
+    var onPick: ((Int) -> Void)?
+    private let rows: [Row]
+    private static let rowHeight: CGFloat = 66
+    private static let width: CGFloat = 300
+
+    init(rows: [Row]) {
+        self.rows = rows
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+        let heading = UILabel()
+        heading.text = "Recent brushes"
+        heading.font = .systemFont(ofSize: 15, weight: .semibold)
+        let list = UIStackView()
+        list.axis = .vertical
+        list.spacing = 2
+        for (i, row) in rows.enumerated() {
+            list.addArrangedSubview(makeRow(row, index: i))
+        }
+        let stack = UIStackView(arrangedSubviews: [heading, list])
+        stack.axis = .vertical
+        stack.spacing = 8
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        let scroll = UIScrollView()
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.alwaysBounceVertical = false
+        view.addSubview(scroll)
+        scroll.addSubview(stack)
+        NSLayoutConstraint.activate([
+            scroll.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
+            scroll.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor, constant: 14),
+            stack.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -10),
+            stack.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor, constant: 14),
+            stack.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor, constant: -14),
+            stack.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor, constant: -28),
+        ])
+        let height = 14 + 18 + 8 + CGFloat(rows.count) * (Self.rowHeight + 2) + 10
+        preferredContentSize = CGSize(width: Self.width, height: min(height, 560))
+    }
+
+    private func makeRow(_ row: Row, index: Int) -> UIView {
+        let button = UIButton(type: .custom)
+        button.layer.cornerRadius = 10
+        button.accessibilityLabel = "\(row.title), \(row.summary)"
+        button.addAction(UIAction { [weak self] _ in
+            guard let self = self else { return }
+            let pick = self.onPick
+            self.dismiss(animated: true)
+            pick?(index)
+        }, for: .touchUpInside)
+        button.addAction(UIAction { b in
+            (b.sender as? UIView)?.backgroundColor = .tertiarySystemFill
+        }, for: [.touchDown, .touchDragEnter])
+        button.addAction(UIAction { b in
+            (b.sender as? UIView)?.backgroundColor = .clear
+        }, for: [.touchUpInside, .touchUpOutside, .touchDragExit, .touchCancel])
+
+        let art = UIImageView(image: row.image)
+        art.contentMode = .scaleAspectFit
+        let dot = UIView()
+        dot.backgroundColor = row.color
+        dot.isHidden = row.color == nil
+        dot.layer.cornerRadius = 5
+        dot.layer.borderWidth = 0.5
+        dot.layer.borderColor = UIColor.separator.cgColor
+        let title = UILabel()
+        title.text = row.title
+        title.font = .systemFont(ofSize: 14, weight: .medium)
+        let summary = UILabel()
+        summary.text = row.summary
+        summary.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        summary.textColor = .secondaryLabel
+        summary.numberOfLines = 2
+        summary.adjustsFontSizeToFitWidth = true
+        summary.minimumScaleFactor = 0.8
+        for v in [art, dot, title, summary] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            v.isUserInteractionEnabled = false
+            button.addSubview(v)
+        }
+        button.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            button.heightAnchor.constraint(equalToConstant: Self.rowHeight),
+            art.leadingAnchor.constraint(equalTo: button.leadingAnchor, constant: 4),
+            art.topAnchor.constraint(equalTo: button.topAnchor, constant: 4),
+            art.widthAnchor.constraint(equalToConstant: 120),
+            art.heightAnchor.constraint(equalToConstant: 24),
+            dot.leadingAnchor.constraint(equalTo: art.trailingAnchor, constant: 8),
+            dot.centerYAnchor.constraint(equalTo: art.centerYAnchor),
+            dot.widthAnchor.constraint(equalToConstant: 10),
+            dot.heightAnchor.constraint(equalToConstant: 10),
+            title.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 6),
+            title.centerYAnchor.constraint(equalTo: art.centerYAnchor),
+            title.trailingAnchor.constraint(lessThanOrEqualTo: button.trailingAnchor, constant: -8),
+            summary.leadingAnchor.constraint(equalTo: button.leadingAnchor, constant: 8),
+            summary.trailingAnchor.constraint(equalTo: button.trailingAnchor, constant: -8),
+            summary.topAnchor.constraint(equalTo: art.bottomAnchor, constant: 6),
+        ])
+        return button
     }
 }

@@ -36,6 +36,8 @@ final class CanvasView: MTKView {
     /// outline; `onCut` gets it (view points) when the touch lifts.
     var cutMode = false { didSet { if !cutMode { clearLasso() } } }
     var onCut: (([CGPoint]) -> Void)?
+    /// A stroke has begun on this canvas (the tool as it is now made it).
+    var onStroke: (() -> Void)?
     private var lasso: [CGPoint]?
     /// The ruler: given where a stroke starts (view points), the edge it
     /// runs along, as a function putting each point on it; nil for none.
@@ -162,6 +164,7 @@ final class CanvasView: MTKView {
         }
         strokeStarted = true
         renderer?.strokeBegan(held[0])
+        onStroke?()
         for s in held.dropFirst() { renderer?.strokeMoved(s) }
     }
 

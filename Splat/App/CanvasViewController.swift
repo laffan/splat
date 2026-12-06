@@ -124,6 +124,19 @@ final class CanvasViewController: UIViewController {
     /// Holds the saved colours' scroll, cut to the part off the page.
     private let colorPresetHolder = UIView()
     private let chipMask = CAShapeLayer()
+    // The five colours used last on the canvas, newest on the left,
+    // peeking out under the mixing tray (cut where the page lies over
+    // them, as the saved colours are); and the brushes used last, in a
+    // list from the clock beside the presets' +.
+    private var recentColors: [[Float]] = []
+    private let recentColorHolder = UIView()
+    private let recentColorStack = UIStackView()
+    private let recentMask = CAShapeLayer()
+    private var recentBrushes: [ToolPreset] = []
+    private let recentBrushButton = UIButton(type: .system)
+    private static let recentChip: CGFloat = 22
+    /// How much of a recent colour the tray's edge hides.
+    private static let recentTuck: CGFloat = 9
     private let colorPresetList = JiggleList(axis: .horizontal, inset: UIEdgeInsets(top: 6, left: 4, bottom: 0, right: 0))
     private static let maxColorPresets = 16
     // Presets: saved tools, below the tools.
@@ -314,6 +327,7 @@ final class CanvasViewController: UIViewController {
         canvasGestures = [pinch, pan, twist, undoTap, hold]
         zoomGestures = [pinch, pan, twist]
         cv.onCut = { [weak self] outline in self?.cut(outline) }
+        cv.onStroke = { [weak self] in self?.strokeStarted() }
         pieceOverlay.renderer = r
         r.onPieceDone = { [weak self] in self?.pieceEnded() }
         pieceOverlay.frame = cv.bounds
@@ -420,8 +434,13 @@ final class CanvasViewController: UIViewController {
     /// in full off the page and tuck under its edge, wherever it lies
     /// (letterboxed lower, or turned).
     private func updateChipMask() {
+        maskOffPage(colorPresetHolder, chipMask)
+        maskOffPage(recentColorHolder, recentMask)
+    }
+
+    private func maskOffPage(_ holder: UIView, _ mask: CAShapeLayer) {
         guard let r = renderer, let cv = canvasView else { return }
-        let holder = colorPresetHolder
+        let chipMask = mask
         let bounds = holder.bounds
         guard bounds.width > 0, let page = r.pageOutline(scale: cv.contentScaleFactor) else {
             holder.layer.mask = nil
@@ -649,6 +668,105 @@ final class CanvasViewController: UIViewController {
         }
         view.addSubview(tray)
         mixingTray = tray
+        // The recent colours, under the tray (it hides their tops).
+        recentColorStack.axis = .horizontal
+        recentColorStack.spacing = 6
+        recentColorStack.alignment = .center
+        recentColorHolder.addSubview(recentColorStack)
+        view.insertSubview(recentColorHolder, belowSubview: tray)
+        tray.onFrameChanged = { [weak self] in self?.layoutRecentColors() }
+        recentColors = Recents.loadColors()
+        recentBrushes = Recents.loadBrushes()
+        rebuildRecentColors()
+    }
+
+    /// A chip per recent colour; tap one to use it.
+    private func rebuildRecentColors() {
+        for v in recentColorStack.arrangedSubviews { v.removeFromSuperview() }
+        for (i, rgb) in recentColors.enumerated() {
+            let b = UIButton(type: .custom)
+            b.backgroundColor = ColorPresets.uiColor(rgb)
+            b.layer.cornerRadius = Self.recentChip / 2
+            b.layer.borderWidth = 1
+            b.layer.borderColor = UIColor(white: 1, alpha: 0.35).cgColor
+            b.accessibilityLabel = i == 0 ? "Last colour used" : "Recent colour \(i + 1)"
+            b.addAction(UIAction { [weak self] _ in self?.applyColorPreset(rgb) }, for: .touchUpInside)
+            b.frame.size = CGSize(width: Self.recentChip, height: Self.recentChip)
+            b.translatesAutoresizingMaskIntoConstraints = false
+            b.widthAnchor.constraint(equalToConstant: Self.recentChip).isActive = true
+            b.heightAnchor.constraint(equalToConstant: Self.recentChip).isActive = true
+            recentColorStack.addArrangedSubview(b)
+        }
+        layoutRecentColors()
+    }
+
+    /// Centred under the tray's bottom edge, their tops tucked under it.
+    private func layoutRecentColors() {
+        guard let tray = mixingTray else { return }
+        let n = CGFloat(recentColors.count)
+        let hidden = tray.isHidden || recentColors.isEmpty
+        recentColorHolder.isHidden = hidden
+        guard !hidden else { return }
+        let w = n * Self.recentChip + max(n - 1, 0) * recentColorStack.spacing
+        let frame = CGRect(x: (tray.frame.midX - w / 2).rounded(), y: tray.bottomEdge - Self.recentTuck,
+                           width: w, height: Self.recentChip)
+        if recentColorHolder.frame != frame {
+            recentColorHolder.frame = frame
+            recentColorStack.frame = recentColorHolder.bounds
+            maskOffPage(recentColorHolder, recentMask)
+        }
+    }
+
+    /// A stroke began on the canvas: its colour and brush are the most
+    /// recent (not an eraser's or the solvent's; the sponge has no colour).
+    private func strokeStarted() {
+        guard !erasing, !moveMode, !cutMode, let brush = preset(of: currentTool) else { return }
+        if currentTool != .sponge {
+            let colors = Recents.adding(brush.color, to: recentColors)
+            if colors != recentColors {
+                recentColors = colors
+                Recents.saveColors(colors)
+                rebuildRecentColors()
+            }
+        }
+        let brushes = Recents.adding(brush, to: recentBrushes)
+        if brushes != recentBrushes {
+            recentBrushes = brushes
+            Recents.saveBrushes(brushes)
+        }
+    }
+
+    /// The brushes used last, newest first, each its tool's picture with
+    /// its settings under it; tap one to take it up again.
+    @objc private func recentBrushesTapped() {
+        guard !recentBrushes.isEmpty else {
+            showMessage("No recent brushes", "The brushes you paint with show here, the last used first.")
+            return
+        }
+        let reach: CGFloat = 120
+        let rows: [RecentBrushesViewController.Row] = recentBrushes.map { b in
+            let kind = b.kind
+            let pick = ToolArt.pick(kind, width: markWidth(radius: b.radius))
+            let c = b.color + [0, 0, 0]
+            let image = ToolArt.strip(ToolArt.name(kind, index: pick.index), width: reach, tipInset: Self.tipIn,
+                                      color: kind == .sponge ? nil : SIMD3<Float>(c[0], c[1], c[2]),
+                                      flipped: false, scale: pick.scale)
+            return RecentBrushesViewController.Row(image: image, title: Self.toolNames[kind] ?? "Tool",
+                                                   summary: b.summary,
+                                                   color: kind == .sponge ? nil : b.uiColor)
+        }
+        let list = RecentBrushesViewController(rows: rows)
+        list.onPick = { [weak self] i in
+            guard let self = self, i < self.recentBrushes.count else { return }
+            self.applyPreset(self.recentBrushes[i])
+        }
+        list.modalPresentationStyle = .popover
+        if let pop = list.popoverPresentationController {
+            pop.sourceView = recentBrushButton
+            pop.sourceRect = recentBrushButton.bounds
+            pop.permittedArrowDirections = [.left]
+        }
+        present(list, animated: true)
     }
 
     private var trayLayoutPending = false
@@ -675,6 +793,7 @@ final class CanvasViewController: UIViewController {
         let avail = hi - lo
         guard avail >= 140, bar.height > 0 else {
             tray.isHidden = true
+            layoutRecentColors()
             return
         }
         tray.isHidden = false
@@ -1024,7 +1143,20 @@ final class CanvasViewController: UIViewController {
         let addRow = UIView()
         addRow.addSubview(add)
         addRow.addSubview(sidebarHandle)
+        // Left of +: the brushes used last.
+        recentBrushButton.setImage(UIImage(systemName: "clock.arrow.circlepath",
+                                           withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .medium)),
+                                   for: .normal)
+        recentBrushButton.tintColor = UIColor(white: 0.62, alpha: 1)
+        recentBrushButton.accessibilityLabel = "Recent brushes"
+        recentBrushButton.addTarget(self, action: #selector(recentBrushesTapped), for: .touchUpInside)
+        recentBrushButton.translatesAutoresizingMaskIntoConstraints = false
+        addRow.addSubview(recentBrushButton)
         NSLayoutConstraint.activate([
+            recentBrushButton.trailingAnchor.constraint(equalTo: add.leadingAnchor, constant: -1),
+            recentBrushButton.widthAnchor.constraint(equalToConstant: 22),
+            recentBrushButton.topAnchor.constraint(equalTo: addRow.topAnchor),
+            recentBrushButton.bottomAnchor.constraint(equalTo: addRow.bottomAnchor),
             add.topAnchor.constraint(equalTo: addRow.topAnchor),
             add.bottomAnchor.constraint(equalTo: addRow.bottomAnchor),
             add.heightAnchor.constraint(equalToConstant: 36),
@@ -3596,7 +3728,15 @@ final class MixingTray: UIView, UIGestureRecognizerDelegate {
         pull = min(max(pull, -Self.reveal), maxPull)
         frame = CGRect(x: x, y: y, width: width, height: barHeight + max(pull, 0))
         layoutTray()
+        onFrameChanged?()
     }
+
+    /// The tray moved or was pulled down or pushed up (inside the
+    /// animation, when it is animated): what peeks out under it follows.
+    var onFrameChanged: (() -> Void)?
+
+    /// Where the tray's bottom edge shows, in its superview.
+    var bottomEdge: CGFloat { frame.maxY - Self.inset + min(pull, 0) }
 
     private var maxPull: CGFloat { max(trayHeight + 2 * Self.inset - barHeight, 0) }
 
@@ -3623,6 +3763,7 @@ final class MixingTray: UIView, UIGestureRecognizerDelegate {
         f.size.height = barHeight + max(pull, 0)
         frame = f
         layoutTray()
+        onFrameChanged?()
     }
 
     /// The highest a drag may push the tray: up past the bar to show Clean
