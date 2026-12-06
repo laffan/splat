@@ -4034,7 +4034,6 @@ private final class CanvasSettingsViewController: UIViewController {
         c.cornerStyle = .capsule
         c.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 14, bottom: 8, trailing: 16)
         let b = UIButton(configuration: c)
-        b.accessibilityTraits.insert(.tab)
         b.addAction(UIAction { [weak self] _ in self?.select(index) }, for: .touchUpInside)
         return b
     }
