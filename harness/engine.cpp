@@ -894,7 +894,7 @@ void Engine::brushDab(const SplatDab& dab, int mode, double now)
 }
 
 // k_dryAll + k_coarseClear
-void Engine::dryAll()
+void Engine::dryAll(bool inkOnly)
 {
     #pragma omp parallel for
     for (int y = 0; y < H; ++y) {
@@ -902,7 +902,7 @@ void Engine::dryAll()
             float4 ol = oil.read(x, y);
             float4 wt = ink.read(x, y);
             float4 z = float4(0.0f);
-            if (ol.w > 0.0f) {
+            if (ol.w > 0.0f && !inkOnly) {
                 float4 b = base.read(x, y);
                 float4 sf = surf.read(x, y);
                 float cov = oilCoverage(ol.w);
@@ -1010,11 +1010,11 @@ static float4 sampleZero(const Tex4& t, float2 uv)
     return lerp(a, b, f.y);
 }
 
-int Engine::liftPiece(const Tex4& mask, int x0, int y0, PieceTex& piece)
+int Engine::liftPiece(const Tex4& mask, int x0, int y0, PieceTex& piece, bool wetPaint)
 {
-    dryAll();
+    dryAll(wetPaint);
     int w = mask.w, h = mask.h, count = 0;
-    for (Tex4* t : {&piece.base, &piece.surf, &piece.stain, &piece.lead}) t->init(w, h);
+    for (Tex4* t : {&piece.base, &piece.surf, &piece.stain, &piece.lead, &piece.oil}) t->init(w, h);
     piece.P.origin.x = x0; piece.P.origin.y = y0;
     piece.P.size = f2(float(w), float(h));
     piece.P.image = 0;
@@ -1024,12 +1024,14 @@ int Engine::liftPiece(const Tex4& mask, int x0, int y0, PieceTex& piece)
             float m = inside(x, y) ? saturate(mask.read(i, j).x) : 0.0f;
             if (m <= 0.0f) continue;
             float4 b = base.read(x, y), sf = surf.read(x, y), st = stain.read(x, y), ld = lead.read(x, y);
+            float4 ol = oil.read(x, y);
             float sol = soluble.read(x, y).x;
-            splat::Piece p = splat::pieceLift(b, sf, st, ld, sol, m);
+            splat::Piece p = splat::pieceLift(b, sf, st, ld, sol, ol, m);
             piece.base.write(p.base, i, j);
             piece.surf.write(p.surf, i, j);
             piece.stain.write(p.stain, i, j);
             piece.lead.write(p.lead, i, j);
+            piece.oil.write(p.oil, i, j);
             if (m > 0.5f && splat::pieceHides(p) > 0.02f) ++count;
             float k = 1.0f - m;
             base.write(f4(lerp(b.xyz, float3(1.0f), m), b.w + (1.0f - b.w) * m), x, y);
@@ -1037,13 +1039,14 @@ int Engine::liftPiece(const Tex4& mask, int x0, int y0, PieceTex& piece)
             stain.write(st * k, x, y);
             lead.write(ld * k, x, y);
             soluble.write(f4(sol * k, 0.0f, 0.0f, 0.0f), x, y);
+            if (ol.w > 0.0f) oil.write(f4(ol.xyz, ol.w * k), x, y);
         }
     return count;
 }
 
 void Engine::pieceFromImage(const Tex4& rgba, PieceTex& piece) const
 {
-    for (Tex4* t : {&piece.base, &piece.surf, &piece.stain, &piece.lead}) t->init(rgba.w, rgba.h);
+    for (Tex4* t : {&piece.base, &piece.surf, &piece.stain, &piece.lead, &piece.oil}) t->init(rgba.w, rgba.h);
     piece.P.size = f2(float(rgba.w), float(rgba.h));
     piece.P.image = 1;
     for (int j = 0; j < rgba.h; ++j)
@@ -1059,9 +1062,9 @@ void Engine::pieceMapping(PieceTex& piece, float2 center, float scale, float rot
     piece.P.taps = std::min(4, std::max(1, int(std::ceil(1.0f / scale - 0.01f))));
 }
 
-void Engine::placePiece(const PieceTex& piece)
+void Engine::placePiece(const PieceTex& piece, bool wetPaint)
 {
-    dryAll();
+    dryAll(wetPaint);
     const SplatPieceUniforms& P = piece.P;
     int n = std::min(std::max(P.taps, 1), 4);
     for (int y = 0; y < H; ++y)
@@ -1079,20 +1082,22 @@ void Engine::placePiece(const PieceTex& piece)
                         acc.surf += sampleZero(piece.surf, uv);
                         acc.stain += sampleZero(piece.stain, uv);
                         acc.lead += sampleZero(piece.lead, uv);
+                        acc.oil += sampleZero(piece.oil, uv);
                     }
                 }
             float k = 1.0f / float(n * n);
-            acc.base *= k; acc.surf *= k; acc.stain *= k; acc.lead *= k;
+            acc.base *= k; acc.surf *= k; acc.stain *= k; acc.lead *= k; acc.oil *= k;
             acc = splat::pieceAdjusted(acc, P.hue, P.tint);
             if (splat::pieceIsEmpty(acc)) continue;
             splat::PieceCanvas cv{base.read(x, y), surf.read(x, y), stain.read(x, y), lead.read(x, y),
-                                  soluble.read(x, y).x};
+                                  soluble.read(x, y).x, oil.read(x, y)};
             splat::PieceCanvas o = splat::piecePlace(cv, acc);
             base.write(o.base, x, y);
             surf.write(o.surf, x, y);
             stain.write(o.stain, x, y);
             lead.write(o.lead, x, y);
             soluble.write(f4(o.soluble, 0.0f, 0.0f, 0.0f), x, y);
+            oil.write(o.oil, x, y);
         }
 }
 

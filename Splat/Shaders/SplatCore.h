@@ -2329,11 +2329,13 @@ struct Piece {
     float4 surf;    // as the canvas's surf
     float4 stain;   // as the canvas's stain
     float4 lead;    // rgb = pencil colour density, a = soluble share
+    float4 oil;     // wet paint, still workable: rgb = colour x volume, a = volume
 };
 
 // The piece's share of one canvas pixel: `inside` is the outline's
 // coverage there.
-SPL_INLINE Piece pieceLift(float4 base, float4 surf, float4 stain, float4 lead, float soluble, float inside)
+SPL_INLINE Piece pieceLift(float4 base, float4 surf, float4 stain, float4 lead, float soluble, float4 oil,
+                           float inside)
 {
     Piece p;
     float m = saturate(inside);
@@ -2341,7 +2343,15 @@ SPL_INLINE Piece pieceLift(float4 base, float4 surf, float4 stain, float4 lead, 
     p.surf = surf * m;
     p.stain = stain * m;
     p.lead = f4(lead.xyz, soluble) * m;
+    float v = max(oil.w, 0.0f);
+    p.oil = f4(oil.xyz * v, v) * m;
     return p;
+}
+
+// The colour of the piece's wet paint.
+SPL_INLINE float3 pieceOilColor(Piece p)
+{
+    return p.oil.w > 1e-6f ? max(p.oil.xyz, float3(0.0f)) / p.oil.w : float3(0.0f);
 }
 
 // A pasted image's pixel (sRGB, premultiplied alpha) as a piece's base:
@@ -2370,24 +2380,58 @@ SPL_INLINE float4 foldedBase(float4 base, float4 stain, float graphite, float3 l
 // The piece folded the same way, as paint over black (rgb) and the share
 // of what is under it that still shows (a): over a background b it reads
 // rgb + a * b. Used for the preview and where it lands on other marks.
-SPL_INLINE float4 pieceLook(Piece p)
+// pieceLookDry leaves its wet paint out; pieceLook lays the wet paint
+// over the base and under the ink and pencil, as the canvas shows them.
+SPL_INLINE float4 pieceLookWith(Piece p, bool withOil)
 {
     float w = 1.0f - saturate(p.base.w);
-    float4 f = foldedBase(f4(p.base.xyz + float3(w), w), p.stain, p.surf.x, p.lead.xyz);
+    float4 b = f4(p.base.xyz + float3(w), w);
+    if (withOil && p.oil.w > 1e-6f) {
+        float cov = oilCoverage(p.oil.w);
+        b = f4(lerp(b.xyz, pieceOilColor(p), cov), b.w * (1.0f - cov));
+    }
+    float4 f = foldedBase(b, p.stain, p.surf.x, p.lead.xyz);
     return f4(f.xyz - float3(f.w), f.w);
 }
 
+SPL_INLINE float4 pieceLook(Piece p)
+{
+    return pieceLookWith(p, true);
+}
+
+SPL_INLINE float4 pieceLookDry(Piece p)
+{
+    return pieceLookWith(p, false);
+}
+
+// The piece's wet paint colour with its ink and pencil (which lie over
+// the paint) folded in, as oilBake folds them: for where they can no
+// longer lie over it as layers of their own.
+SPL_INLINE float3 pieceOilFolded(Piece p)
+{
+    float3 t = exp(-max(p.stain.xyz, float3(0.0f)));
+    float bc = inkBodyCover(p.stain.w);
+    float3 c = inkBodyOver(pieceOilColor(p) * t, p.stain.xyz, p.stain.w, bc);
+    return lerp(c, leadColor(p.lead.xyz), graphiteCoverage(p.surf.x));
+}
+
 // How much of the paper the piece hides: what counts as marks when the
-// scissors lift it.
+// scissors lift it (wet paint included).
 SPL_INLINE float pieceHides(Piece p)
 {
     return 1.0f - pieceLook(p).w;
 }
 
-SPL_INLINE bool pieceIsEmpty(Piece p)
+// Nothing but (at most) wet paint.
+SPL_INLINE bool pieceDryIsEmpty(Piece p)
 {
     return p.base.w < 1e-4f && p.surf.x < 1e-4f && p.surf.z < 1e-4f &&
            max(p.stain.x, max(p.stain.y, max(p.stain.z, p.stain.w))) < 1e-4f;
+}
+
+SPL_INLINE bool pieceIsEmpty(Piece p)
+{
+    return pieceDryIsEmpty(p) && p.oil.w < 1e-5f;
 }
 
 // The canvas at one pixel, the layers a piece touches.
@@ -2397,6 +2441,7 @@ struct PieceCanvas {
     float4 stain;
     float4 lead;
     float  soluble;
+    float4 oil;     // as the canvas's oil: rgb = colour, a = volume
 };
 
 // Places a piece on a canvas pixel. Where the paper is bare, the piece's
@@ -2404,28 +2449,49 @@ struct PieceCanvas {
 // stays ink. Over other marks, both are folded into the base (the
 // composite is unchanged where the piece is clear) and the piece covers
 // them as far as it hides the paper.
+//
+// The piece's wet paint stays wet: it mixes into the wet paint where it
+// lands. Where the piece also holds dry marks, the wet paint under them
+// dries first (as Dry), so they lie on it, and the piece's own wet paint
+// goes on top of them.
 SPL_INLINE PieceCanvas piecePlace(PieceCanvas c, Piece p)
 {
     if (pieceIsEmpty(p)) return c;
-    bool bare = c.base.w > 0.9999f && c.surf.x < 1e-5f && c.surf.z < 1e-5f &&
-                max(c.stain.x, max(c.stain.y, max(c.stain.z, c.stain.w))) < 1e-5f;
-    PieceCanvas o;
-    if (bare) {
-        float w = 1.0f - saturate(p.base.w);
-        o.base = f4(p.base.xyz + float3(w), w);
-        o.surf = p.surf;
-        o.stain = p.stain;
-        o.lead = f4(p.lead.xyz, 0.0f);
-        o.soluble = saturate(p.lead.w);
-        return o;
+    PieceCanvas o = c;
+    float3 oilC = pieceOilColor(p);
+    if (!pieceDryIsEmpty(p)) {
+        if (c.oil.w > 0.0f) {
+            float cov = oilCoverage(c.oil.w);
+            c.base = f4(lerp(c.base.xyz, c.oil.xyz, cov), c.base.w * (1.0f - cov));
+            c.surf = f4(c.surf.x, c.surf.y, c.surf.z + c.oil.w, c.surf.w);
+            c.oil = float4(0.0f);
+        }
+        bool bare = c.base.w > 0.9999f && c.surf.x < 1e-5f && c.surf.z < 1e-5f &&
+                    max(c.stain.x, max(c.stain.y, max(c.stain.z, c.stain.w))) < 1e-5f;
+        if (bare) {
+            float w = 1.0f - saturate(p.base.w);
+            o.base = f4(p.base.xyz + float3(w), w);
+            o.surf = p.surf;
+            o.stain = p.stain;
+            o.lead = f4(p.lead.xyz, 0.0f);
+            o.soluble = saturate(p.lead.w);
+        } else {
+            float4 look = pieceLookDry(p);
+            float4 under = foldedBase(c.base, c.stain, c.surf.x, c.lead.xyz);
+            o.base = f4(look.xyz + under.xyz * look.w, under.w * look.w);
+            o.surf = f4(0.0f, 0.0f, c.surf.z * look.w + p.surf.z, c.surf.w * look.w + p.surf.w);
+            o.stain = float4(0.0f);
+            o.lead = float4(0.0f);
+            o.soluble = 0.0f;
+            // Its ink and pencil no longer lie over its paint as layers.
+            oilC = pieceOilFolded(p);
+        }
+        o.oil = c.oil;
     }
-    float4 look = pieceLook(p);
-    float4 under = foldedBase(c.base, c.stain, c.surf.x, c.lead.xyz);
-    o.base = f4(look.xyz + under.xyz * look.w, under.w * look.w);
-    o.surf = f4(0.0f, 0.0f, c.surf.z * look.w + p.surf.z, c.surf.w * look.w + p.surf.w);
-    o.stain = float4(0.0f);
-    o.lead = float4(0.0f);
-    o.soluble = 0.0f;
+    if (p.oil.w > 1e-6f) {
+        float v = max(o.oil.w, 0.0f);
+        o.oil = f4(v > 0.0f ? kmMix(o.oil.xyz, v, oilC, p.oil.w) : oilC, v + p.oil.w);
+    }
     return o;
 }
 
@@ -2474,12 +2540,13 @@ SPL_INLINE float3 tinted(float3 s, float4 tint)
 // The piece with its colour turned (`hue`, turns) and tinted (`tint`):
 // how it looks on white paper is recoloured, and how much of what is
 // under it shows stays, so its pencil and ink are folded into its paint
-// (as pieceLook sees them). Unchanged when neither is set.
+// (as pieceLookDry sees them); its wet paint is recoloured too and stays
+// wet. Unchanged when neither is set.
 SPL_INLINE Piece pieceAdjusted(Piece p, float hue, float4 tint)
 {
     if (abs(hue) < 1e-4f && tint.w < 1e-4f) return p;
     if (pieceIsEmpty(p)) return p;
-    float4 look = pieceLook(p);
+    float4 look = pieceLookDry(p);
     float w = saturate(look.w);
     float3 onWhite = clamp(look.xyz + float3(w), float3(0.0f), float3(1.0f));
     float3 s = tinted(hueShifted(linearToSrgb(onWhite), hue), tint);
@@ -2488,6 +2555,13 @@ SPL_INLINE Piece pieceAdjusted(Piece p, float hue, float4 tint)
     o.surf = f4(0.0f, 0.0f, p.surf.z, p.surf.w);
     o.stain = float4(0.0f);
     o.lead = f4(0.0f, 0.0f, 0.0f, p.lead.w);
+    // Its wet paint is recoloured the same way and stays wet.
+    o.oil = p.oil;
+    if (p.oil.w > 1e-6f) {
+        float3 c = clamp(pieceOilFolded(p), float3(0.0f), float3(1.0f));
+        float3 so = tinted(hueShifted(linearToSrgb(c), hue), tint);
+        o.oil = f4(srgbToLinear(so) * p.oil.w, p.oil.w);
+    }
     return o;
 }
 

@@ -402,6 +402,159 @@ void colourAndRepeat(const std::string& dir)
     check(std::abs(c00b - bareGrid) < 1.0, "between the copies, bare paper (the spacing)");
 }
 
+
+// One stroke of wet oil paint in `color` along y, from x0 to x1.
+void wetOil(Engine& e, float x0, float x1, float y, float4 color)
+{
+    e.U.tool.kind = SPLAT_TOOL_OIL;
+    e.U.tool.radius = 10;
+    e.U.tool.load = 1;
+    e.U.tool.bristles = 30;
+    e.U.tool.paintDensity = .5f;
+    e.U.tool.color = color;
+    auto stroke = line(x0, x1, y, 1.2f, .9f, .53f);
+    e.oilBrushLoad(stroke[0], 1);
+    for (auto& d : stroke) e.oilDab(d);
+}
+
+double sumOil(const Engine& e, int x0, int y0, int w, int h)
+{
+    double s = 0;
+    for (int y = y0; y < y0 + h; ++y)
+        for (int x = x0; x < x0 + w; ++x) s += e.oil.read(x, y).w;
+    return s;
+}
+
+// Wet paint cut, moved and placed stays wet (drawings made since): the
+// piece carries it, it mixes into wet paint where it lands, a sponge
+// still moves it, and Hue and Tint recolour it without drying it. Ink
+// still dries. Older drawings (wetPaint false) dry it as before.
+void wetPaintStaysWet(const std::string& dir)
+{
+    const float4 blue = splat::f4(.05f, .15f, .6f, 1), yellow = splat::f4(.9f, .75f, .05f, 1);
+    Tex4 mask = boxMask(130, 40);
+    auto setup = [&](Engine& e) {
+        e.init(320, 140, SPLAT_SURFACE_FLAT, 264.0f / 25.4f);
+        wetOil(e, 20, 120, 30, blue);
+        wetOil(e, 180, 300, 100, yellow);
+        // Wet ink as well, which still dries.
+        e.U.tool.kind = SPLAT_TOOL_INK;
+        e.U.tool.radius = 9;
+        e.U.tool.load = .9f;
+        e.U.tool.water = .2f;
+        e.U.tool.presence = .5f;
+        e.U.tool.color = splat::f4(.6f, .05f, .03f, 1);
+        e.beginInkStroke(0);
+        e.inkDeposit(line(20, 120, 75, 4, .9f, .47f));
+    };
+
+    Engine e;
+    setup(e);
+    std::vector<uint8_t> before, after;
+    e.composite(before);
+    save(e, dir, "wet_oil_before");
+    double wet0 = sumOil(e, 0, 0, e.W, e.H);
+    const Tex4 before_oil = e.oil;
+    Engine::PieceTex piece;
+    int count = e.liftPiece(mask, 5, 10, piece, true);
+    double pieceOil = 0;
+    for (int y = 0; y < piece.oil.h; ++y)
+        for (int x = 0; x < piece.oil.w; ++x) pieceOil += piece.oil.read(x, y).w;
+    std::printf("wet paint lifted: %d marked pixels, %.1f of %.1f volume in the piece\n", count, pieceOil, wet0);
+    check(count > 1000, "a cut of wet paint alone counts as marks");
+    check(pieceOil > 0.2 * wet0, "the piece carries the wet paint");
+    check(sumOil(e, 20, 15, 100, 30) < 1e-3, "the wet paint inside the outline leaves the canvas");
+    double inkLeft = 0;
+    for (auto& v : e.ink.d) inkLeft += v.x + v.y + v.z + v.w;
+    check(inkLeft == 0.0, "the ink dried");
+
+    // Moved onto bare paper below the yellow: looks as it did, still wet.
+    Engine::pieceMapping(piece, splat::f2(5 + 65.0f + 170, 10 + 20.0f + 0), 1, 0);
+    {
+        Engine m = e;
+        m.placePiece(piece, true);
+        std::vector<uint8_t> moved;
+        m.composite(moved);
+        save(m, dir, "wet_oil_moved");
+        Diff d = diff(before, m.W, 10, 15, moved, m.W, 180, 15, 120, 30);
+        std::printf("wet paint moved 170 px: mean %.3f, worst %.0f levels against where it was\n", d.mean, d.worst);
+        double dv = 0, dc = 0;
+        for (int y = 15; y < 45; ++y)
+            for (int x = 10; x < 130; ++x) {
+                float4 a = before_oil.read(x, y), b = m.oil.read(x + 170, y);
+                dv = std::max(dv, double(std::abs(a.w - b.w)));
+                if (a.w > 0.05f) dc = std::max(dc, double(std::abs(a.x - b.x) + std::abs(a.y - b.y) + std::abs(a.z - b.z)));
+            }
+        std::printf("  the paint itself: volume differs by %.4f at most, colour by %.4f\n", dv, dc);
+        // The paper's grain under it differs, which changes its lighting.
+        check(d.mean < 2.0 && dv < 0.01 && dc < 0.01, "moved wet paint looks as it did");
+        check(sumOil(m, 180, 15, 120, 30) > 0.9 * pieceOil, "placed, it is still wet");
+        // A sponge still works it.
+        double still = sumOil(m, 180, 15, 120, 30);
+        std::vector<SplatDab> path;
+        for (float x = 190; x <= 290; x += 3) {
+            auto d2 = contact(x, 30, .8f, .2f);
+            d2.ds = 3; d2.dt = 1.0f / 120; d2.speed = 360; d2.reservoir = 1;
+            path.push_back(d2);
+        }
+        m.U.tool.kind = SPLAT_TOOL_SPONGE;
+        m.U.tool.radius = 12;
+        m.U.tool.load = .8f;
+        m.oilBrushLoad(path[0], m.U.tool.load, SPLAT_EXCHANGE_SPONGE);
+        std::vector<float> was(m.oil.d.size());
+        for (size_t i = 0; i < was.size(); ++i) was[i] = m.oil.d[i].w;
+        for (auto& d2 : path) m.brushDab(d2, SPLAT_EXCHANGE_SPONGE);
+        double moved2 = 0;
+        for (size_t i = 0; i < was.size(); ++i) moved2 += std::abs(m.oil.d[i].w - was[i]);
+        std::printf("sponge over the placed paint: %.1f volume moved (of %.1f)\n", moved2, still);
+        check(moved2 > 0.05 * still, "a sponge still moves the placed paint");
+    }
+
+    // Placed on the wet yellow: the two mix (green), and stay wet.
+    {
+        Engine m = e;
+        Engine::PieceTex p = piece;
+        Engine::pieceMapping(p, splat::f2(5 + 65.0f + 170, 100), 1, 0);
+        double under = sumOil(m, 190, 95, 100, 10);
+        m.placePiece(p, true);
+        save(m, dir, "wet_oil_mixed");
+        double after2 = sumOil(m, 190, 95, 100, 10);
+        float4 c = m.oil.read(240, 100);
+        std::printf("blue on wet yellow: volume %.1f -> %.1f, colour (%.2f, %.2f, %.2f)\n", under, after2, c.x, c.y, c.z);
+        check(after2 > under * 1.3, "placed paint adds to the wet paint under it");
+        check(c.y > c.x && c.y > c.z, "blue into wet yellow mixes green");
+    }
+
+    // Hue turned a third: blue goes red, still wet.
+    {
+        Engine m = e;
+        Engine::PieceTex p = piece;
+        p.P.hue = 1.0f / 3.0f;
+        m.placePiece(p, true);
+        save(m, dir, "wet_oil_hue");
+        float4 c = m.oil.read(240, 30);
+        std::printf("wet blue turned a third: (%.2f, %.2f, %.2f), volume %.2f\n", c.x, c.y, c.z, c.w);
+        check(c.w > 0.1f && c.x > c.z && c.x > c.y, "Hue recolours the wet paint and leaves it wet");
+        Engine t = e;
+        Engine::PieceTex q = piece;
+        q.P.tint = splat::f4(1.0f, 0.75f, 0.1f, 1.0f);
+        t.placePiece(q, true);
+        float4 g = t.oil.read(240, 30);
+        check(g.w > 0.1f && g.x > g.z, "Tint recolours the wet paint and leaves it wet");
+    }
+
+    // An older drawing redraws as it was recorded: everything dries.
+    {
+        Engine o;
+        setup(o);
+        Engine::PieceTex p;
+        o.liftPiece(mask, 5, 10, p);
+        Engine::pieceMapping(p, splat::f2(5 + 65.0f + 170, 30), 1, 0);
+        o.placePiece(p);
+        check(sumOil(o, 0, 0, o.W, o.H) == 0.0, "older drawings: a cut dries the paint, as before");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv)
@@ -414,6 +567,7 @@ int main(int argc, char** argv)
     pastedImage(dir);
     emptyOutline();
     colourAndRepeat(dir);
+    wetPaintStaysWet(dir);
     if (failures) std::printf("%d failed\n", failures);
     return failures ? 1 : 0;
 }

@@ -100,6 +100,7 @@
 #define TEX_PIECE_MASK  26  // k_liftPiece: r = inside the drawn outline (antialiased)
 #define TEX_PIECE_IMAGE 27  // k_pieceFromImage: the image, sRGB, premultiplied alpha
 #define TEX_PIECE_TEAR  28  // k_placePiece, k_tear: r = how much of the piece is left after tearing (1: all)
+#define TEX_PIECE_OIL   29  // wet paint, still workable: rgb = colour x volume, a = volume
 
 #define BUF_UNIFORMS    0
 #define BUF_DABS        1
@@ -127,6 +128,10 @@
 #define SPLAT_COMPOSITE_PAPER  2   // the current paper alone, as if every layer were empty (move preview)
 
 #define SPLAT_KERNEL_FLAG_FULL 1
+
+// k_dryAll modes (SplatUniforms.flags)
+#define SPLAT_DRY_ALL       0   // wet paint and ink dry
+#define SPLAT_DRY_INK_ONLY  1   // only the ink dries; wet paint stays wet (the scissors, placing)
 
 // ---------------------------------------------------------------------------
 // One brush/pencil contact sample on the stroke path, in canvas pixels.

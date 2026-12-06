@@ -931,7 +931,8 @@ kernel void k_solvent(constant SplatUniforms& U                [[buffer(BUF_UNIF
 
 // ---------------------------------------------------------------------------
 // Dry everything now: wet paint becomes part of the base and its relief,
-// suspended ink settles. Dispatched over candidate wet tiles.
+// suspended ink settles (SPLAT_DRY_INK_ONLY: only the ink). Dispatched
+// over candidate wet tiles.
 // ---------------------------------------------------------------------------
 kernel void k_dryAll(constant SplatUniforms& U                   [[buffer(BUF_UNIFORMS)]],
                      device const uint* tiles                     [[buffer(BUF_TILES)]],
@@ -951,7 +952,7 @@ kernel void k_dryAll(constant SplatUniforms& U                   [[buffer(BUF_UN
     float4 ol = oil.read(gid);
     float4 wet = inkA.read(gid);
     float4 zero = float4(0.0f);
-    if (ol.w > 0.0f) {
+    if (ol.w > 0.0f && U.flags != SPLAT_DRY_INK_ONLY) {
         float4 b = base.read(gid);
         float4 sf = surf.read(gid);
         float cov = splat::oilCoverage(ol.w);
@@ -1005,10 +1006,12 @@ kernel void k_liftPiece(constant SplatUniforms& U                   [[buffer(BUF
                         texture2d<float, access::read_write> stain   [[texture(TEX_STAIN)]],
                         texture2d<float, access::read_write> lead    [[texture(TEX_LEAD)]],
                         texture2d<float, access::read_write> soluble [[texture(TEX_SOLUBLE)]],
+                        texture2d<float, access::read_write> oil     [[texture(TEX_OIL)]],
                         texture2d<float, access::write> pBase        [[texture(TEX_PIECE_BASE)]],
                         texture2d<float, access::write> pSurf        [[texture(TEX_PIECE_SURF)]],
                         texture2d<float, access::write> pStain       [[texture(TEX_PIECE_STAIN)]],
                         texture2d<float, access::write> pLead        [[texture(TEX_PIECE_LEAD)]],
+                        texture2d<float, access::write> pOil         [[texture(TEX_PIECE_OIL)]],
                         uint2 gid [[thread_position_in_grid]])
 {
     if (float(gid.x) >= P.size.x || float(gid.y) >= P.size.y) return;
@@ -1020,16 +1023,18 @@ kernel void k_liftPiece(constant SplatUniforms& U                   [[buffer(BUF
         pSurf.write(zero, gid);
         pStain.write(zero, gid);
         pLead.write(zero, gid);
+        pOil.write(zero, gid);
         return;
     }
     uint2 c = splat::toU2(p);
-    float4 b = base.read(c), sf = surf.read(c), st = stain.read(c), ld = lead.read(c);
+    float4 b = base.read(c), sf = surf.read(c), st = stain.read(c), ld = lead.read(c), ol = oil.read(c);
     float sol = soluble.read(c).x;
-    splat::Piece piece = splat::pieceLift(b, sf, st, ld, sol, m);
+    splat::Piece piece = splat::pieceLift(b, sf, st, ld, sol, ol, m);
     pBase.write(piece.base, gid);
     pSurf.write(piece.surf, gid);
     pStain.write(piece.stain, gid);
     pLead.write(piece.lead, gid);
+    pOil.write(piece.oil, gid);
     if (m > 0.5f && splat::pieceHides(piece) > 0.02f) atomic_fetch_add_explicit(count, 1u, memory_order_relaxed);
     // What stays behind: the share outside the outline.
     float k = 1.0f - m;
@@ -1038,6 +1043,7 @@ kernel void k_liftPiece(constant SplatUniforms& U                   [[buffer(BUF
     stain.write(st * k, c);
     lead.write(ld * k, c);
     soluble.write(splat::f4(sol * k, 0.0f, 0.0f, 0.0f), c);
+    if (ol.w > 0.0f) oil.write(splat::f4(ol.xyz, ol.w * k), c);
 }
 
 // A pasted image becomes a piece's base. Over the image's pixels.
@@ -1059,6 +1065,7 @@ kernel void k_pieceRaster(constant SplatPieceUniforms& P            [[buffer(BUF
                           texture2d<float, access::read> pSurf       [[texture(TEX_PIECE_SURF)]],
                           texture2d<float, access::read> pStain      [[texture(TEX_PIECE_STAIN)]],
                           texture2d<float, access::read> pLead       [[texture(TEX_PIECE_LEAD)]],
+                          texture2d<float, access::read> pOil        [[texture(TEX_PIECE_OIL)]],
                           texture2d<float, access::sample> pTear     [[texture(TEX_PIECE_TEAR)]],
                           texture2d<float, access::write> image      [[texture(TEX_PIECE_IMAGE)]],
                           uint2 gid [[thread_position_in_grid]])
@@ -1072,6 +1079,7 @@ kernel void k_pieceRaster(constant SplatPieceUniforms& P            [[buffer(BUF
     piece.surf = pSurf.read(gid) * left;
     piece.stain = pStain.read(gid) * left;
     piece.lead = pLead.read(gid) * left;
+    piece.oil = pOil.read(gid) * left;
     piece = splat::pieceAdjusted(piece, P.hue, P.tint);
     float4 look = splat::pieceLook(piece);
     float a = saturate(1.0f - look.w);
@@ -1107,6 +1115,7 @@ static inline splat::Piece samplePiece(float2 cp, constant SplatPieceUniforms& P
                                        texture2d<float, access::sample> pSurf,
                                        texture2d<float, access::sample> pStain,
                                        texture2d<float, access::sample> pLead,
+                                       texture2d<float, access::sample> pOil,
                                        texture2d<float, access::sample> pTear)
 {
     constexpr sampler s(filter::linear, address::clamp_to_zero);
@@ -1116,6 +1125,7 @@ static inline splat::Piece samplePiece(float2 cp, constant SplatPieceUniforms& P
     int n = clamp(P.taps, 1, 4);
     splat::Piece acc;
     acc.base = float4(0.0f); acc.surf = float4(0.0f); acc.stain = float4(0.0f); acc.lead = float4(0.0f);
+    acc.oil = float4(0.0f);
     for (int j = 0; j < n; ++j) {
         for (int i = 0; i < n; ++i) {
             float2 o = (splat::f2(float(i), float(j)) + 0.5f) / float(n) - 0.5f;
@@ -1129,11 +1139,12 @@ static inline splat::Piece samplePiece(float2 cp, constant SplatPieceUniforms& P
                 acc.surf += pSurf.sample(s, uv) * left;
                 acc.stain += pStain.sample(s, uv) * left;
                 acc.lead += pLead.sample(s, uv) * left;
+                acc.oil += pOil.sample(s, uv) * left;
             }
         }
     }
     float k = 1.0f / float(n * n);
-    acc.base *= k; acc.surf *= k; acc.stain *= k; acc.lead *= k;
+    acc.base *= k; acc.surf *= k; acc.stain *= k; acc.lead *= k; acc.oil *= k;
     return splat::pieceAdjusted(acc, P.hue, P.tint);
 }
 
@@ -1146,18 +1157,20 @@ kernel void k_placePiece(constant SplatUniforms& U                   [[buffer(BU
                          texture2d<float, access::sample> pSurf      [[texture(TEX_PIECE_SURF)]],
                          texture2d<float, access::sample> pStain     [[texture(TEX_PIECE_STAIN)]],
                          texture2d<float, access::sample> pLead      [[texture(TEX_PIECE_LEAD)]],
+                         texture2d<float, access::sample> pOil       [[texture(TEX_PIECE_OIL)]],
                          texture2d<float, access::sample> pTear      [[texture(TEX_PIECE_TEAR)]],
                          texture2d<float, access::read_write> base    [[texture(TEX_BASE)]],
                          texture2d<float, access::read_write> surf    [[texture(TEX_SURF)]],
                          texture2d<float, access::read_write> stain   [[texture(TEX_STAIN)]],
                          texture2d<float, access::read_write> lead    [[texture(TEX_LEAD)]],
                          texture2d<float, access::read_write> soluble [[texture(TEX_SOLUBLE)]],
+                         texture2d<float, access::read_write> oil     [[texture(TEX_OIL)]],
                          uint2 tg [[threadgroup_position_in_grid]],
                          uint2 tid [[thread_position_in_threadgroup]])
 {
     int2 p = tilePixel(tiles[tg.x], tid);
     if (!insideCanvas(p, U)) return;
-    splat::Piece piece = samplePiece(splat::toF2(p) + 0.5f, P, pBase, pSurf, pStain, pLead, pTear);
+    splat::Piece piece = samplePiece(splat::toF2(p) + 0.5f, P, pBase, pSurf, pStain, pLead, pOil, pTear);
     if (splat::pieceIsEmpty(piece)) return;
     uint2 c = splat::toU2(p);
     splat::PieceCanvas cv;
@@ -1166,12 +1179,14 @@ kernel void k_placePiece(constant SplatUniforms& U                   [[buffer(BU
     cv.stain = stain.read(c);
     cv.lead = lead.read(c);
     cv.soluble = soluble.read(c).x;
+    cv.oil = oil.read(c);
     splat::PieceCanvas o = splat::piecePlace(cv, piece);
     base.write(o.base, c);
     surf.write(o.surf, c);
     stain.write(o.stain, c);
     lead.write(o.lead, c);
     soluble.write(splat::f4(o.soluble, 0.0f, 0.0f, 0.0f), c);
+    oil.write(o.oil, c);
 }
 
 // ---------------------------------------------------------------------------
@@ -1313,7 +1328,8 @@ fragment float4 f_display(DisplayVertexOut in                     [[stage_in]],
                           texture2d<float, access::sample> under  [[texture(7)]],
                           texture2d<float, access::sample> pTear  [[texture(8)]],
                           texture2d<float, access::sample> gBase  [[texture(9)]],
-                          texture2d<float, access::sample> gTear  [[texture(10)]])
+                          texture2d<float, access::sample> gTear  [[texture(10)]],
+                          texture2d<float, access::sample> pOil   [[texture(11)]])
 {
     const float4 gutter = splat::f4(0.17f, 0.17f, 0.18f, 1.0f);
     // The page may be turned on screen: everything below works on the
@@ -1404,6 +1420,7 @@ fragment float4 f_display(DisplayVertexOut in                     [[stage_in]],
             piece.surf = pSurf.sample(s, uv) * left;
             piece.stain = pStain.sample(s, uv) * left;
             piece.lead = pLead.sample(s, uv) * left;
+            piece.oil = pOil.sample(s, uv) * left;
             piece = splat::pieceAdjusted(piece, D.pieceHue, D.pieceTint);
             if (!splat::pieceIsEmpty(piece)) {
                 float4 look = splat::pieceLook(piece);

@@ -71,7 +71,8 @@ struct Engine {
     void brushDab(const SplatDab& d, int mode, double now = 0);    // k_oilBrush + k_oilCanvas (oil, ink or sponge)
     void oilDab(const SplatDab& d, double now = 0) { brushDab(d, SPLAT_EXCHANGE_OIL, now); }
     void solventDab(const SplatDab& d);                             // k_solvent
-    void dryAll();
+    // inkOnly: SPLAT_DRY_INK_ONLY (wet paint stays wet).
+    void dryAll(bool inkOnly = false);
     void composite(std::vector<uint8_t>& rgb) const;
     // Transparent export: composite on flat white, then white-to-alpha.
     void compositeClear(std::vector<uint8_t>& rgba) const;
@@ -84,17 +85,19 @@ struct Engine {
     void movePreview(int dx, int dy, std::vector<uint8_t>& rgb) const;
     // The scissors and pasted images (Renderer: lift, place). A piece
     // (splat::Piece layers, "zero is empty") and how it maps to the canvas.
-    struct PieceTex { Tex4 base, surf, stain, lead; SplatPieceUniforms P{}; };
+    struct PieceTex { Tex4 base, surf, stain, lead, oil; SplatPieceUniforms P{}; };
     // k_liftPiece over the box at (x0, y0) of mask's size: Dry first, as
-    // the renderer does. Returns the lifted pixels that hold marks.
-    int liftPiece(const Tex4& mask, int x0, int y0, PieceTex& piece);
+    // the renderer does (wetPaint: only the ink dries, as for drawings
+    // made since wet paint stays wet). Returns the lifted pixels that hold
+    // marks.
+    int liftPiece(const Tex4& mask, int x0, int y0, PieceTex& piece, bool wetPaint = false);
     // k_pieceFromImage: rgba is sRGB with premultiplied alpha.
     void pieceFromImage(const Tex4& rgba, PieceTex& piece) const;
     // Sets piece.P so the piece's centre lands at `center` (canvas pixels),
     // `scale` canvas pixels per piece pixel, turned by `rotation` radians.
     static void pieceMapping(PieceTex& piece, float2 center, float scale, float rotation);
     // k_placePiece over the whole canvas.
-    void placePiece(const PieceTex& piece);
+    void placePiece(const PieceTex& piece, bool wetPaint = false);
 
     // Ink passes over explicit tiles (tileDt must be set for them).
     void inkFine(const std::vector<int>& tiles, std::vector<uint8_t>& flags);

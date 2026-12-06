@@ -911,6 +911,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         let source: Source
         let base: MTLTexture
         let surf: MTLTexture?, stain: MTLTexture?, lead: MTLTexture?   // nil for an image
+        /// Wet paint lifted with the marks, still workable (nil for an image).
+        let oil: MTLTexture?
         let mask: MTLTexture?                  // a lift's outline, antialiased
         let size: SIMD2<Float>                 // piece pixels
         let origin: SIMD2<Int>                 // a lift: canvas pixel of piece pixel (0, 0)
@@ -920,6 +922,12 @@ final class Renderer: NSObject, MTKViewDelegate {
         var ready = false
         // Set on the render side when the piece is lifted.
         var soluble = false
+        /// It may carry wet paint (tiles under it were wet when it was lifted).
+        var oily = false
+        /// Wet paint stays wet when it is lifted and placed (only the ink
+        /// dries). False when redrawing what older versions recorded, which
+        /// dried everything first.
+        var keepsPaintWet = true
         var evictedUndo = false
         var unsaved = false
         /// Copy was pressed: the lifted marks are back where they were and
@@ -950,12 +958,13 @@ final class Renderer: NSObject, MTKViewDelegate {
         var history: [PieceState] = []
 
         init(source: Source, base: MTLTexture, surf: MTLTexture?, stain: MTLTexture?, lead: MTLTexture?,
-             mask: MTLTexture?, size: SIMD2<Float>, origin: SIMD2<Int>, pose: PiecePose) {
+             oil: MTLTexture?, mask: MTLTexture?, size: SIMD2<Float>, origin: SIMD2<Int>, pose: PiecePose) {
             self.source = source
             self.base = base
             self.surf = surf
             self.stain = stain
             self.lead = lead
+            self.oil = oil
             self.mask = mask
             self.size = size
             self.origin = origin
@@ -1636,7 +1645,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         return Piece(source: .lift(outline: outline),
                      base: makeTexture(.rgba16Float, w, h), surf: makeTexture(.rgba16Float, w, h),
                      stain: makeTexture(.rgba16Float, w, h), lead: makeTexture(.rgba16Float, w, h),
-                     mask: mask, size: size, origin: SIMD2<Int>(x0, y0),
+                     oil: makeTexture(.rgba16Float, w, h), mask: mask, size: size, origin: SIMD2<Int>(x0, y0),
                      pose: PiecePose(center: SIMD2<Float>(Float(x0), Float(y0)) + size * 0.5, scale: 1, rotation: 0))
     }
 
@@ -1653,7 +1662,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         ensureEmptyPiece()
         let size = SIMD2<Float>(Float(placed.width), Float(placed.height))
         let p = Piece(source: .image(placed), base: makeTexture(.rgba16Float, placed.width, placed.height),
-                      surf: nil, stain: nil, lead: nil, mask: nil, size: size, origin: SIMD2<Int>(0, 0),
+                      surf: nil, stain: nil, lead: nil, oil: nil, mask: nil, size: size, origin: SIMD2<Int>(0, 0),
                       pose: PiecePose(center: size * 0.5, scale: 1, rotation: 0))
         p.ready = true
         return (p, texture)
@@ -2261,6 +2270,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                     made.piece.pose = PiecePose(center: at.center * r.doc.scale, scale: at.scale * r.doc.scale,
                                                 rotation: at.rotation)
                     made.piece.style = at.style
+                    made.piece.keepsPaintWet = at.keepsPaintWet
                     applyTears(tears, to: made.piece)
                     enqueue(.pieceImage(made.piece, image: made.texture))
                     enqueue(.place(made.piece, at: made.piece.pose, torn: true))
@@ -2271,6 +2281,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                     let pose = PiecePose(center: to.center * r.doc.scale, scale: to.scale, rotation: to.rotation)
                     p.tearUnit = r.doc.scale
                     p.style = to.style
+                    p.keepsPaintWet = to.keepsPaintWet
                     applyTears(tears, to: p)
                     enqueue(.lift(p, completion: nil))
                     switch mode {
@@ -2661,6 +2672,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 re.setFragmentTexture(floating?.0.tear ?? untorn, index: 8)
                 re.setFragmentTexture(guide?.base ?? empty, index: 9)
                 re.setFragmentTexture(guide?.tear ?? untorn, index: 10)
+                re.setFragmentTexture(floating?.0.oil ?? empty, index: 11)
                 du.backdrop = backdrop == nil ? 0 : 1
                 if backdrop != nil {
                     re.setFragmentBytes(&du, length: MemoryLayout<SplatDisplayUniforms>.stride, index: 0)
@@ -2813,8 +2825,11 @@ final class Renderer: NSObject, MTKViewDelegate {
         dispatchRect(enc, "k_coarseClear", width: coarseW, height: coarseH)
     }
 
-    private func encodeDryAll(_ enc: MTLComputeCommandEncoder, tiles: [Int]) {
-        setUniforms(enc, uniforms())
+    /// `inkOnly`: wet paint stays wet (SPLAT_DRY_INK_ONLY).
+    private func encodeDryAll(_ enc: MTLComputeCommandEncoder, tiles: [Int], inkOnly: Bool = false) {
+        var u = uniforms()
+        u.flags = Int32(inkOnly ? SPLAT_DRY_INK_ONLY : SPLAT_DRY_ALL)
+        setUniforms(enc, u)
         enc.setTexture(base, index: Int(TEX_BASE))
         enc.setTexture(surf, index: Int(TEX_SURF))
         enc.setTexture(oil, index: Int(TEX_OIL))
@@ -3230,7 +3245,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         du.scale = Float(tw) / Float(w)
         re.setRenderPipelineState(pipe)
         re.setFragmentBytes(&du, length: MemoryLayout<SplatDisplayUniforms>.stride, index: 0)
-        for i in 0...10 { re.setFragmentTexture(display, index: i) }
+        for i in 0...11 { re.setFragmentTexture(display, index: i) }
         re.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         re.endEncoding()
         let blit = cb.makeBlitCommandEncoder()!
@@ -3551,6 +3566,36 @@ final class Renderer: NSObject, MTKViewDelegate {
         oilTiles.clear()
     }
 
+    /// As encodeDryEverything, for a piece that keeps wet paint wet: only
+    /// the ink dries.
+    private func encodeDryInk(_ cb: MTLCommandBuffer, compute: inout MTLComputeCommandEncoder?,
+                              saving rect: PixelRect) {
+        let wet = inkTiles.candidates
+        markBlocks(for: wet)
+        if !rect.isEmpty { blockGrid.forEachTile(rect) { pendingBlocks.insert($0) } }
+        for b in pendingBlocks.indices { contentBlocks.insert(b) }
+        saveBlocks(cb: cb, compute: &compute)
+        if compute == nil { compute = cb.makeComputeCommandEncoder()! }
+        if !wet.isEmpty {
+            encodeDryAll(compute!, tiles: wet, inkOnly: true)
+            for t in wet { grid.addHalo(around: t, to: &dirty) }
+        }
+        encodeCoarseClear(compute!)
+        // An ink brush can drag wet paint: its tiles may still hold some.
+        for t in wet { oilTiles.insert(t) }
+        inkTiles.reset()
+    }
+
+    /// Dries what a piece's lift or placing dries (see Piece.keepsPaintWet).
+    private func encodeDry(for p: Piece, _ cb: MTLCommandBuffer, compute: inout MTLComputeCommandEncoder?,
+                           saving rect: PixelRect) {
+        if p.keepsPaintWet {
+            encodeDryInk(cb, compute: &compute, saving: rect)
+        } else {
+            encodeDryEverything(cb, compute: &compute, saving: rect)
+        }
+    }
+
     private func bindPiece(_ enc: MTLComputeCommandEncoder, _ p: Piece, at pose: PiecePose? = nil,
                            styled: Bool = false) {
         var P = pieceUniforms(p, at: pose, styled: styled)
@@ -3560,6 +3605,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         enc.setTexture(p.surf ?? empty, index: Int(TEX_PIECE_SURF))
         enc.setTexture(p.stain ?? empty, index: Int(TEX_PIECE_STAIN))
         enc.setTexture(p.lead ?? empty, index: Int(TEX_PIECE_LEAD))
+        enc.setTexture(p.oil ?? empty, index: Int(TEX_PIECE_OIL))
     }
 
     private func bindPieceCanvas(_ enc: MTLComputeCommandEncoder) {
@@ -3568,10 +3614,12 @@ final class Renderer: NSObject, MTKViewDelegate {
         enc.setTexture(stain, index: Int(TEX_STAIN))
         enc.setTexture(lead, index: Int(TEX_LEAD))
         enc.setTexture(soluble, index: Int(TEX_SOLUBLE))
+        enc.setTexture(oil, index: Int(TEX_OIL))
     }
 
-    /// The scissors: one undo level opens, everything dries, and the marks
-    /// inside the outline move from the canvas into the piece.
+    /// The scissors: one undo level opens, the ink dries (and, redrawing
+    /// older drawings, the paint), and the marks inside the outline move
+    /// from the canvas into the piece, wet paint and all.
     /// `completion` (when given) learns whether any marks were lifted.
     private func encodeLift(_ cb: MTLCommandBuffer, compute: inout MTLComputeCommandEncoder?, piece p: Piece,
                             completion: ((Bool) -> Void)?) {
@@ -3583,9 +3631,12 @@ final class Renderer: NSObject, MTKViewDelegate {
                              x1: p.origin.x + Int(p.size.x), y1: p.origin.y + Int(p.size.y))
         p.evictedUndo = undoStack.count >= maxUndo
         openUndoLevel()
-        encodeDryEverything(cb, compute: &compute, saving: rect)
+        encodeDry(for: p, cb, compute: &compute, saving: rect)
         p.unsaved = undoStack.isEmpty
-        grid.forEachTile(rect) { if solubleTiles.contains($0) { p.soluble = true } }
+        grid.forEachTile(rect) {
+            if solubleTiles.contains($0) { p.soluble = true }
+            if oilTiles.contains($0) { p.oily = true }
+        }
 
         let count = device.makeBuffer(length: 4, options: .storageModeShared)!
         count.contents().storeBytes(of: UInt32(0), as: UInt32.self)
@@ -3625,7 +3676,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         // Where it is placed (torn), with its colour and repeats; put back
         // (Copy's original, Cancel), as it was.
         let rect = placedRect(p, at: pose, styled: torn)
-        encodeDryEverything(cb, compute: &compute, saving: rect)
+        encodeDry(for: p, cb, compute: &compute, saving: rect)
         guard !rect.isEmpty else { return }
         var tiles: [UInt32] = []
         grid.forEachTile(rect) { tiles.append(grid.packed($0)) }
@@ -3637,6 +3688,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         upload(tiles, to: enc, index: Int(BUF_TILES))
         dispatchTiles(enc, "k_placePiece", count: tiles.count)
         if p.soluble { grid.forEachTile(rect) { solubleTiles.insert($0) } }
+        // Its wet paint lands wet (and the sponge and Dry find it there).
+        if p.oily { grid.forEachTile(rect) { oilTiles.insert($0) } }
         grid.forEachTile(rect, margin: 1) { dirty.insert($0) }
     }
 

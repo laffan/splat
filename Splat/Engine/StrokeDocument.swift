@@ -79,12 +79,18 @@ public struct Placement: Equatable {
     public var scale: Float
     public var rotation: Float
     public var style: PieceStyle
+    /// Wet paint stays wet when the marks are lifted and placed (only the
+    /// ink dries). False for what older versions recorded, which dried
+    /// everything first; their drawings redraw that way.
+    public var keepsPaintWet: Bool
 
-    public init(center: SIMD2<Float>, scale: Float, rotation: Float, style: PieceStyle = PieceStyle()) {
+    public init(center: SIMD2<Float>, scale: Float, rotation: Float, style: PieceStyle = PieceStyle(),
+                keepsPaintWet: Bool = true) {
         self.center = center
         self.scale = scale
         self.rotation = rotation
         self.style = style
+        self.keepsPaintWet = keepsPaintWet
     }
 }
 
@@ -179,10 +185,14 @@ public enum DocumentEvent {
     /// The move tool: everything dries, then the marks slide by `offset`
     /// reference pixels over the paper (what passes the edge is cut off).
     case move(offset: SIMD2<Float>, time: Double)
-    /// An image placed on the page: everything dries, then it is printed
-    /// over the marks (opaque where it is opaque), less what was torn off it.
+    /// An image placed on the page: the ink dries (and the paint, if
+    /// `at.keepsPaintWet` is false; otherwise only the paint under the
+    /// image dries), then it is printed over the marks (opaque where it is
+    /// opaque), less what was torn off it.
     case image(PlacedImage, at: Placement, tears: [TearStroke], time: Double)
-    /// The scissors: everything dries, the marks inside `outline`
+    /// The scissors: the ink dries (and the paint, if `to.keepsPaintWet` is
+    /// false; otherwise wet paint is lifted and placed wet, mixing into wet
+    /// paint where it lands), the marks inside `outline`
     /// (reference pixels) are lifted and placed again (or copied, or
     /// removed: see `LiftMode`). The piece is the outline's bounding box, a
     /// canvas pixel more each way, cut to the canvas; its centre lands at
@@ -551,9 +561,11 @@ extension StrokeDocument {
     // 7: each pull's tear scale (an f32 after its point count).
     // 8: recoloured and repeated pieces (events 10 and 11: an image or a
     // lift with its tears and its style; see write(_ style:)).
+    // 9: wet paint kept wet by the scissors and placed images (events 12
+    // and 13: as 10 and 11; events 5 to 11 dried everything first).
     // A document with no tears is still written as version 5, so the
     // versions before tearing still open it.
-    private static let fileVersion: UInt32 = 8
+    private static let fileVersion: UInt32 = 9
 
     public enum FileError: Error { case notADocument, newerVersion, damaged }
 
@@ -571,7 +583,13 @@ extension StrokeDocument {
             default: return false
             }
         }
-        w.u32(Self.magic); w.u32(styled ? Self.fileVersion : torn ? 7 : 5)
+        let wet = events.contains { e in
+            switch e {
+            case .image(_, let at, _, _), .lift(_, let at, _, _, _): return at.keepsPaintWet
+            default: return false
+            }
+        }
+        w.u32(Self.magic); w.u32(wet ? Self.fileVersion : styled ? 8 : torn ? 7 : 5)
         withUnsafeBytes(of: id.uuid) { w.data.append(contentsOf: $0) }
         w.f64(modified.timeIntervalSince1970)
         w.string(name)
@@ -605,14 +623,14 @@ extension StrokeDocument {
                 w.u8(3); w.f32(seconds ?? .nan); w.f64(time)
             case .move(let offset, let time):
                 w.u8(4); w.f32(offset.x); w.f32(offset.y); w.f64(time)
-            case .image(let image, let at, let tears, let time) where !at.style.isPlain:
-                w.u8(10); Self.write(at, to: &w); Self.write(at.style, to: &w)
+            case .image(let image, let at, let tears, let time) where at.keepsPaintWet || !at.style.isPlain:
+                w.u8(at.keepsPaintWet ? 12 : 10); Self.write(at, to: &w); Self.write(at.style, to: &w)
                 w.u32(UInt32(image.width)); w.u32(UInt32(image.height))
                 w.u32(UInt32(image.data.count)); w.data.append(contentsOf: image.data)
                 Self.write(tears, to: &w)
                 w.f64(time)
-            case .lift(let outline, let to, let mode, let tears, let time) where !to.style.isPlain:
-                w.u8(11); w.u8(mode.rawValue)
+            case .lift(let outline, let to, let mode, let tears, let time) where to.keepsPaintWet || !to.style.isPlain:
+                w.u8(to.keepsPaintWet ? 13 : 11); w.u8(mode.rawValue)
                 Self.write(to, to: &w); Self.write(to.style, to: &w)
                 w.u32(UInt32(outline.count))
                 for p in outline { w.f32(p.x); w.f32(p.y) }
@@ -701,23 +719,27 @@ extension StrokeDocument {
                 let offset = SIMD2<Float>(try r.f32(), try r.f32())
                 guard offset.x.isFinite, offset.y.isFinite else { throw FileError.damaged }
                 doc.append(.move(offset: offset, time: try r.f64()), undoable: false)
-            case 5, 8, 10:
+            case 5, 8, 10, 12:
+                guard tag < 12 || version >= 9 else { throw FileError.damaged }
                 var at = try readPlacement(&r)
-                if tag == 10 { at.style = try readStyle(&r) }
+                if tag >= 10 { at.style = try readStyle(&r) }
+                at.keepsPaintWet = tag == 12
                 let width = Int(try r.u32()), height = Int(try r.u32())
                 let n = Int(try r.u32())
                 guard width > 0, height > 0, n <= r.remaining else { throw FileError.damaged }
                 let image = PlacedImage(data: try r.bytes(n), width: width, height: height)
                 let tears = tag != 5 ? try readTears(&r, scaled: version >= 7) : []
                 doc.append(.image(image, at: at, tears: tears, time: try r.f64()), undoable: false)
-            case 6, 7, 9, 11:
+            case 6, 7, 9, 11, 13:
+                guard tag < 13 || version >= 9 else { throw FileError.damaged }
                 var mode = LiftMode.move
                 if tag != 6 {
                     guard let m = LiftMode(rawValue: try r.u8()) else { throw FileError.damaged }
                     mode = m
                 }
                 var to = try readPlacement(&r)
-                if tag == 11 { to.style = try readStyle(&r) }
+                if tag >= 11 { to.style = try readStyle(&r) }
+                to.keepsPaintWet = tag == 13
                 let n = Int(try r.u32())
                 guard n >= 3, n <= r.remaining / 8 else { throw FileError.damaged }
                 var outline: [SIMD2<Float>] = []
