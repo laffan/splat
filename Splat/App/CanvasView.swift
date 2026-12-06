@@ -321,14 +321,18 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
 
     private let cancelButton = PieceOverlay.iconButton("xmark", label: "Cancel")
     private let copyButton = PieceOverlay.iconButton("doc.on.doc", label: "Copy")
-    private let tearButton = PieceOverlay.iconButton(nil, label: "Tear", image: PieceOverlay.tornEdgeIcon())
+    private let tearButton = PieceOverlay.iconButton(nil, label: "Tear", image: PieceOverlay.curledTearIcon())
     private let hueButton = PieceOverlay.iconButton("paintpalette", label: "Hue")
     private let tintButton = PieceOverlay.iconButton("drop.halffull", label: "Tint")
-    private let guideButton = PieceOverlay.iconButton("pencil.and.outline", label: "Create Guide")
+    private let guideButton = PieceOverlay.iconButton(nil, label: "Create Guide", image: PieceOverlay.dashedGridIcon())
     private let removeButton = PieceOverlay.iconButton("trash", label: "Remove")
     private let placeButton = PieceOverlay.iconButton("checkmark", label: "Place", filled: true)
     /// The piece is the guide, taken up to be moved (Edit Guide).
     private var editingGuide = false
+    /// Faint lines between Remove and the tools, and between the tools and
+    /// Cancel and Place.
+    private let leftDivider = PieceOverlay.divider()
+    private let rightDivider = PieceOverlay.divider()
 
     /// Over the tray: the sliders of Tear, Hue or Tint, or the repeats'
     /// spacing, one at a time.
@@ -465,24 +469,76 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         return b
     }
 
-    /// Tear's icon: a sheet whose top edge is torn.
-    private static func tornEdgeIcon() -> UIImage {
+    /// Tear's icon: a sheet whose top edge is torn, its torn corner
+    /// curling forward.
+    private static func curledTearIcon() -> UIImage {
         let size = CGSize(width: 22, height: 22)
         let image = UIGraphicsImageRenderer(size: size).image { _ in
-            let p = UIBezierPath()
-            p.move(to: CGPoint(x: 4, y: 19))
-            p.addLine(to: CGPoint(x: 4, y: 8))
-            let xs: [CGFloat] = [6.3, 8.6, 10.9, 13.2, 15.5, 17.8]
-            for (i, x) in xs.enumerated() { p.addLine(to: CGPoint(x: x, y: i % 2 == 0 ? 5 : 8.5)) }
-            p.addLine(to: CGPoint(x: 18, y: 7))
-            p.addLine(to: CGPoint(x: 18, y: 19))
-            p.close()
-            p.lineWidth = 1.7
-            p.lineJoinStyle = .round
             UIColor.black.setStroke()
-            p.stroke()
+            // The sheet: straight sides and bottom, a jagged top that
+            // stops short of the right side, where the corner curls.
+            let sheet = UIBezierPath()
+            sheet.move(to: CGPoint(x: 13.5, y: 6.2))
+            let teeth: [CGPoint] = [CGPoint(x: 11.6, y: 8.4), CGPoint(x: 9.7, y: 5.6), CGPoint(x: 7.8, y: 8.2),
+                                    CGPoint(x: 5.9, y: 5.4), CGPoint(x: 4, y: 7.6)]
+            for t in teeth { sheet.addLine(to: t) }
+            sheet.addLine(to: CGPoint(x: 4, y: 19))
+            sheet.addLine(to: CGPoint(x: 18, y: 19))
+            sheet.addLine(to: CGPoint(x: 18, y: 11))
+            sheet.lineWidth = 1.7
+            sheet.lineJoinStyle = .round
+            sheet.lineCapStyle = .round
+            sheet.stroke()
+            // The curl: the torn corner rolled over towards the viewer.
+            let curl = UIBezierPath()
+            curl.move(to: CGPoint(x: 13.5, y: 6.2))
+            curl.addCurve(to: CGPoint(x: 18, y: 11), controlPoint1: CGPoint(x: 13.2, y: 10.4),
+                          controlPoint2: CGPoint(x: 15.4, y: 11.6))
+            curl.addCurve(to: CGPoint(x: 13.5, y: 6.2), controlPoint1: CGPoint(x: 18.4, y: 8.2),
+                          controlPoint2: CGPoint(x: 16.6, y: 5.4))
+            curl.lineWidth = 1.5
+            curl.lineJoinStyle = .round
+            curl.stroke()
         }
         return image.withRenderingMode(.alwaysTemplate)
+    }
+
+    /// Create Guide's icon: a square grid drawn in dashes.
+    private static func dashedGridIcon() -> UIImage {
+        let size = CGSize(width: 22, height: 22)
+        let image = UIGraphicsImageRenderer(size: size).image { _ in
+            UIColor.black.setStroke()
+            let lo: CGFloat = 3.5, hi: CGFloat = 18.5, step = (hi - lo) / 3
+            let grid = UIBezierPath()
+            for i in 0...3 {
+                let v = lo + step * CGFloat(i)
+                grid.move(to: CGPoint(x: v, y: lo)); grid.addLine(to: CGPoint(x: v, y: hi))
+                grid.move(to: CGPoint(x: lo, y: v)); grid.addLine(to: CGPoint(x: hi, y: v))
+            }
+            grid.lineWidth = 1.4
+            grid.lineCapStyle = .butt
+            // Two dashes to a cell's side, one centred on each crossing.
+            grid.setLineDash([1.8, 0.7], count: 2, phase: 0.9)
+            grid.stroke()
+        }
+        return image.withRenderingMode(.alwaysTemplate)
+    }
+
+    private static func divider() -> UIView {
+        let v = UIView()
+        v.backgroundColor = .separator
+        v.isAccessibilityElement = false
+        v.widthAnchor.constraint(equalToConstant: 1).isActive = true
+        v.heightAnchor.constraint(equalToConstant: 26).isActive = true
+        return v
+    }
+
+    /// A tool button lit (its panel open, or tearing) or not. A plain
+    /// button's background must be clear, not nil: nil fills it with the
+    /// tint colour, hiding a tint-coloured icon.
+    private static func setLit(_ b: UIButton, _ lit: Bool) {
+        b.configuration?.baseForegroundColor = lit ? .white : .tintColor
+        b.configuration?.background.backgroundColor = lit ? .tintColor : .clear
     }
 
     private func buildTray() {
@@ -498,10 +554,16 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         grabber.layer.cornerRadius = 2.5
         grabber.translatesAutoresizingMaskIntoConstraints = false
         handleArea.addSubview(grabber)
-        for v in [cancelButton, copyButton, tearButton, hueButton, tintButton, guideButton, removeButton,
-                  placeButton] {
+        // Remove at the far left and Cancel and Place at the far right,
+        // each set off by a divider.
+        for v in [removeButton, leftDivider, copyButton, tearButton, hueButton, tintButton, guideButton,
+                  rightDivider, cancelButton, placeButton] {
             bar.addArrangedSubview(v)
         }
+        bar.setCustomSpacing(10, after: removeButton)
+        bar.setCustomSpacing(10, after: leftDivider)
+        bar.setCustomSpacing(10, after: guideButton)
+        bar.setCustomSpacing(10, after: rightDivider)
         bar.axis = .horizontal
         bar.spacing = 6
         bar.alignment = .center
@@ -593,8 +655,13 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         scaleSlider.accessibilityLabel = "Tear scale"
         sizeSlider.addAction(UIAction { [weak self] _ in self?.tearSlid() }, for: .valueChanged)
         scaleSlider.addAction(UIAction { [weak self] _ in self?.tearSlid() }, for: .valueChanged)
-        panelPages[.tear] = Self.column([Self.row("Size", sizeSlider, sizeValue),
-                                         Self.row("Scale", scaleSlider, scaleValue)])
+        let tearTitle = UILabel()
+        tearTitle.text = "Tear"
+        tearTitle.font = .preferredFont(forTextStyle: .headline)
+        tearTitle.textAlignment = .center
+        panelPages[.tear] = Self.column([tearTitle,
+                                         Self.side([Self.cell("Size", sizeSlider, sizeValue),
+                                                    Self.cell("Scale", scaleSlider, scaleValue)])])
         showTearValues()
 
         // Hue: half a turn round the wheel either way.
@@ -625,9 +692,8 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         tintSwatch.layer.borderColor = UIColor.separator.cgColor
         tintSwatch.widthAnchor.constraint(equalToConstant: 18).isActive = true
         tintSwatch.heightAnchor.constraint(equalToConstant: 18).isActive = true
-        let swatchRow = Self.row("Colour", tintHueSlider, nil)
-        swatchRow.addArrangedSubview(tintSwatch)
-        panelPages[.tint] = Self.column([swatchRow, Self.row("Strength", tintAmountSlider, tintValue),
+        panelPages[.tint] = Self.column([Self.side([Self.cell("Colour", tintHueSlider, tintSwatch),
+                                                    Self.cell("Strength", tintAmountSlider, tintValue)]),
                                          Self.resetButton("No Tint") { [weak self] in self?.reset(.tint) }])
 
         // Repeats: the gaps between copies, none to twice the piece.
@@ -644,8 +710,9 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
                                                            self?.reset(.spacing)
                                                        }])
         copiesRow.alignment = .center
-        panelPages[.spacing] = Self.column([Self.row("Across", acrossSlider, acrossValue),
-                                            Self.row("Down", downSlider, downValue), copiesRow])
+        panelPages[.spacing] = Self.column([Self.side([Self.cell("Across", acrossSlider, acrossValue),
+                                                       Self.cell("Down", downSlider, downValue)]),
+                                            copiesRow])
 
         // Each slider's change can be undone: the piece is noted as a drag starts.
         for s in [hueSlider, tintHueSlider, tintAmountSlider, acrossSlider, downSlider] {
@@ -663,7 +730,7 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
             ])
         }
         NSLayoutConstraint.activate([
-            panel.widthAnchor.constraint(equalToConstant: 320),
+            panel.widthAnchor.constraint(equalToConstant: 440),
             panel.bottomAnchor.constraint(equalTo: tray.topAnchor, constant: -10),
             panel.centerXAnchor.constraint(equalTo: tray.centerXAnchor),
         ])
@@ -685,6 +752,36 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         row.spacing = 10
         row.alignment = .center
         return row
+    }
+
+    /// One of two or more sliders laid side by side: its name and value
+    /// (or swatch) above it.
+    private static func cell(_ name: String, _ slider: UISlider, _ value: UIView?) -> UIStackView {
+        let label = UILabel()
+        label.text = name
+        label.font = .preferredFont(forTextStyle: .subheadline)
+        var top: [UIView] = [label, UIView()]
+        if let v = value {
+            if let l = v as? UILabel {
+                l.font = .monospacedDigitSystemFont(ofSize: 15, weight: .regular)
+                l.textAlignment = .right
+            }
+            top.append(v)
+        }
+        let heading = UIStackView(arrangedSubviews: top)
+        heading.alignment = .center
+        let c = UIStackView(arrangedSubviews: [heading, slider])
+        c.axis = .vertical
+        c.spacing = 2
+        return c
+    }
+
+    private static func side(_ cells: [UIView]) -> UIStackView {
+        let s = UIStackView(arrangedSubviews: cells)
+        s.axis = .horizontal
+        s.distribution = .fillEqually
+        s.spacing = 18
+        return s
     }
 
     private static func column(_ rows: [UIView]) -> UIStackView {
@@ -739,13 +836,9 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         for (k, page) in panelPages { page.isHidden = k != kind }
         panel.isHidden = kind == nil
         showStyle()
-        let tint = UIColor.tintColor
-        for (b, p) in [(hueButton, Panel.hue), (tintButton, Panel.tint)] {
-            b.configuration?.baseForegroundColor = kind == p ? .white : nil
-            b.configuration?.background.backgroundColor = kind == p ? tint : nil
-        }
-        tearButton.configuration?.baseForegroundColor = tearing ? .white : nil
-        tearButton.configuration?.background.backgroundColor = tearing ? tint : nil
+        Self.setLit(hueButton, kind == .hue)
+        Self.setLit(tintButton, kind == .tint)
+        Self.setLit(tearButton, tearing)
     }
 
     private func tearSlid() {
@@ -834,6 +927,7 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         cancelButton.isHidden = guide
         copyButton.isHidden = !cut || guide
         removeButton.isHidden = !cut && !guide
+        leftDivider.isHidden = removeButton.isHidden
         hueButton.isHidden = guide
         tintButton.isHidden = guide
         copyButton.isEnabled = !copied && !tearing
