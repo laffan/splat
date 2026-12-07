@@ -2507,20 +2507,21 @@ SPL_INLINE PieceCanvas piecePlace(PieceCanvas c, Piece p)
 // A floating piece's colour and repeats (the transform tools)
 // ---------------------------------------------------------------------------
 
-// A grid of copies laid `pitch` piece pixels apart, columns
-// grid.x...grid.z and rows grid.y...grid.w (copy 0, 0 is the piece
-// itself; copy k's pixel q - k * pitch is at the piece's pixel q). The
-// copies may overlap (pitch < size, down to a quarter of it): each is
-// placed in turn, row by row, later ones over earlier ones.
+// A grid of copies, columns grid.x...grid.z and rows grid.y...grid.w,
+// copy (i, j) laid i * stepX + j * stepY piece pixels from the piece
+// (copy 0, 0 is the piece itself; copy k's pixel q - shift(k) is at the
+// piece's pixel q), each perhaps a little off that place (see
+// SplatPieceWarp). The copies may overlap: each is placed in turn, row
+// by row, later ones over earlier ones.
 struct PieceCopies {
     int2 lo;    // first column and row
     int2 hi;    // last (inclusive; below lo: none)
 };
 
 // The copies that may hold piece point q, `margin` piece pixels taken
-// in each way (for sampling between pixels). Just copy 0, 0 when the
-// grid is the piece alone.
-SPL_INLINE PieceCopies pieceCopiesAt(float2 q, float2 size, float2 pitch, int4 grid, float margin)
+// in each way (for sampling between pixels, and for copies' offsets off
+// the grid). Just copy 0, 0 when the grid is the piece alone.
+SPL_INLINE PieceCopies pieceCopiesAt(float2 q, float2 size, float2 stepX, float2 stepY, int4 grid, float margin)
 {
     PieceCopies c;
     if (grid.x >= grid.z && grid.y >= grid.w) {
@@ -2528,12 +2529,40 @@ SPL_INLINE PieceCopies pieceCopiesAt(float2 q, float2 size, float2 pitch, int4 g
         c.hi = i2(0, 0);
         return c;
     }
-    float px = max(pitch.x, 1e-3f), py = max(pitch.y, 1e-3f);
-    c.lo = i2(max(grid.x, int(ceil((q.x - size.x - margin) / px))),
-              max(grid.y, int(ceil((q.y - size.y - margin) / py))));
-    c.hi = i2(min(grid.z, int(floor((q.x + margin) / px))),
-              min(grid.w, int(floor((q.y + margin) / py))));
+    // Copy (i, j) may hold q when i * stepX + j * stepY lies in the box
+    // [q - size - margin, q + margin]: the box's corners taken back to
+    // grid steps give the columns and rows to look at.
+    float det = stepX.x * stepY.y - stepX.y * stepY.x;
+    if (abs(det) < 1e-3f * max(length(stepX) * length(stepY), 1e-6f)) {
+        // The steps (nearly) in a line: every copy.
+        c.lo = grid.xy;
+        c.hi = grid.zw;
+        return c;
+    }
+    float2 lo = q - size - float2(margin), hi = q + float2(margin);
+    float2 ix = f2(stepY.y, -stepY.x) / det;   // (i, j) = (dot(p, ix), dot(p, iy))
+    float2 iy = f2(-stepX.y, stepX.x) / det;
+    float2 a = f2(dot(lo, ix), dot(lo, iy));
+    float2 b = f2(dot(f2(hi.x, lo.y), ix), dot(f2(hi.x, lo.y), iy));
+    float2 d = f2(dot(f2(lo.x, hi.y), ix), dot(f2(lo.x, hi.y), iy));
+    float2 e = f2(dot(hi, ix), dot(hi, iy));
+    float2 mn = min(min(a, b), min(d, e)), mx = max(max(a, b), max(d, e));
+    c.lo = i2(max(grid.x, int(ceil(mn.x - 1e-4f))), max(grid.y, int(ceil(mn.y - 1e-4f))));
+    c.hi = i2(min(grid.z, int(floor(mx.x + 1e-4f))), min(grid.w, int(floor(mx.y + 1e-4f))));
     return c;
+}
+
+// Where copy (kx, ky) lies from the piece (piece pixels): its place on
+// the grid, plus `offset` (its warp, or zero).
+SPL_INLINE float2 pieceCopyShift(int kx, int ky, float2 stepX, float2 stepY, float2 offset)
+{
+    return stepX * float(kx) + stepY * float(ky) + offset;
+}
+
+// Copy (kx, ky)'s offset's index in SplatPieceWarp.
+SPL_INLINE int pieceCopyIndex(int kx, int ky, int4 grid)
+{
+    return (ky - grid.y) * (grid.z - grid.x + 1) + (kx - grid.x);
 }
 
 // An sRGB colour turned round the colour wheel by `turns` (YIQ, so its

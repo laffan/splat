@@ -287,12 +287,16 @@ final class CanvasView: MTKView {
 /// drag a corner to scale it, drag the knob above it to turn it, or pinch
 /// and twist with two fingers. Off each corner, past the scale handle,
 /// stands a repeat handle: drag it out to lay copies of the piece in a
-/// grid that way (back in to take them away), their spacing set in the
-/// panel over the tools. Once placed, the copies are marks like any
-/// others. A two-finger tap undoes the latest change to the piece.
+/// grid that way (back in to take them away). Each copy has a blue dot in
+/// its middle: drag it to reshape the grid. In Skew (the panel over the
+/// tools) the whole grid leans and spreads so that copy goes where it is
+/// dragged; in Distort each dragged copy stays where it is put and the
+/// grid bends smoothly between them, the piece and the corner copies
+/// holding still unless dragged. Once placed, the copies are marks like
+/// any others. A two-finger tap undoes the latest change to the piece.
 ///
-/// The tools sit in a tray at the bottom, as icons: Cancel, Copy, Tear,
-/// Hue, Tint, Guide, Remove and Place. Its handle (tap it, or drag it
+/// The tools sit in a tray at the bottom, as icons: Cancel, Copy, Cut,
+/// Tear, Hue, Tint, Guide, Remove and Place. Its handle (tap it, or drag it
 /// down and up) puts the tray away and brings it back. Hue and Tint open
 /// a panel over the tray with their sliders; Tear puts the frame's
 /// handles away while the Pencil or a finger tears the piece, until it is
@@ -303,6 +307,8 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
     var onPlace: (() -> Void)?
     var onCancel: (() -> Void)?
     var onCopy: (() -> Void)?
+    /// Cut was pressed: the cut marks go to the clipboard and off the page.
+    var onCut: (() -> Void)?
     var onRemove: (() -> Void)?
     /// Tear was pressed (to start or to finish tearing).
     var onTear: (() -> Void)?
@@ -321,6 +327,7 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
 
     private let cancelButton = PieceOverlay.iconButton("xmark", label: "Cancel")
     private let copyButton = PieceOverlay.iconButton("doc.on.doc", label: "Copy")
+    private let cutButton = PieceOverlay.iconButton("scissors", label: "Cut")
     private let tearButton = PieceOverlay.iconButton(nil, label: "Tear", image: PieceOverlay.curledTearIcon())
     private let hueButton = PieceOverlay.iconButton("paintpalette", label: "Hue")
     private let tintButton = PieceOverlay.iconButton("drop.halffull", label: "Tint")
@@ -334,9 +341,9 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
     private let leftDivider = PieceOverlay.divider()
     private let rightDivider = PieceOverlay.divider()
 
-    /// Over the tray: the sliders of Tear, Hue or Tint, or the repeats'
-    /// spacing, one at a time.
-    private enum Panel { case tear, hue, tint, spacing }
+    /// Over the tray: the sliders of Tear, Hue or Tint, or the grid of
+    /// copies' Skew and Distort, one at a time.
+    private enum Panel { case tear, hue, tint, grid }
     private var panelKind: Panel?
     /// Hue or Tint was pressed: its panel shows until pressed again.
     private var chosenPanel: Panel?
@@ -352,11 +359,10 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
     private let tintAmountSlider = UISlider()
     private let tintSwatch = UIView()
     private let tintValue = UILabel()
-    private let acrossSlider = UISlider()
-    private let downSlider = UISlider()
-    private let acrossValue = UILabel()
-    private let downValue = UILabel()
+    /// Skew or Distort, for dragging the copies' dots.
+    private let modeControl = UISegmentedControl(items: ["Skew", "Distort"])
     private let copiesLabel = UILabel()
+    private let straightenButton = PieceOverlay.resetButton("Straighten") {}
 
     /// The tear tool is on: touches tear the piece instead of moving it.
     private(set) var tearing = false
@@ -368,17 +374,27 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
     private let gridLayer = CAShapeLayer()
     private let handleLayer = CAShapeLayer()
     private let repeatLayer = CAShapeLayer()
+    /// Lines between the copies' middles, and the blue dots on them.
+    private let meshLayer = CAShapeLayer()
+    private let dotLayer = CAShapeLayer()
     /// The piece's corners in view points (clockwise from its top left),
-    /// and the grid of copies' outer corners (the same with no copies).
+    /// the grid of copies' outer corners (the same with no copies), and
+    /// the outline round all the copies.
     private var corners: [CGPoint] = []
     private var outer: [CGPoint] = []
+    private var outline: CGPath?
+    private var copies: [Renderer.PieceCopyOnScreen] = []
+    /// The copies' dots (not the piece's own), in view points.
+    private var dots: [(column: Int, row: Int, at: CGPoint)] = []
     private var knob: CGPoint?
     private var repeatHandles: [CGPoint] = []
-    private enum Grab { case move, scale, turn, repeats(corner: Int) }
+    private enum Grab { case move, scale, turn, repeats(corner: Int), copy(column: Int, row: Int) }
     private var grab: Grab?
     private var grabStart = CGPoint.zero
     private var startPose: Renderer.PiecePose?
     private var startGrid: PieceGrid?
+    /// A dragged copy's offset off the grid when the drag began (Distort).
+    private var startOffset = SIMD2<Float>(0, 0)
     private var twoFingerStart: (pose: Renderer.PiecePose, centroid: CGPoint)?
     private let pinch = UIPinchGestureRecognizer()
     private let twist = UIRotationGestureRecognizer()
@@ -389,8 +405,9 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
     private static let repeatDistance: CGFloat = 30
     /// New copies' spacing, as a share of the piece's width and height.
     private static let usualGap = SIMD2<Float>(0.1, 0.1)
-    /// The widest spacing the sliders give, as a share of the piece.
-    private static let widestGap: Float = 2
+    /// A copy's dot: its radius, and how near a touch takes it (view points).
+    private static let dotRadius: CGFloat = 6
+    private static let dotReach: CGFloat = 20
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -415,7 +432,19 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         repeatLayer.fillColor = UIColor.white.cgColor
         repeatLayer.strokeColor = UIColor.tintColor.cgColor
         repeatLayer.lineWidth = 1.5
-        for l in [frameShade, frameLayer, gridLayer, handleLayer, repeatLayer] { layer.addSublayer(l) }
+        meshLayer.strokeColor = UIColor.systemBlue.withAlphaComponent(0.55).cgColor
+        meshLayer.fillColor = nil
+        meshLayer.lineWidth = 1
+        dotLayer.fillColor = UIColor.systemBlue.cgColor
+        dotLayer.strokeColor = UIColor.white.cgColor
+        dotLayer.lineWidth = 1.5
+        dotLayer.shadowColor = UIColor.black.cgColor
+        dotLayer.shadowOpacity = 0.35
+        dotLayer.shadowRadius = 1.5
+        dotLayer.shadowOffset = .zero
+        for l in [frameShade, frameLayer, gridLayer, meshLayer, handleLayer, repeatLayer, dotLayer] {
+            layer.addSublayer(l)
+        }
 
         let drag = UIPanGestureRecognizer(target: self, action: #selector(dragged(_:)))
         drag.maximumNumberOfTouches = 1
@@ -439,6 +468,7 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         guideButton.addAction(UIAction { [weak self] _ in self?.onGuide?() }, for: .touchUpInside)
         placeButton.addAction(UIAction { [weak self] _ in self?.onPlace?() }, for: .touchUpInside)
         copyButton.addAction(UIAction { [weak self] _ in self?.onCopy?() }, for: .touchUpInside)
+        cutButton.addAction(UIAction { [weak self] _ in self?.onCut?() }, for: .touchUpInside)
         removeButton.addAction(UIAction { [weak self] _ in self?.onRemove?() }, for: .touchUpInside)
         tearButton.addAction(UIAction { [weak self] _ in self?.onTear?() }, for: .touchUpInside)
         hueButton.addAction(UIAction { [weak self] _ in self?.choosePanel(.hue) }, for: .touchUpInside)
@@ -567,7 +597,7 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         handleArea.addSubview(grabber)
         // Remove at the far left and Cancel and Place at the far right,
         // each set off by a divider.
-        for v in [removeButton, leftDivider, copyButton, tearButton, hueButton, tintButton, guideButton,
+        for v in [removeButton, leftDivider, copyButton, cutButton, tearButton, hueButton, tintButton, guideButton,
                   rightDivider, cancelButton, placeButton] {
             bar.addArrangedSubview(v)
         }
@@ -707,28 +737,24 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
                                                     Self.cell("Strength", tintAmountSlider, tintValue)]),
                                          Self.resetButton("No Tint") { [weak self] in self?.reset(.tint) }])
 
-        // Repeats: the spacing between copies in canvas pixels, none in the
-        // middle; left overlaps them (to a quarter of the piece apart),
-        // right spreads them (to twice the piece apart).
-        for (s, name) in [(acrossSlider, "Spacing across"), (downSlider, "Spacing down")] {
-            s.minimumValue = -1
-            s.maximumValue = 1
-            s.accessibilityLabel = name
-            s.addAction(UIAction { [weak self] _ in self?.styleSlid() }, for: .valueChanged)
-        }
+        // The grid of copies: Skew or Distort for dragging their dots, how
+        // many there are, Straighten (the grid square again) and No Copies.
+        modeControl.selectedSegmentIndex = 0
+        modeControl.accessibilityLabel = "Reshape copies"
+        modeControl.addAction(UIAction { [weak self] _ in self?.modeChosen() }, for: .valueChanged)
+        straightenButton.addAction(UIAction { [weak self] _ in self?.straighten() }, for: .touchUpInside)
         copiesLabel.font = .preferredFont(forTextStyle: .footnote)
         copiesLabel.textColor = .secondaryLabel
-        let copiesRow = UIStackView(arrangedSubviews: [copiesLabel, UIView(),
+        let copiesRow = UIStackView(arrangedSubviews: [modeControl, copiesLabel, UIView(), straightenButton,
                                                        Self.resetButton("No Copies") { [weak self] in
-                                                           self?.reset(.spacing)
+                                                           self?.reset(.grid)
                                                        }])
         copiesRow.alignment = .center
-        panelPages[.spacing] = Self.column([Self.side([Self.cell("Across", acrossSlider, acrossValue),
-                                                       Self.cell("Down", downSlider, downValue)]),
-                                            copiesRow])
+        copiesRow.spacing = 10
+        panelPages[.grid] = Self.column([copiesRow])
 
         // Each slider's change can be undone: the piece is noted as a drag starts.
-        for s in [hueSlider, tintHueSlider, tintAmountSlider, acrossSlider, downSlider] {
+        for s in [hueSlider, tintHueSlider, tintAmountSlider] {
             s.addAction(UIAction { [weak self] _ in self?.renderer?.notePieceEdit() }, for: .touchDown)
         }
         for page in panelPages.values {
@@ -743,7 +769,7 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
             ])
         }
         NSLayoutConstraint.activate([
-            panel.widthAnchor.constraint(equalToConstant: 440),
+            panel.widthAnchor.constraint(equalToConstant: 470),
             panel.bottomAnchor.constraint(equalTo: tray.topAnchor, constant: -10),
             panel.centerXAnchor.constraint(equalTo: tray.centerXAnchor),
         ])
@@ -833,7 +859,7 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
     }
 
     /// The panel that shows: the tear's while tearing, else Hue's or
-    /// Tint's when chosen, else the spacing while there are copies.
+    /// Tint's when chosen, else Skew and Distort while there are copies.
     private func showPanel() {
         var kind: Panel?
         if tearing {
@@ -843,7 +869,7 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         } else if let c = chosenPanel {
             kind = c
         } else if renderer?.pieceStyle?.grid != nil {
-            kind = .spacing
+            kind = .grid
         }
         panelKind = kind
         for (k, page) in panelPages { page.isHidden = k != kind }
@@ -865,7 +891,7 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         scaleValue.text = String(format: "%.2g×", Double(exp2(scaleSlider.value)))
     }
 
-    /// The sliders of the panel showing set the piece's colour or spacing.
+    /// The sliders of the panel showing set the piece's colour.
     private func styleSlid() {
         guard let r = renderer, var style = r.pieceStyle else { return }
         switch panelKind {
@@ -877,10 +903,6 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         case .tint:
             let c = PaperPresets.hueColor(CGFloat(tintHueSlider.value))
             style.tint = SIMD4<Float>(Float(c[0]), Float(c[1]), Float(c[2]), tintAmountSlider.value)
-        case .spacing:
-            guard let size = r.pieceSizeOnCanvas else { return }
-            style.grid?.gap = SIMD2<Float>(Self.gap(slider: acrossSlider.value, size: size.x),
-                                           Self.gap(slider: downSlider.value, size: size.y))
         default:
             return
         }
@@ -896,7 +918,7 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         switch kind {
         case .hue: style.hue = 0
         case .tint: style.tint = PieceStyle().tint
-        case .spacing: style.grid = nil
+        case .grid: style.grid = nil
         case .tear: return
         }
         r.setPieceStyle(style)
@@ -904,25 +926,36 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         refresh()
     }
 
-    /// A spacing slider's value (-1 to 1, none at 0) as a gap: a whole
-    /// number of canvas pixels, as a share of the piece's `size` (canvas
-    /// pixels) that way. Snaps to none near the middle.
-    private static func gap(slider t: Float, size: Float) -> Float {
-        guard size >= 1, abs(t) >= 0.02 else { return 0 }
-        let most = (PieceGrid.minGap * size).rounded(.up)
-        let px = max(((t < 0 ? -PieceGrid.minGap : widestGap) * t * size).rounded(), most)
-        return px / size
+    /// Skew or Distort chosen. Skew leans the whole grid through the first
+    /// copy dragged in Distort (the others go back on the grid); Distort
+    /// starts from the grid as it leans.
+    private func modeChosen() {
+        guard let r = renderer, var style = r.pieceStyle, var g = style.grid else { return }
+        let mode: PieceGrid.Mode = modeControl.selectedSegmentIndex == 1 ? .distort : .skew
+        guard mode != g.mode else { return }
+        r.notePieceEdit()
+        if mode == .skew {
+            g = g.skewedFromFirstPin(size: SIMD2<Float>(1, 1))
+        } else {
+            g.mode = .distort
+        }
+        style.grid = g
+        r.setPieceStyle(style)
+        showPanel()
+        refresh()
     }
 
-    /// Where a spacing slider stands for `gap`.
-    private static func slider(gap: Float) -> Float {
-        gap < 0 ? max(gap / -PieceGrid.minGap, -1) : min(gap / widestGap, 1)
-    }
-
-    /// A spacing in canvas pixels, as the label shows it.
-    private static func pixels(_ v: Float) -> String {
-        let n = Int(v.rounded())
-        return n < 0 ? "−\(-n) px" : "\(n) px"
+    /// Straighten: the copies back on a square grid, as first laid.
+    private func straighten() {
+        guard let r = renderer, var style = r.pieceStyle, var g = style.grid, g.isShaped else { return }
+        r.notePieceEdit()
+        g.skewX = .zero
+        g.skewY = .zero
+        g.pins = []
+        style.grid = g
+        r.setPieceStyle(style)
+        showPanel()
+        refresh()
     }
 
     /// The sliders and labels as the piece's colour and repeats stand.
@@ -938,12 +971,10 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         } else {
             tintSwatch.backgroundColor = .clear
         }
-        if let g = style.grid, let size = renderer?.pieceSizeOnCanvas {
-            acrossSlider.value = Self.slider(gap: g.gap.x)
-            downSlider.value = Self.slider(gap: g.gap.y)
-            acrossValue.text = Self.pixels(g.gap.x * size.x)
-            downValue.text = Self.pixels(g.gap.y * size.y)
+        if let g = style.grid {
+            modeControl.selectedSegmentIndex = g.mode == .distort ? 1 : 0
             copiesLabel.text = "\(g.columns.count) × \(g.rows.count)"
+            straightenButton.isEnabled = g.isShaped
         }
         hueButton.accessibilityValue = style.hue == 0 ? nil : hueValue.text
         tintButton.accessibilityValue = style.tint.w == 0 ? nil : tintValue.text
@@ -962,6 +993,8 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         editingGuide = guide
         cancelButton.isHidden = guide
         copyButton.isHidden = !cut || guide
+        cutButton.isHidden = !cut || guide
+        cutButton.isEnabled = !tearing
         removeButton.isHidden = !cut && !guide
         leftDivider.isHidden = removeButton.isHidden
         hueButton.isHidden = guide
@@ -1066,23 +1099,22 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
     /// Redraws the frame where the piece now sits.
     func refresh() {
         corners = renderer?.pieceCorners(scale: viewScale) ?? []
-        // The spacing in pixels follows the piece as it is scaled.
-        if panelKind == .spacing { showStyle() }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
         guard corners.count == 4 else {
             knob = nil
             outer = []
+            outline = nil
+            copies = []
+            dots = []
             repeatHandles = []
-            frameLayer.path = nil
-            frameShade.path = nil
-            gridLayer.path = nil
-            handleLayer.path = nil
-            repeatLayer.path = nil
+            for l in [frameLayer, frameShade, gridLayer, handleLayer, repeatLayer, meshLayer, dotLayer] { l.path = nil }
             return
         }
+        copies = renderer?.pieceCopies(scale: viewScale) ?? []
         outer = gridCorners()
+        outline = copiesOutline()
         // The knob stands off the middle of the top edge, away from the centre.
         let mid = CGPoint(x: (corners[0].x + corners[1].x) / 2, y: (corners[0].y + corners[1].y) / 2)
         let c = center(of: corners)
@@ -1091,33 +1123,29 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         n = len > 0.01 ? CGPoint(x: n.x / len, y: n.y / len) : CGPoint(x: 0, y: -1)
         let k = CGPoint(x: mid.x + n.x * Self.knobDistance, y: mid.y + n.y * Self.knobDistance)
         knob = k
-        let outline = CGMutablePath()
-        outline.addLines(between: corners)
-        outline.closeSubpath()
-        outline.move(to: mid)
-        outline.addLine(to: k)
-        frameLayer.path = outline
-        frameShade.path = outline
+        let frame = CGMutablePath()
+        frame.addLines(between: corners)
+        frame.closeSubpath()
+        frame.move(to: mid)
+        frame.addLine(to: k)
+        frameLayer.path = frame
+        frameShade.path = frame
         // The copies' outer edge, dashed.
-        if outer != corners {
-            let g = CGMutablePath()
-            g.addLines(between: outer)
-            g.closeSubpath()
-            gridLayer.path = g
-        } else {
-            gridLayer.path = nil
-        }
+        gridLayer.path = copies.count > 1 ? outline : nil
         // While tearing, the frame alone, dashed, and no handles.
         if tearing {
-            let frame = CGMutablePath()
-            frame.addLines(between: corners)
-            frame.closeSubpath()
-            frameLayer.path = frame
-            frameShade.path = frame
+            let torn = CGMutablePath()
+            torn.addLines(between: corners)
+            torn.closeSubpath()
+            frameLayer.path = torn
+            frameShade.path = torn
             frameLayer.lineDashPattern = [6, 4]
             handleLayer.path = nil
             repeatLayer.path = nil
+            meshLayer.path = nil
+            dotLayer.path = nil
             repeatHandles = []
+            dots = []
             return
         }
         frameLayer.lineDashPattern = nil
@@ -1126,10 +1154,13 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         handles.addEllipse(in: CGRect(x: k.x - 7, y: k.y - 7, width: 14, height: 14))
         handleLayer.path = handles
         // The repeat handles: off the copies' outer corners, away from the
-        // middle (the guide being moved has none).
+        // middle (the guide being moved has none, nor copies).
         guard !editingGuide else {
             repeatHandles = []
             repeatLayer.path = nil
+            meshLayer.path = nil
+            dotLayer.path = nil
+            dots = []
             return
         }
         let oc = center(of: outer)
@@ -1150,6 +1181,48 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
             r.addLine(to: CGPoint(x: box.maxX - 3, y: box.midY))
         }
         repeatLayer.path = r
+        drawDots()
+    }
+
+    /// The copies' blue dots, and thin lines joining each to its
+    /// neighbours across and down (the grid as it is shaped). The piece's
+    /// own middle has none: dragging inside it moves everything.
+    private func drawDots() {
+        guard copies.count > 1, let g = renderer?.pieceStyle?.grid else {
+            dots = []
+            meshLayer.path = nil
+            dotLayer.path = nil
+            return
+        }
+        var at: [Int: CGPoint] = [:]
+        let cols = g.columns.count
+        func key(_ i: Int, _ j: Int) -> Int { (j - g.rows.lowerBound) * cols + (i - g.columns.lowerBound) }
+        for k in copies { at[key(k.column, k.row)] = k.centre }
+        let mesh = CGMutablePath()
+        for k in copies {
+            if g.columns.contains(k.column + 1), let e = at[key(k.column + 1, k.row)] {
+                mesh.move(to: k.centre)
+                mesh.addLine(to: e)
+            }
+            if g.rows.contains(k.row + 1), let e = at[key(k.column, k.row + 1)] {
+                mesh.move(to: k.centre)
+                mesh.addLine(to: e)
+            }
+        }
+        meshLayer.path = mesh
+        dots = copies.filter { $0.column != 0 || $0.row != 0 }.map { ($0.column, $0.row, $0.centre) }
+        // A dragged copy (Distort) shows a ring round its dot.
+        let pinned = Set(g.livePins.map { key($0.column, $0.row) })
+        let d = CGMutablePath()
+        let r = Self.dotRadius
+        for dot in dots {
+            d.addEllipse(in: CGRect(x: dot.at.x - r, y: dot.at.y - r, width: 2 * r, height: 2 * r))
+            if pinned.contains(key(dot.column, dot.row)) {
+                d.addEllipse(in: CGRect(x: dot.at.x - r - 3, y: dot.at.y - r - 3, width: 2 * r + 6, height: 2 * r + 6))
+            }
+        }
+        dotLayer.fillRule = .evenOdd
+        dotLayer.path = d
     }
 
     /// The piece's axes on screen: a step across and down its width and height.
@@ -1159,32 +1232,55 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
                 CGPoint(x: corners[3].x - corners[0].x, y: corners[3].y - corners[0].y))
     }
 
-    /// The grid of copies' outer corners on screen (the piece's own with no copies).
+    private func copy(_ i: Int, _ j: Int) -> Renderer.PieceCopyOnScreen? {
+        copies.first { $0.column == i && $0.row == j }
+    }
+
+    /// The grid of copies' outer corners on screen: the corner copies'
+    /// own outer corners (the piece's corners with no copies).
     private func gridCorners() -> [CGPoint] {
-        guard let g = renderer?.pieceStyle?.grid, let a = axes else { return corners }
-        let px = CGPoint(x: a.x.x * CGFloat(1 + g.gap.x), y: a.x.y * CGFloat(1 + g.gap.x))
-        let py = CGPoint(x: a.y.x * CGFloat(1 + g.gap.y), y: a.y.y * CGFloat(1 + g.gap.y))
-        func shifted(_ p: CGPoint, _ i: Int, _ j: Int) -> CGPoint {
-            CGPoint(x: p.x + px.x * CGFloat(i) + py.x * CGFloat(j), y: p.y + px.y * CGFloat(i) + py.y * CGFloat(j))
+        guard copies.count > 1, let g = renderer?.pieceStyle?.grid,
+              let tl = copy(g.columns.lowerBound, g.rows.lowerBound), let tr = copy(g.columns.upperBound, g.rows.lowerBound),
+              let br = copy(g.columns.upperBound, g.rows.upperBound), let bl = copy(g.columns.lowerBound, g.rows.upperBound)
+        else { return corners }
+        return [tl.corners[0], tr.corners[1], br.corners[2], bl.corners[3]]
+    }
+
+    /// The outline round the copies: along the outer edges of the copies
+    /// on the grid's edge, clockwise from the top left.
+    private func copiesOutline() -> CGPath? {
+        let path = CGMutablePath()
+        guard copies.count > 1, let g = renderer?.pieceStyle?.grid else {
+            guard corners.count == 4 else { return nil }
+            path.addLines(between: corners)
+            path.closeSubpath()
+            return path
         }
-        return [shifted(corners[0], g.columns.lowerBound, g.rows.lowerBound),
-                shifted(corners[1], g.columns.upperBound, g.rows.lowerBound),
-                shifted(corners[2], g.columns.upperBound, g.rows.upperBound),
-                shifted(corners[3], g.columns.lowerBound, g.rows.upperBound)]
+        var pts: [CGPoint] = []
+        for i in g.columns { if let k = copy(i, g.rows.lowerBound) { pts += [k.corners[0], k.corners[1]] } }
+        for j in g.rows { if let k = copy(g.columns.upperBound, j) { pts += [k.corners[1], k.corners[2]] } }
+        for i in g.columns.reversed() { if let k = copy(i, g.rows.upperBound) { pts += [k.corners[2], k.corners[3]] } }
+        for j in g.rows.reversed() { if let k = copy(g.columns.lowerBound, j) { pts += [k.corners[3], k.corners[0]] } }
+        guard pts.count >= 3 else { return nil }
+        path.addLines(between: pts)
+        path.closeSubpath()
+        return path
     }
 
     private func center(of pts: [CGPoint]) -> CGPoint {
         CGPoint(x: pts.map(\.x).reduce(0, +) / CGFloat(pts.count), y: pts.map(\.y).reduce(0, +) / CGFloat(pts.count))
     }
 
-    /// Inside the piece, or inside its grid of copies.
+    /// Inside the piece, one of its copies, or the outline round them.
     private func isInside(_ p: CGPoint) -> Bool {
-        let shape = outer.count == 4 ? outer : corners
-        guard shape.count == 4 else { return false }
-        let path = CGMutablePath()
-        path.addLines(between: shape)
-        path.closeSubpath()
-        return path.contains(p)
+        if outline?.contains(p) == true { return true }
+        for k in copies where k.corners.count == 4 {
+            let path = CGMutablePath()
+            path.addLines(between: k.corners)
+            path.closeSubpath()
+            if path.contains(p) { return true }
+        }
+        return false
     }
 
     private func grabKind(at p: CGPoint) -> Grab? {
@@ -1195,6 +1291,10 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
                 hypot(p.x - repeatHandles[b].x, p.y - repeatHandles[b].y)
         }), hypot(p.x - repeatHandles[i].x, p.y - repeatHandles[i].y) <= 24 {
             return .repeats(corner: i)
+        }
+        if let d = dots.min(by: { hypot(p.x - $0.at.x, p.y - $0.at.y) < hypot(p.x - $1.at.x, p.y - $1.at.y) }),
+           hypot(p.x - d.at.x, p.y - d.at.y) <= Self.dotReach {
+            return .copy(column: d.column, row: d.row)
         }
         return isInside(p) ? .move : nil
     }
@@ -1214,6 +1314,7 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
             grab = grabKind(at: grabStart)
             startPose = r.piecePose
             startGrid = r.pieceStyle?.grid
+            if case .copy(let i, let j)? = grab { startOffset = r.pieceCopyOffset(column: i, row: j) }
             if grab != nil { r.notePieceEdit() }
         case .changed:
             guard let kind = grab, let start = startPose else { return }
@@ -1231,6 +1332,9 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
             case .repeats(let corner):
                 dragRepeats(corner: corner, by: CGPoint(x: p.x - grabStart.x, y: p.y - grabStart.y))
                 return
+            case .copy(let i, let j):
+                dragCopy(column: i, row: j, by: CGPoint(x: p.x - grabStart.x, y: p.y - grabStart.y))
+                return
             }
             r.setPiecePose(pose)
             refresh()
@@ -1241,17 +1345,47 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         }
     }
 
+    /// A copy's dot dragged by `d` (view points). Skew: the whole grid
+    /// leans and spreads so that copy follows the touch, the piece staying
+    /// put. Distort: the copy follows the touch and stays where it is
+    /// left, and the grid bends smoothly between it, the other dragged
+    /// copies, the piece and the corner copies.
+    private func dragCopy(column i: Int, row j: Int, by d: CGPoint) {
+        guard let r = renderer, var style = r.pieceStyle, var g = startGrid,
+              let share = r.pieceShare(fromViewMove: d, at: grabStart, scale: viewScale) else { return }
+        switch g.mode {
+        case .skew:
+            g.lean(column: i, row: j, by: share)
+        case .distort:
+            let offset = startOffset + share
+            if let k = g.pins.firstIndex(where: { $0.column == i && $0.row == j }) {
+                g.pins[k].offset = offset
+            } else {
+                g.pins.append(PieceGrid.Pin(column: i, row: j, offset: offset))
+            }
+        }
+        style.grid = g
+        r.setPieceStyle(style)
+        refresh()
+    }
+
     /// A repeat handle dragged by `d` (view points): copies are added
-    /// (or taken away) that way, one for each step of the piece and its
-    /// spacing the handle has gone, across and down.
+    /// (or taken away) that way, one for each step of the grid the handle
+    /// has gone, across and down (along the grid as it leans).
     private func dragRepeats(corner: Int, by d: CGPoint) {
         guard let r = renderer, var style = r.pieceStyle, let a = axes else { return }
-        let w = hypot(a.x.x, a.x.y), h = hypot(a.y.x, a.y.y)
-        guard w > 0.5, h > 0.5 else { return }
         let start = startGrid ?? PieceGrid(columns: 0...0, rows: 0...0, gap: Self.usualGap)
-        // Along the piece's own axes, in steps of a copy and its gap.
-        let along = (d.x * a.x.x + d.y * a.x.y) / w / (w * CGFloat(1 + start.gap.x))
-        let down = (d.x * a.y.x + d.y * a.y.y) / h / (h * CGFloat(1 + start.gap.y))
+        // The grid's steps on screen: across (one column) and down (one row).
+        let st = start.steps(size: SIMD2<Float>(1, 1))
+        let across = CGPoint(x: a.x.x * CGFloat(st.x.x) + a.y.x * CGFloat(st.x.y),
+                             y: a.x.y * CGFloat(st.x.x) + a.y.y * CGFloat(st.x.y))
+        let downStep = CGPoint(x: a.x.x * CGFloat(st.y.x) + a.y.x * CGFloat(st.y.y),
+                               y: a.x.y * CGFloat(st.y.x) + a.y.y * CGFloat(st.y.y))
+        let det = across.x * downStep.y - across.y * downStep.x
+        guard abs(det) > 1 else { return }
+        // The move in steps across and down.
+        let along = (d.x * downStep.y - d.y * downStep.x) / det
+        let down = (across.x * d.y - across.y * d.x) / det
         // Top left, top right, bottom right, bottom left: which way each grows.
         let right = corner == 1 || corner == 2, below = corner == 2 || corner == 3
         var grid = start
@@ -1267,6 +1401,8 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
             grid.rows = min(start.rows.lowerBound + ny, 0)...start.rows.upperBound
         }
         guard grid.count <= PieceGrid.maxCopies else { return }
+        // Copies taken away take their pins with them.
+        grid.pins = grid.pins.filter { grid.columns.contains($0.column) && grid.rows.contains($0.row) }
         let next: PieceGrid? = grid.count > 1 ? grid : nil
         guard next != style.grid else { return }
         style.grid = next

@@ -1005,6 +1005,36 @@ final class Renderer: NSObject, MTKViewDelegate {
         /// Its colour change and repeats (the transform tools): shown while
         /// it floats and applied where it is placed.
         var style = PieceStyle()
+        /// The grid its copies' offsets were last worked out for, and them.
+        private var warpGrid: PieceGrid?
+        private var warpOffsets: [SIMD2<Float>]?
+
+        /// Each copy's offset off its grid (piece pixels, row by row), nil
+        /// when none is off it. Worked out again only when the grid changes.
+        func copyWarp() -> [SIMD2<Float>]? {
+            guard let g = style.grid, g.count > 1 else { return nil }
+            if warpGrid != g {
+                warpGrid = g
+                warpOffsets = g.warpOffsets(size: size)
+            }
+            return warpOffsets
+        }
+
+        /// Where each copy lies (piece pixels from the piece, on its axes),
+        /// row by row; just the piece when it has no copies.
+        func copyPositions() -> [(column: Int, row: Int, at: SIMD2<Float>)] {
+            guard let g = style.grid, g.count > 1 else { return [(0, 0, .zero)] }
+            let warp = copyWarp()
+            var out: [(column: Int, row: Int, at: SIMD2<Float>)] = []
+            var k = 0
+            for j in g.rows {
+                for i in g.columns {
+                    out.append((i, j, g.latticePosition(column: i, row: j, size: size) + (warp?[k] ?? .zero)))
+                    k += 1
+                }
+            }
+            return out
+        }
         /// What Undo goes back to while it floats, oldest first.
         var history: [PieceState] = []
 
@@ -1304,6 +1334,14 @@ final class Renderer: NSObject, MTKViewDelegate {
             if !g.gap.x.isFinite || !g.gap.y.isFinite { g.gap = SIMD2<Float>(0.1, 0.1) }
             g.columns = min(g.columns.lowerBound, 0)...max(g.columns.upperBound, 0)
             g.rows = min(g.rows.lowerBound, 0)...max(g.rows.upperBound, 0)
+            // The grid's lean and pins stay within a few pieces.
+            let reach = SIMD2<Float>(repeating: 20)
+            func kept(_ v: SIMD2<Float>) -> SIMD2<Float> {
+                v.x.isFinite && v.y.isFinite ? v.clamped(lowerBound: -reach, upperBound: reach) : .zero
+            }
+            g.skewX = kept(g.skewX)
+            g.skewY = kept(g.skewY)
+            g.pins = g.pins.map { PieceGrid.Pin(column: $0.column, row: $0.row, offset: kept($0.offset)) }
             s.grid = g.count > 1 && g.count <= PieceGrid.maxCopies ? g : (g.count > 1 ? p.style.grid : nil)
         }
         p.style = s
@@ -1361,6 +1399,56 @@ final class Renderer: NSObject, MTKViewDelegate {
         return Renderer.corners(of: p).map { viewPoint(fromCanvasPoint: $0, scale: scale) }
     }
 
+    /// One of the floating piece's copies on screen (the piece is copy 0, 0).
+    struct PieceCopyOnScreen {
+        let column: Int
+        let row: Int
+        /// Its middle and its corners (clockwise from its top left), in
+        /// view points.
+        let centre: CGPoint
+        let corners: [CGPoint]
+    }
+
+    /// The floating piece and each of its copies on screen, row by row.
+    func pieceCopies(scale: CGFloat) -> [PieceCopyOnScreen] {
+        guard let p = piece, p.ready else { return [] }
+        let pose = p.pose
+        let c = cos(pose.rotation) * pose.scale, s = sin(pose.rotation) * pose.scale
+        func onCanvas(_ q: SIMD2<Float>) -> CGPoint {
+            viewPoint(fromCanvasPoint: pose.center + SIMD2(c * q.x - s * q.y, s * q.x + c * q.y), scale: scale)
+        }
+        let h = p.size * 0.5
+        return p.copyPositions().map { k in
+            let q = k.at
+            return PieceCopyOnScreen(column: k.column, row: k.row, centre: onCanvas(q),
+                                     corners: [onCanvas(q + SIMD2(-h.x, -h.y)), onCanvas(q + SIMD2(h.x, -h.y)),
+                                               onCanvas(q + SIMD2(h.x, h.y)), onCanvas(q + SIMD2(-h.x, h.y))])
+        }
+    }
+
+    /// Copy (column, row)'s offset off the floating piece's grid, as a
+    /// share of the piece's width and height (zero when none).
+    func pieceCopyOffset(column: Int, row: Int) -> SIMD2<Float> {
+        guard let p = piece, let g = p.style.grid, g.columns.contains(column), g.rows.contains(row),
+              let w = p.copyWarp() else { return .zero }
+        let k = (row - g.rows.lowerBound) * g.columns.count + (column - g.columns.lowerBound)
+        guard k < w.count else { return .zero }
+        return w[k] / pointwiseMax(p.size, SIMD2<Float>(repeating: 1))
+    }
+
+    /// A move on screen (view points) as a move on the floating piece's
+    /// axes, as a share of its width and height.
+    func pieceShare(fromViewMove d: CGPoint, at p: CGPoint, scale: CGFloat) -> SIMD2<Float>? {
+        guard let pc = piece, pc.ready else { return nil }
+        let v = canvasPoint(fromViewPoint: CGPoint(x: p.x + d.x, y: p.y + d.y), scale: scale)
+            - canvasPoint(fromViewPoint: p, scale: scale)
+        let pose = pc.pose
+        let k = 1 / max(pose.scale, 1e-4)
+        let c = cos(pose.rotation), s = sin(pose.rotation)
+        let local = SIMD2<Float>(c * v.x + s * v.y, -s * v.x + c * v.y) * k
+        return local / pointwiseMax(pc.size, SIMD2<Float>(repeating: 1))
+    }
+
     /// Places the floating piece where it sits, as one step Undo takes back.
     /// Cut marks that have not moved go back as they were (a copy on top
     /// of its original is dropped too).
@@ -1396,6 +1484,25 @@ final class Renderer: NSObject, MTKViewDelegate {
         guard let p = piece, p.ready, !p.isImage, !p.copied else { return }
         p.copied = true
         edits.append(.place(p, at: p.start, torn: false))
+        needsPresent = true
+    }
+
+    /// Cut: a picture of the floating cut marks as they look now (torn and
+    /// recoloured, without their copies) for the clipboard, then the marks
+    /// come off the page as Remove takes them (after Copy, the copy goes
+    /// and the original stays). `completion` (main queue) gets the
+    /// picture; nil when it could not be made, and nothing is removed.
+    func cutPiece(completion: @escaping (CGImage?) -> Void) {
+        guard let p = piece, p.ready, !p.isImage, !p.isGuide else { completion(nil); return }
+        tearEnded()
+        edits.append(.pieceRaster(p, completion: { [weak self, weak p] picture in
+            guard let self = self, let p = p, self.piece === p, let picture = picture else {
+                completion(nil)
+                return
+            }
+            self.removePiece()
+            completion(picture)
+        }))
         needsPresent = true
     }
 
@@ -1594,11 +1701,13 @@ final class Renderer: NSObject, MTKViewDelegate {
         let c = cos(pose.rotation) * pose.scale, s = sin(pose.rotation) * pose.scale
         let h = p.size * 0.5
         var lo = -h, hi = h
-        if let g = grid {
-            // The copies' outer corners.
-            let pitch = p.size * (SIMD2<Float>(1, 1) + g.gap)
-            lo += pitch * SIMD2<Float>(Float(g.columns.lowerBound), Float(g.rows.lowerBound))
-            hi += pitch * SIMD2<Float>(Float(g.columns.upperBound), Float(g.rows.upperBound))
+        if let g = grid, g.count > 1 {
+            // The box round every copy, on the piece's axes.
+            let at = g == p.style.grid ? p.copyPositions().map { $0.at } : g.copyPositions(size: p.size)
+            for q in at {
+                lo = pointwiseMin(lo, q - h)
+                hi = pointwiseMax(hi, q + h)
+            }
         }
         return [SIMD2(lo.x, lo.y), SIMD2(hi.x, lo.y), SIMD2(hi.x, hi.y), SIMD2(lo.x, hi.y)].map { q in
             pose.center + SIMD2(c * q.x - s * q.y, s * q.x + c * q.y)
@@ -1634,12 +1743,28 @@ final class Renderer: NSObject, MTKViewDelegate {
             P.hue = p.style.hue
             P.tint = p.style.tint
             if let g = p.style.grid, g.count > 1 {
-                P.pitch = p.size * (SIMD2<Float>(1, 1) + g.gap)
+                let steps = g.steps(size: p.size)
+                P.stepX = steps.x
+                P.stepY = steps.y
                 P.grid = SIMD4<Int32>(Int32(g.columns.lowerBound), Int32(g.rows.lowerBound),
                                       Int32(g.columns.upperBound), Int32(g.rows.upperBound))
+                if let w = p.copyWarp() {
+                    let far = w.map { simd_length($0) }.max() ?? 0
+                    P.warp = far.isFinite && far > 1e-3 ? far : 0
+                }
             }
         }
         return P
+    }
+
+    /// Each copy's offset off its grid, as SplatPieceWarp holds them (all
+    /// zero unless the piece is placed or shown styled with a warped grid).
+    private func pieceWarp(_ p: Piece?, styled: Bool) -> [SIMD2<Float>] {
+        var out = [SIMD2<Float>](repeating: .zero, count: Int(SPLAT_PIECE_COPIES_MAX))
+        if styled, let w = p?.copyWarp() {
+            for (k, v) in w.prefix(out.count).enumerated() { out[k] = v }
+        }
+        return out
     }
 
     /// A texture filled from bytes on the CPU (read by kernels only, unless
@@ -2712,11 +2837,17 @@ final class Renderer: NSObject, MTKViewDelegate {
                     du.pieceSize = P.size
                     du.pieceTint = P.tint
                     du.pieceHue = P.hue
-                    du.piecePitch = P.pitch
+                    du.pieceStepX = P.stepX
+                    du.pieceStepY = P.stepY
+                    du.pieceWarp = P.warp
                     du.pieceGrid = P.grid
                 }
                 re.setRenderPipelineState(pipe)
                 re.setFragmentBytes(&du, length: MemoryLayout<SplatDisplayUniforms>.stride, index: 0)
+                let warp = pieceWarp(floating?.0, styled: true)
+                warp.withUnsafeBytes { b in
+                    re.setFragmentBytes(b.baseAddress!, length: MemoryLayout<SplatPieceWarp>.size, index: 1)
+                }
                 re.setFragmentTexture(display, index: 0)
                 re.setFragmentTexture(preview?.1 ?? display, index: 1)
                 re.setFragmentTexture(preview?.2 ?? display, index: 2)
@@ -3685,6 +3816,10 @@ final class Renderer: NSObject, MTKViewDelegate {
                            styled: Bool = false) {
         var P = pieceUniforms(p, at: pose, styled: styled)
         enc.setBytes(&P, length: MemoryLayout<SplatPieceUniforms>.stride, index: Int(BUF_PIECE))
+        let warp = pieceWarp(p, styled: styled)
+        warp.withUnsafeBytes { b in
+            enc.setBytes(b.baseAddress!, length: MemoryLayout<SplatPieceWarp>.size, index: Int(BUF_PIECE_WARP))
+        }
         let empty = emptyPiece ?? p.base
         enc.setTexture(p.base, index: Int(TEX_PIECE_BASE))
         enc.setTexture(p.surf ?? empty, index: Int(TEX_PIECE_SURF))

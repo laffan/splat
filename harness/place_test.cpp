@@ -386,7 +386,8 @@ void colourAndRepeat(const std::string& dir)
     Engine::PieceTex p4;
     h.liftPiece(mask, 2, 5, p4);
     float k = 0.3f;
-    p4.P.pitch = p4.P.size * (1.0f + 1.0f / 6.0f);
+    p4.P.stepX = splat::f2(p4.P.size.x * (1.0f + 1.0f / 6.0f), 0.0f);
+    p4.P.stepY = splat::f2(0.0f, p4.P.size.y * (1.0f + 1.0f / 6.0f));
     p4.P.grid = int4{0, 0, 2, 1};
     Engine::pieceMapping(p4, splat::f2(180, 35), k, 0);
     h.placePiece(p4);
@@ -411,7 +412,8 @@ void colourAndRepeat(const std::string& dir)
         e.liftPiece(mask, 2, 5, p);
         float2 pitch = p.P.size * 0.6f;
         if (asGrid) {
-            p.P.pitch = pitch;
+            p.P.stepX = splat::f2(pitch.x, 0.0f);
+            p.P.stepY = splat::f2(0.0f, pitch.y);
             p.P.grid = int4{0, 0, 1, 0};
             Engine::pieceMapping(p, splat::f2(200, 70), 1, 0);
             e.placePiece(p);
@@ -430,6 +432,45 @@ void colourAndRepeat(const std::string& dir)
     Diff ov = diff(asGrid, 320, 0, 0, inTurn, 320, 0, 0, 320, 140);
     std::printf("overlapping copies against placing twice: mean %.3f, worst %.0f levels\n", ov.mean, ov.worst);
     check(ov.mean < 0.05 && ov.worst <= 2, "overlapping copies lie one over the other, in order");
+
+    // Reshaped: a 2 x 2 grid leaning (Skew) with copy (1, 1) pushed off
+    // it (Distort's offsets), against the piece placed four times in turn
+    // where each copy should land, row by row.
+    auto reshaped = [&](bool asGrid, std::vector<uint8_t>& out) {
+        Engine e;
+        e.init(360, 260, SPLAT_SURFACE_FLAT, 264.0f / 25.4f);
+        drawMarks(e);
+        Engine::PieceTex p;
+        e.liftPiece(mask, 2, 5, p);
+        float2 sx = splat::f2(p.P.size.x * 1.1f, p.P.size.y * 0.25f);
+        float2 sy = splat::f2(-p.P.size.x * 0.3f, p.P.size.y * 1.05f);
+        float2 pushed = splat::f2(17.0f, -9.0f);
+        float2 at = splat::f2(150, 50);
+        if (asGrid) {
+            p.P.stepX = sx;
+            p.P.stepY = sy;
+            p.P.grid = int4{0, 0, 1, 1};
+            p.W.offset[3] = pushed;
+            p.P.warp = splat::length(pushed);
+            Engine::pieceMapping(p, at, 1, 0);
+            e.placePiece(p);
+        } else {
+            for (int j = 0; j <= 1; ++j)
+                for (int i = 0; i <= 1; ++i) {
+                    float2 shift = sx * float(i) + sy * float(j) + (i == 1 && j == 1 ? pushed : splat::f2(0, 0));
+                    Engine::pieceMapping(p, at + shift, 1, 0);
+                    e.placePiece(p);
+                }
+        }
+        e.composite(out);
+        save(e, dir, asGrid ? "transform_reshaped" : "transform_reshaped_in_turn");
+    };
+    std::vector<uint8_t> shapedGrid, shapedInTurn;
+    reshaped(true, shapedGrid);
+    reshaped(false, shapedInTurn);
+    Diff rs = diff(shapedGrid, 360, 0, 0, shapedInTurn, 360, 0, 0, 360, 260);
+    std::printf("skewed and pushed copies against placing four times: mean %.3f, worst %.0f levels\n", rs.mean, rs.worst);
+    check(rs.mean < 0.05 && rs.worst <= 2, "a skewed grid with a copy pushed off it lands where each copy should");
 }
 
 

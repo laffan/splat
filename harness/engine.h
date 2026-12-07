@@ -85,7 +85,7 @@ struct Engine {
     void movePreview(int dx, int dy, std::vector<uint8_t>& rgb) const;
     // The scissors and pasted images (Renderer: lift, place). A piece
     // (splat::Piece layers, "zero is empty") and how it maps to the canvas.
-    struct PieceTex { Tex4 base, surf, stain, lead, oil; SplatPieceUniforms P{}; };
+    struct PieceTex { Tex4 base, surf, stain, lead, oil; SplatPieceUniforms P{}; SplatPieceWarp W{}; };
     // k_liftPiece over the box at (x0, y0) of mask's size: Dry first, as
     // the renderer does (wetPaint: only the ink dries, as for drawings
     // made since wet paint stays wet). Returns the lifted pixels that hold

@@ -115,6 +115,7 @@
 #define BUF_PIECE       5   // SplatPieceUniforms
 #define BUF_COUNT       6   // k_liftPiece: atomic count of lifted pixels that hold marks
 #define BUF_TEAR        7   // SplatTearUniforms
+#define BUF_PIECE_WARP  8   // SplatPieceWarp
 
 // Per-tile feedback from the ink passes.
 #define SPLAT_TILE_WET      1   // surface water remains
@@ -289,11 +290,14 @@ typedef struct {
     simd_float2 turnPivot;
     // The floating piece's colour and repeats, as SplatPieceUniforms'.
     simd_float4 pieceTint;
-    simd_float2 piecePitch;
+    simd_float2 pieceStepX;
     float pieceHue;
-    float pieceGridPad0;
+    float pieceWarp;
     simd_int4 pieceGrid;
-} SplatDisplayUniforms;      // 240 bytes
+    simd_float2 pieceStepY;
+    float pieceGridPad0;
+    float pieceGridPad1;
+} SplatDisplayUniforms;      // 256 bytes
 
 // ---------------------------------------------------------------------------
 // A piece being lifted or placed (k_liftPiece, k_pieceFromImage,
@@ -310,15 +314,28 @@ typedef struct {
     int   image;             // 1: only TEX_PIECE_BASE holds anything (a pasted image)
     // Where it is placed or shown (k_placePiece, k_pieceRaster): its
     // colour turned by `hue` (turns) and tinted (rgb sRGB, a = how far),
-    // see splat::pieceAdjusted; and repeated in a grid of copies `pitch`
-    // piece pixels apart, columns grid.x...grid.z and rows grid.y...grid.w
-    // (see splat::pieceCopiesAt; all zero: the piece alone).
+    // see splat::pieceAdjusted; and repeated in a grid of copies,
+    // columns grid.x...grid.z and rows grid.y...grid.w, copy (i, j) laid
+    // i * stepX + j * stepY piece pixels from the piece, plus its offset
+    // in SplatPieceWarp when `warp` > 0 (the longest offset, piece pixels;
+    // see splat::pieceCopiesAt; grid all zero: the piece alone).
     simd_float4 tint;
-    simd_float2 pitch;
+    simd_float2 stepX;
     float hue;
-    float piecePad0;
+    float warp;
     simd_int4 grid;
-} SplatPieceUniforms;        // 96 bytes
+    simd_float2 stepY;
+    float piecePad0;
+    float piecePad1;
+} SplatPieceUniforms;        // 112 bytes
+
+// Each copy's offset from its place on the grid (piece pixels), row by
+// row from the grid's first column and row (BUF_PIECE_WARP, and buffer 1
+// of f_display), read only when the piece's `warp` is above zero.
+#define SPLAT_PIECE_COPIES_MAX 400
+typedef struct {
+    simd_float2 offset[SPLAT_PIECE_COPIES_MAX];
+} SplatPieceWarp;            // 3200 bytes
 
 // ---------------------------------------------------------------------------
 // The tear tool (k_tear): one stretch of a pull from a to b (x, y and the

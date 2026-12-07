@@ -118,12 +118,46 @@ public struct PieceStyle: Equatable {
 /// A grid of copies of a piece, on the piece's own axes (turned with it):
 /// columns `columns` (0 is the piece itself; negative ones to its left)
 /// and rows `rows` (negative ones above it), `gap` apart as fractions of
-/// the piece's width and height. A negative gap overlaps the copies, each
-/// laid over the one before it, row by row (down to `minGap`).
+/// the piece's width and height. Copies may overlap, each laid over the
+/// one before it, row by row.
+///
+/// The grid can be reshaped by dragging its copies (the blue dots):
+/// `skewX` and `skewY` are added to the step from one column to the next
+/// and from one row to the next (fractions of the piece's width and
+/// height, on its axes), so the grid leans and spreads as a whole (Skew).
+/// In Distort, `pins` hold copies dragged off that grid, and the copies
+/// between them follow smoothly (see `warpOffsets`); the piece itself and
+/// the grid's corner copies stay put unless dragged.
 public struct PieceGrid: Equatable {
     public var columns: ClosedRange<Int>
     public var rows: ClosedRange<Int>
     public var gap: SIMD2<Float>
+    public var skewX = SIMD2<Float>(0, 0)
+    public var skewY = SIMD2<Float>(0, 0)
+    public var mode = Mode.skew
+    /// Copies dragged in Distort, first dragged first.
+    public var pins: [Pin] = []
+
+    public enum Mode: UInt8 {
+        /// The whole grid leans from one dragged copy.
+        case skew = 0
+        /// Copies are dragged one by one and the grid bends between them.
+        case distort = 1
+    }
+
+    /// A copy dragged in Distort: `offset` from where the skewed grid
+    /// would put it, as fractions of the piece's width and height.
+    public struct Pin: Equatable {
+        public var column: Int
+        public var row: Int
+        public var offset: SIMD2<Float>
+
+        public init(column: Int, row: Int, offset: SIMD2<Float>) {
+            self.column = column
+            self.row = row
+            self.offset = offset
+        }
+    }
 
     public init(columns: ClosedRange<Int>, rows: ClosedRange<Int>, gap: SIMD2<Float>) {
         self.columns = columns
@@ -132,10 +166,185 @@ public struct PieceGrid: Equatable {
     }
 
     public var count: Int { columns.count * rows.count }
-    /// The most the copies overlap: a quarter of the piece apart.
+    /// The most the copies overlap with the old spacing sliders: a
+    /// quarter of the piece apart (files before version 10).
     public static let minGap: Float = -0.75
     /// The most copies a grid holds (the piece among them).
     public static let maxCopies = 400
+
+    /// Reshaped by dragging: skewed, or with copies pinned.
+    public var isShaped: Bool { skewX != .zero || skewY != .zero || !pins.isEmpty }
+
+    /// The steps from one column to the next and one row to the next, in
+    /// piece pixels on the piece's axes, for a piece `size` piece pixels.
+    public func steps(size: SIMD2<Float>) -> (x: SIMD2<Float>, y: SIMD2<Float>) {
+        (SIMD2<Float>(size.x * (1 + gap.x), 0) + skewX * size,
+         SIMD2<Float>(0, size.y * (1 + gap.y)) + skewY * size)
+    }
+
+    /// Where copy (column, row) sits on the grid before any pin, in piece
+    /// pixels from the piece (its top left from the piece's top left).
+    public func latticePosition(column: Int, row: Int, size: SIMD2<Float>) -> SIMD2<Float> {
+        let s = steps(size: size)
+        return s.x * Float(column) + s.y * Float(row)
+    }
+
+    /// The pins still inside the grid, and only in Distort.
+    public var livePins: [Pin] {
+        guard mode == .distort else { return [] }
+        return pins.filter { columns.contains($0.column) && rows.contains($0.row) && ($0.column != 0 || $0.row != 0) }
+    }
+
+    /// The offset of copy (column, row) from the skewed grid (piece
+    /// pixels), one for each copy row by row from the first, or nil when
+    /// nothing is pinned. A thin-plate spline through the pins, the piece
+    /// itself and the grid's corner copies (each held where the grid puts
+    /// it unless pinned): the smoothest bend that passes through them all.
+    public func warpOffsets(size: SIMD2<Float>) -> [SIMD2<Float>]? {
+        let pins = livePins
+        guard !pins.isEmpty, count <= Self.maxCopies else { return nil }
+        // Control points: lattice positions (piece pixels) and offsets.
+        var pts: [(i: Int, j: Int, v: SIMD2<Double>)] = []
+        func add(_ i: Int, _ j: Int, _ v: SIMD2<Double>) {
+            if !pts.contains(where: { $0.i == i && $0.j == j }) { pts.append((i, j, v)) }
+        }
+        for p in pins {
+            add(p.column, p.row, SIMD2<Double>(Double(p.offset.x * size.x), Double(p.offset.y * size.y)))
+        }
+        for (i, j) in [(0, 0), (columns.lowerBound, rows.lowerBound), (columns.upperBound, rows.lowerBound),
+                       (columns.upperBound, rows.upperBound), (columns.lowerBound, rows.upperBound)] {
+            add(i, j, .zero)
+        }
+        let s = steps(size: size)
+        let sx = SIMD2<Double>(Double(s.x.x), Double(s.x.y)), sy = SIMD2<Double>(Double(s.y.x), Double(s.y.y))
+        // Measured in steps, so the numbers stay near 1.
+        let unit = max((sx * sx).sum().squareRoot(), (sy * sy).sum().squareRoot(), 1e-3)
+        func at(_ i: Int, _ j: Int) -> SIMD2<Double> { (sx * Double(i) + sy * Double(j)) / unit }
+        // All in a line (one row or column): a point off it, held, so the
+        // spline's tilt across the line is settled.
+        func collinear() -> Bool {
+            guard pts.count >= 3 else { return true }
+            let a = at(pts[0].i, pts[0].j)
+            var far = 0.0
+            for k in 1..<pts.count {
+                let b = at(pts[k].i, pts[k].j) - a
+                for m in (k + 1)..<max(pts.count, k + 1) {
+                    let c = at(pts[m].i, pts[m].j) - a
+                    far = max(far, abs(b.x * c.y - b.y * c.x))
+                }
+            }
+            return far < 1e-6
+        }
+        if collinear() {
+            for (i, j) in [(0, 1), (1, 0), (0, -1), (-1, 0)] where !pts.contains(where: { $0.i == i && $0.j == j }) {
+                pts.append((i, j, .zero))
+                if !collinear() { break }
+                pts.removeLast()
+            }
+        }
+        guard let solve = Self.thinPlate(pts.map { at($0.i, $0.j) }, pts.map(\.v)) else { return nil }
+        var out: [SIMD2<Float>] = []
+        out.reserveCapacity(count)
+        for j in rows {
+            for i in columns {
+                let v = solve(at(i, j))
+                out.append(SIMD2<Float>(Float(v.x), Float(v.y)))
+            }
+        }
+        return out
+    }
+
+    /// Where each copy sits (its top left, piece pixels from the piece's
+    /// top left), row by row from the first.
+    public func copyPositions(size: SIMD2<Float>) -> [SIMD2<Float>] {
+        let warp = warpOffsets(size: size)
+        var out: [SIMD2<Float>] = []
+        var k = 0
+        for j in rows {
+            for i in columns {
+                out.append(latticePosition(column: i, row: j, size: size) + (warp?[k] ?? .zero))
+                k += 1
+            }
+        }
+        return out
+    }
+
+    /// The grid as Skew shows it: the first pin (if any) folded into the
+    /// skew, so the whole grid leans to pass through it, and the other
+    /// pins gone.
+    public func skewedFromFirstPin(size: SIMD2<Float>) -> PieceGrid {
+        var g = self
+        g.mode = .skew
+        if let p = livePins.first {
+            g.lean(column: p.column, row: p.row, by: p.offset)
+        }
+        g.pins = []
+        return g
+    }
+
+    /// Leans the whole grid so copy (column, row) moves by `d` (fractions
+    /// of the piece's size) and the piece stays put: the least change to
+    /// the two steps that does it.
+    public mutating func lean(column i: Int, row j: Int, by d: SIMD2<Float>) {
+        let n = Float(i * i + j * j)
+        guard n > 0 else { return }
+        skewX += d * (Float(i) / n)
+        skewY += d * (Float(j) / n)
+    }
+
+    /// A thin-plate spline through `pts` (each with a value `v`): the
+    /// function, or nil when the points don't settle one.
+    static func thinPlate(_ pts: [SIMD2<Double>], _ v: [SIMD2<Double>]) -> ((SIMD2<Double>) -> SIMD2<Double>)? {
+        let n = pts.count
+        guard n >= 3 else { return nil }
+        func u(_ r2: Double) -> Double { r2 > 1e-12 ? 0.5 * r2 * log(r2) : 0 }
+        let m = n + 3
+        var a = [Double](repeating: 0, count: m * m)
+        var bx = [Double](repeating: 0, count: m), by = bx
+        for r in 0..<n {
+            for c in 0..<n {
+                let d = pts[r] - pts[c]
+                a[r * m + c] = u((d * d).sum())
+            }
+            a[r * m + n] = 1; a[r * m + n + 1] = pts[r].x; a[r * m + n + 2] = pts[r].y
+            a[n * m + r] = 1; a[(n + 1) * m + r] = pts[r].x; a[(n + 2) * m + r] = pts[r].y
+            bx[r] = v[r].x; by[r] = v[r].y
+        }
+        // Gaussian elimination with partial pivoting, both sides at once.
+        for col in 0..<m {
+            var best = col
+            for r in (col + 1)..<max(m, col + 1) where abs(a[r * m + col]) > abs(a[best * m + col]) { best = r }
+            guard abs(a[best * m + col]) > 1e-12 else { return nil }
+            if best != col {
+                for c in 0..<m { a.swapAt(col * m + c, best * m + c) }
+                bx.swapAt(col, best); by.swapAt(col, best)
+            }
+            let p = a[col * m + col]
+            for r in (col + 1)..<max(m, col + 1) {
+                let f = a[r * m + col] / p
+                if f == 0 { continue }
+                for c in col..<m { a[r * m + c] -= f * a[col * m + c] }
+                bx[r] -= f * bx[col]; by[r] -= f * by[col]
+            }
+        }
+        var wx = [Double](repeating: 0, count: m), wy = wx
+        for r in stride(from: m - 1, through: 0, by: -1) {
+            var sx = bx[r], sy = by[r]
+            for c in (r + 1)..<max(m, r + 1) { sx -= a[r * m + c] * wx[c]; sy -= a[r * m + c] * wy[c] }
+            wx[r] = sx / a[r * m + r]; wy[r] = sy / a[r * m + r]
+        }
+        guard wx.allSatisfy({ $0.isFinite }), wy.allSatisfy({ $0.isFinite }) else { return nil }
+        return { q in
+            var x = wx[n] + wx[n + 1] * q.x + wx[n + 2] * q.y
+            var y = wy[n] + wy[n + 1] * q.x + wy[n + 2] * q.y
+            for k in 0..<n {
+                let d = q - pts[k]
+                let w = u((d * d).sum())
+                x += wx[k] * w; y += wy[k] * w
+            }
+            return SIMD2<Double>(x, y)
+        }
+    }
 }
 
 /// What the scissors did with the marks they lifted.
@@ -567,9 +776,11 @@ extension StrokeDocument {
     // 9: wet paint kept wet by the scissors and placed images (events 12
     // and 13: as 10 and 11; events 5 to 11 dried everything first), and
     // copies that overlap (a negative gap).
+    // 10: grids of copies reshaped by dragging them (skewed, or pinned in
+    // Distort; a style's grid flag 2, see write(_ style:)).
     // A document with no tears is still written as version 5, so the
     // versions before tearing still open it.
-    private static let fileVersion: UInt32 = 9
+    private static let fileVersion: UInt32 = 10
 
     public enum FileError: Error { case notADocument, newerVersion, damaged }
 
@@ -601,7 +812,14 @@ extension StrokeDocument {
             default: return false
             }
         }
-        w.u32(Self.magic); w.u32(wet || overlapping ? Self.fileVersion : styled ? 8 : torn ? 7 : 5)
+        let shaped = events.contains { e in
+            switch e {
+            case .image(_, let at, _, _), .lift(_, let at, _, _, _): return at.style.grid?.isShaped == true
+            default: return false
+            }
+        }
+        w.u32(Self.magic)
+        w.u32(shaped ? Self.fileVersion : wet || overlapping ? 9 : styled ? 8 : torn ? 7 : 5)
         withUnsafeBytes(of: id.uuid) { w.data.append(contentsOf: $0) }
         w.f64(modified.timeIntervalSince1970)
         w.string(name)
@@ -780,16 +998,28 @@ extension StrokeDocument {
     }
 
     /// The hue (f32), the tint (4 f32), then a u8: 1 when a grid follows
-    /// (its first and last column and row, 4 i32, and its gap, 2 f32).
+    /// (its first and last column and row, 4 i32, and its gap, 2 f32), 2
+    /// when a reshaped grid follows (the same, then its skew, 4 f32, its
+    /// mode, a u8, and its pins: a u32 count, then each pin's column and
+    /// row, 2 i32, and offset, 2 f32).
     fileprivate static func write(_ style: PieceStyle, to w: inout ByteWriter) {
         w.f32(style.hue)
         for i in 0..<4 { w.f32(style.tint[i]) }
         if let g = style.grid {
-            w.u8(1)
+            w.u8(g.isShaped ? 2 : 1)
             for v in [g.columns.lowerBound, g.columns.upperBound, g.rows.lowerBound, g.rows.upperBound] {
                 w.i32(Int32(v))
             }
             w.f32(g.gap.x); w.f32(g.gap.y)
+            if g.isShaped {
+                w.f32(g.skewX.x); w.f32(g.skewX.y); w.f32(g.skewY.x); w.f32(g.skewY.y)
+                w.u8(g.mode.rawValue)
+                w.u32(UInt32(g.pins.count))
+                for p in g.pins {
+                    w.i32(Int32(p.column)); w.i32(Int32(p.row))
+                    w.f32(p.offset.x); w.f32(p.offset.y)
+                }
+            }
         } else {
             w.u8(0)
         }
@@ -801,13 +1031,32 @@ extension StrokeDocument {
         for i in 0..<4 { style.tint[i] = try r.f32() }
         guard style.hue.isFinite, style.tint.x.isFinite, style.tint.y.isFinite, style.tint.z.isFinite,
               style.tint.w.isFinite else { throw FileError.damaged }
-        if try r.u8() != 0 {
+        let kind = try r.u8()
+        if kind != 0 {
+            guard kind <= 2 else { throw FileError.damaged }
             let c0 = Int(try r.i32()), c1 = Int(try r.i32()), r0 = Int(try r.i32()), r1 = Int(try r.i32())
             let gap = SIMD2<Float>(try r.f32(), try r.f32())
             guard c0 <= 0, c1 >= 0, r0 <= 0, r1 >= 0, c1 - c0 < PieceGrid.maxCopies, r1 - r0 < PieceGrid.maxCopies,
                   (c1 - c0 + 1) * (r1 - r0 + 1) <= PieceGrid.maxCopies,
                   gap.x.isFinite, gap.y.isFinite, gap.x >= PieceGrid.minGap, gap.y >= PieceGrid.minGap else { throw FileError.damaged }
-            style.grid = PieceGrid(columns: c0...c1, rows: r0...r1, gap: gap)
+            var g = PieceGrid(columns: c0...c1, rows: r0...r1, gap: gap)
+            if kind == 2 {
+                let k = try [r.f32(), r.f32(), r.f32(), r.f32()]
+                guard k.allSatisfy({ $0.isFinite && abs($0) < 1000 }),
+                      let mode = PieceGrid.Mode(rawValue: try r.u8()) else { throw FileError.damaged }
+                g.skewX = SIMD2<Float>(k[0], k[1])
+                g.skewY = SIMD2<Float>(k[2], k[3])
+                g.mode = mode
+                let n = Int(try r.u32())
+                guard n <= PieceGrid.maxCopies, n <= r.remaining / 16 else { throw FileError.damaged }
+                for _ in 0..<n {
+                    let i = Int(try r.i32()), j = Int(try r.i32())
+                    let o = SIMD2<Float>(try r.f32(), try r.f32())
+                    guard o.x.isFinite, o.y.isFinite, abs(o.x) < 1000, abs(o.y) < 1000 else { throw FileError.damaged }
+                    g.pins.append(PieceGrid.Pin(column: i, row: j, offset: o))
+                }
+            }
+            style.grid = g
         }
         return style
     }

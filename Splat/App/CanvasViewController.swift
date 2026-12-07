@@ -355,6 +355,7 @@ final class CanvasViewController: UIViewController {
         pieceOverlay.onPlace = { [weak self] in self?.placeTapped() }
         pieceOverlay.onCancel = { [weak self] in self?.finishPlacing(apply: false) }
         pieceOverlay.onCopy = { [weak self] in self?.copyPiece() }
+        pieceOverlay.onCut = { [weak self] in self?.cutPiece() }
         pieceOverlay.onRemove = { [weak self] in self?.removePiece() }
         pieceOverlay.onTear = { [weak self] in self?.toggleTearing() }
         pieceOverlay.onGuide = { [weak self] in self?.createGuide() }
@@ -2036,6 +2037,25 @@ final class CanvasViewController: UIViewController {
         pieceOverlay.update(cut: r.pieceIsCut, copied: r.pieceIsCopied, tearing: false, guide: r.pieceIsGuide)
     }
 
+    /// Cut: a picture of the cut marks as they float (torn and recoloured,
+    /// without their copies) goes on the clipboard, where Paste Image
+    /// finds it, and the marks come off the page (one step Undo takes
+    /// back; after Copy, the copy goes and the original stays).
+    private func cutPiece() {
+        guard let r = renderer, placing, !r.isTearing, r.pieceIsCut, !r.pieceIsGuide else { return }
+        pieceOverlay.isUserInteractionEnabled = false
+        r.cutPiece { [weak self] picture in
+            guard let self = self else { return }
+            self.pieceOverlay.isUserInteractionEnabled = true
+            guard let picture = picture else {
+                self.showMessage("Can't Cut", "A picture of these marks could not be made.")
+                return
+            }
+            UIPasteboard.general.image = UIImage(cgImage: picture)
+            self.pieceEnded()
+        }
+    }
+
     /// Tear: the handles go and the Pencil (or a finger) tears the piece;
     /// Finish Tearing brings them back, the piece torn.
     private func toggleTearing() {
@@ -2178,7 +2198,9 @@ final class CanvasViewController: UIViewController {
         remove.discoverabilityTitle = "Remove"
         let copy = UIKeyCommand(input: "d", modifierFlags: .command, action: #selector(copyKey))
         copy.discoverabilityTitle = "Copy"
-        return [place, cancel, undo, copy, remove]
+        let cut = UIKeyCommand(input: "x", modifierFlags: .command, action: #selector(cutKey))
+        cut.discoverabilityTitle = "Cut"
+        return [place, cancel, undo, copy, cut, remove]
     }
 
     @objc private func undoKey() { undoTapped() }
@@ -2187,6 +2209,7 @@ final class CanvasViewController: UIViewController {
     @objc private func cancelKey() { finishPlacing(apply: false) }
     @objc private func removeKey() { removePiece() }
     @objc private func copyKey() { copyPiece() }
+    @objc private func cutKey() { cutPiece() }
 
     private func pushTool() {
         guard let p = prefs[currentTool] else { return }
