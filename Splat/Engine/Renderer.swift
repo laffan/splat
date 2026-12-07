@@ -2334,12 +2334,29 @@ final class Renderer: NSObject, MTKViewDelegate {
         needsPresent = true
     }
 
-    /// Two fingers dragging: the whole page slides on the screen, under
-    /// the bars if need be, zoomed or not.
+    /// One or two fingers dragging: the whole page slides on the screen,
+    /// under the bars if need be, zoomed or not.
     func pan(by delta: CGPoint, scale: CGFloat) {
         guard canvasWidth > 0 else { return }
         let v = SIMD2<Float>(Float(delta.x * scale), Float(delta.y * scale))
         viewShift = shiftInView(shiftInView(viewShift) + v)
+        needsPresent = true
+    }
+
+    /// Two fingers twisting: the page turns by `angle` (radians,
+    /// clockwise) about the point between the fingers, so the paper under
+    /// them stays under them, as a sheet turned on a desk. With the slide
+    /// at its limit the page turns about its own middle instead.
+    func turn(by angle: Float, around viewPoint: CGPoint, scale: CGFloat) {
+        guard canvasWidth > 0, angle != 0 else { return }
+        let c = pageMiddle(), from = shiftInView(viewShift)
+        let p = SIMD2<Float>(Float(viewPoint.x * scale), Float(viewPoint.y * scale))
+        let d = p - c
+        let co = cos(angle), si = sin(angle)
+        let turnedD = SIMD2<Float>(co * d.x - si * d.y, si * d.x + co * d.y)
+        // The page's middle swings about p by the same angle.
+        viewShift = shiftInView(from + d - turnedD)
+        viewTurn += angle
         needsPresent = true
     }
 

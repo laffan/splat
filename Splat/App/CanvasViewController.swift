@@ -261,6 +261,8 @@ final class CanvasViewController: UIViewController {
     /// The canvas's own finger gestures (pan, turn, undo, eyedropper),
     /// paused while a piece is placed.
     private var canvasGestures: [UIGestureRecognizer] = []
+    private weak var panGesture: UIPanGestureRecognizer?
+    private weak var twistGesture: UIRotationGestureRecognizer?
 
     // Eyedropper: hold a finger still on the canvas. The ring shows the
     // colour under it (top) against the current one (bottom); lifting the
@@ -323,9 +325,14 @@ final class CanvasViewController: UIViewController {
         r.onRedrawProgress = { [weak self] p in self?.redrawProgress(p) }
 
         // Fingers navigate (the Pencil draws).
-        // Two fingers slide the page (no pinch: the Zoom button zooms).
+        // One or two fingers slide the page (no pinch: the Zoom button
+        // zooms). With the move or cut tool one finger drags or cuts
+        // instead (see gestureRecognizerShouldBegin).
         let pan = UIPanGestureRecognizer(target: self, action: #selector(panned(_:)))
-        pan.minimumNumberOfTouches = 2
+        pan.minimumNumberOfTouches = moveMode || cutMode ? 2 : 1
+        pan.maximumNumberOfTouches = 2
+        pan.delegate = self
+        panGesture = pan
         // Two-finger tap: undo, as soon as the fingers lift. It requires pan
         // and the twist to fail, so moving never undoes; they fail the
         // moment still fingers lift, so the tap does not wait.
@@ -342,8 +349,11 @@ final class CanvasViewController: UIViewController {
         hold.allowableMovement = 12
         hold.delegate = self
         // Two fingers twisting: the page turns, as a notebook on a desk
-        // (it is not zoomed while it turns; see turned(_:)).
+        // (it is not zoomed while it turns; see turned(_:)). It runs with
+        // the slide, so two fingers turn and slide the page at once.
         let twist = UIRotationGestureRecognizer(target: self, action: #selector(turned(_:)))
+        twist.delegate = self
+        twistGesture = twist
         undoTap.require(toFail: twist)
         redoTap.require(toFail: twist)
         for g in [pan, twist, undoTap, redoTap, hold] as [UIGestureRecognizer] {
@@ -2021,6 +2031,9 @@ final class CanvasViewController: UIViewController {
         cutMode = cut
         canvasView?.moveMode = move
         canvasView?.cutMode = cut
+        // With the move or cut tool one finger drags or cuts, so only two
+        // slide the page.
+        panGesture?.minimumNumberOfTouches = move || cut ? 2 : 1
     }
 
     // MARK: - Pieces (the scissors, pasted and dropped images)
@@ -3466,18 +3479,18 @@ final class CanvasViewController: UIViewController {
         b.accessibilityValue = on ? "2x" : nil
     }
 
-    private var turnStart: Float = 0
-
+    /// The page turns about the point between the two fingers, a step at
+    /// a time, while the slide moves it with them.
     @objc private func turned(_ g: UIRotationGestureRecognizer) {
-        guard let r = renderer else { return }
+        guard let cv = canvasView, let r = renderer else { return }
         switch g.state {
-        case .began:
-            turnStart = r.viewTurn
-        case .changed:
-            r.viewTurn = turnStart + Float(g.rotation)
+        case .began, .changed:
+            guard canvasView?.isDrawing != true else { g.rotation = 0; return }
+            r.turn(by: Float(g.rotation), around: g.location(in: cv), scale: cv.contentScaleFactor)
+            g.rotation = 0
         default:
-            // Kept between -pi and pi.
-            var t = turnStart + Float(g.rotation)
+            // Kept between -pi and pi (the same turn, so nothing moves).
+            var t = r.viewTurn
             t = atan2(sin(t), cos(t))
             if abs(t) < 1e-4 { t = 0 }
             r.viewTurn = t
@@ -3498,7 +3511,11 @@ final class CanvasViewController: UIViewController {
 
     @objc private func panned(_ g: UIPanGestureRecognizer) {
         guard let cv = canvasView else { return }
-        renderer?.pan(by: g.translation(in: cv), scale: cv.contentScaleFactor)
+        // Not while the Pencil draws (a resting hand would drag the page
+        // under the stroke).
+        if !cv.isDrawing {
+            renderer?.pan(by: g.translation(in: cv), scale: cv.contentScaleFactor)
+        }
         g.setTranslation(.zero, in: cv)
     }
 
@@ -4177,14 +4194,30 @@ extension CanvasViewController: UIGestureRecognizerDelegate {
     // radius of 20 to 40 points; the first cut-off, 30, turned most of
     // them away, so the eyedropper never started.)
     func gestureRecognizer(_ g: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        guard g is UILongPressGestureRecognizer else { return true }
+        // A palm resting while the Pencil draws neither picks a colour nor
+        // slides the page.
+        guard g is UILongPressGestureRecognizer || g === panGesture else { return true }
         return touch.majorRadius - touch.majorRadiusTolerance < 55
     }
 
     func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
+        if g === panGesture {
+            // One finger slides the page except with the move or cut tool,
+            // where it drags or cuts (setMode asks for two there); two
+            // fingers always slide it. Never while the Pencil draws or drags.
+            guard canvasView?.isDrawing != true, renderer?.isMoving != true else { return false }
+            return g.numberOfTouches >= 2 || (!moveMode && !cutMode)
+        }
+        if g === twistGesture { return canvasView?.isDrawing != true }
         guard g is UILongPressGestureRecognizer else { return true }
         // Not while the Pencil draws, nor in move mode (a finger drags there).
         return canvasView?.isDrawing != true && renderer?.isMoving != true && !moveMode && !cutMode && !placing
+    }
+
+    // Two fingers turn and slide the page at once.
+    func gestureRecognizer(_ g: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        (g === panGesture && other === twistGesture) || (g === twistGesture && other === panGesture)
     }
 }
 
