@@ -226,6 +226,56 @@ final class DocumentLibrary {
         delete(page)
     }
 
+    /// A copy of a page, as the page after it (strokes, saved canvas and
+    /// thumbnail; save the page first if it is open). `done` (main queue)
+    /// gets the copy's id, or nil if the page could not be read.
+    func duplicatePage(_ page: UUID, then done: @escaping (UUID?) -> Void) {
+        let source = url(page, "splat")
+        queue.async {
+            // A canvas being written for the page lands first.
+            self.canvasQueue.sync {}
+            let doc = (try? Data(contentsOf: source)).flatMap { try? StrokeDocument.decode($0) }
+            DispatchQueue.main.async {
+                guard let doc = doc, var n = self.notebook(ofPage: page),
+                      let i = n.pages.firstIndex(of: page) else { done(nil); return }
+                let copy = UUID()
+                doc.id = copy
+                doc.name = "Page \(n.pages.count + 1)"
+                // Its saved canvas still matches it (same strokes, same date).
+                let canvasFrom = self.url(page, "canvas"), canvasTo = self.url(copy, "canvas")
+                let thumbFrom = self.url(page, "jpg"), thumbTo = self.url(copy, "jpg")
+                self.canvasQueue.async { try? FileManager.default.copyItem(at: canvasFrom, to: canvasTo) }
+                self.queue.async { try? FileManager.default.copyItem(at: thumbFrom, to: thumbTo) }
+                n.pages.insert(copy, at: i + 1)
+                n.modified = Date()
+                self.writeNotebook(n)
+                self.save(doc)
+                self.queue.async { DispatchQueue.main.async { done(copy) } }
+            }
+        }
+    }
+
+    /// Takes every stroke off a page that is not open (an open page is
+    /// cleared by its renderer). Its saved canvas and thumbnail go.
+    /// `done` (main queue) learns whether it was cleared.
+    func clearPage(_ page: UUID, then done: @escaping (Bool) -> Void) {
+        let source = url(page, "splat")
+        queue.async {
+            self.canvasQueue.sync {}
+            let doc = (try? Data(contentsOf: source)).flatMap { try? StrokeDocument.decode($0) }
+            DispatchQueue.main.async {
+                guard let doc = doc else { done(false); return }
+                if let name = self.entries.first(where: { $0.id == page })?.name { doc.name = name }
+                doc.clear()
+                let canvas = self.url(page, "canvas"), thumb = self.url(page, "jpg")
+                self.canvasQueue.async { try? FileManager.default.removeItem(at: canvas) }
+                self.queue.async { try? FileManager.default.removeItem(at: thumb) }
+                self.save(doc)
+                self.queue.async { DispatchQueue.main.async { done(true) } }
+            }
+        }
+    }
+
     // MARK: Layered scraps
 
     func stack(_ id: UUID) -> LayerStack? { stacks.first { $0.id == id } }

@@ -1513,10 +1513,10 @@ fragment float4 f_display(DisplayVertexOut in                     [[stage_in]],
         float a = 0.5f * saturate(1.75f - dx);
         c = splat::f4(mix(c.xyz, float3(0.45f), a), c.w);
     }
-    // The canvas's edge: where it lies on screen, cut to where it lay at
-    // zoom 1 (so zooming in shows more detail inside the same boundary
-    // rather than spreading under the bars). Outside is the gutter, with
-    // rounded corners when asked (antialiased).
+    // The canvas's edge: where it lies on screen, cut to D.frame when one
+    // is given (the renderer gives the page's own place, so nothing is cut
+    // and a zoomed page spreads under the bars). Outside is the gutter,
+    // with rounded corners when asked (antialiased).
     float2 lo = D.offset, hi = D.offset + D.canvasSize * D.scale;
     if (D.frame.z > D.frame.x) {
         lo = max(lo, D.frame.xy);

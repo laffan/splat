@@ -170,8 +170,7 @@ final class CanvasView: MTKView {
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard activeTouch == nil, let t = touches.first(where: { accepts($0) }) else { return }
-        // Zoomed in, the canvas is shown only inside its boundary at zoom
-        // 1: a stroke starting outside it would mark paper nobody can see.
+        // Off the page (slid or zoomed past it) there is no paper to mark.
         if !moveMode && !cutMode, let r = renderer,
            !r.isInsideFrame(viewPoint: t.location(in: self), scale: contentScaleFactor) { return }
         activeTouch = t
@@ -317,6 +316,8 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
     var onGuide: (() -> Void)?
     /// Two fingers tapped: undo.
     var onUndo: (() -> Void)?
+    /// Three fingers tapped: redo.
+    var onRedo: (() -> Void)?
 
     private let tray = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterial))
     private let handleArea = UIView()
@@ -399,6 +400,7 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
     private let pinch = UIPinchGestureRecognizer()
     private let twist = UIRotationGestureRecognizer()
     private let undoTap = UITapGestureRecognizer()
+    private let redoTap = UITapGestureRecognizer()
     private static let knobDistance: CGFloat = 32
     private static let grabRadius: CGFloat = 28
     /// How far a repeat handle stands off its corner (view points).
@@ -455,14 +457,19 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         undoTap.numberOfTouchesRequired = 2
         undoTap.require(toFail: pinch)
         undoTap.require(toFail: twist)
+        redoTap.addTarget(self, action: #selector(threeFingerTapped))
+        redoTap.numberOfTouchesRequired = 3
+        redoTap.require(toFail: pinch)
+        redoTap.require(toFail: twist)
         let touchTypes = [UITouch.TouchType.direct, .pencil, .indirectPointer].map { NSNumber(value: $0.rawValue) }
-        for g in [drag, pinch, twist, tap, undoTap] as [UIGestureRecognizer] {
+        for g in [drag, pinch, twist, tap, undoTap, redoTap] as [UIGestureRecognizer] {
             g.delegate = self
             g.allowedTouchTypes = touchTypes
             addGestureRecognizer(g)
         }
         undoTap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
-        gestures = [drag, pinch, twist, tap, undoTap]
+        redoTap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        gestures = [drag, pinch, twist, tap, undoTap, redoTap]
 
         cancelButton.addAction(UIAction { [weak self] _ in self?.onCancel?() }, for: .touchUpInside)
         guideButton.addAction(UIAction { [weak self] _ in self?.onGuide?() }, for: .touchUpInside)
@@ -1442,6 +1449,10 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
 
     @objc private func twoFingerTapped() {
         onUndo?()
+    }
+
+    @objc private func threeFingerTapped() {
+        onRedo?()
     }
 
     /// After Undo: the frame, panel and sliders as the piece now stands.

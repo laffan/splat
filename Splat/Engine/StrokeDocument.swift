@@ -478,6 +478,9 @@ public final class StrokeDocument {
     // up to this many undo levels, a stroke, Dry or move each, fewer when
     // they hold more than its memory budget).
     private var undoable: [Int] = []
+    /// What Undo took away, newest last, with where it stood (Redo puts
+    /// it back); anything new that Undo could take clears it.
+    private var redoable: [(index: Int, id: Int, event: DocumentEvent)] = []
     public static let undoLevels = 50
     private var openStroke: Int?
 
@@ -525,6 +528,7 @@ public final class StrokeDocument {
         if isUndoable {
             undoable.append(nextID)
             if undoable.count > StrokeDocument.undoLevels { undoable.removeFirst() }
+            redoable.removeAll()
         }
         nextID += 1
     }
@@ -589,9 +593,31 @@ public final class StrokeDocument {
         endStroke()
         guard let id = undoable.popLast(), let i = ids.firstIndex(of: id) else { return }
         modified = Date()
+        redoable.append((i, id, events[i]))
         events.remove(at: i)
         ids.remove(at: i)
     }
+
+    /// Whether Redo has something to put back.
+    public var canRedo: Bool { !redoable.isEmpty }
+
+    /// Mirrors the renderer's Redo: puts back what the latest Undo took,
+    /// where it stood (only paper and dry-time changes, which Undo passes
+    /// over, can have come since), undoable again.
+    public func redo() {
+        endStroke()
+        guard let r = redoable.popLast() else { return }
+        modified = Date()
+        let i = min(r.index, events.count)
+        events.insert(r.event, at: i)
+        ids.insert(r.id, at: i)
+        undoable.append(r.id)
+        if undoable.count > StrokeDocument.undoLevels { undoable.removeFirst() }
+    }
+
+    /// The renderer could not keep what Redo needs: nothing to redo here
+    /// either.
+    public func clearRedo() { redoable.removeAll() }
 
     public func clear() {
         modified = Date()
@@ -599,6 +625,7 @@ public final class StrokeDocument {
         events.removeAll()
         ids.removeAll()
         undoable.removeAll()
+        redoable.removeAll()
         openStroke = nil
     }
 
@@ -606,6 +633,7 @@ public final class StrokeDocument {
     /// Dry of the replay; make Undo here match them.
     public func resetUndoToEnd(levels: Int = StrokeDocument.undoLevels) {
         undoable = []
+        redoable = []
         guard levels > 0 else { return }
         for (i, e) in events.enumerated().reversed() {
             switch e {
@@ -628,6 +656,7 @@ public final class StrokeDocument {
     public func clearUndo() {
         endStroke()
         undoable.removeAll()
+        redoable.removeAll()
     }
 
     // MARK: New resolutions and regions

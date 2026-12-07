@@ -288,24 +288,23 @@ final class Renderer: NSObject, MTKViewDelegate {
     var isWet: Bool { inkTiles?.isActive ?? false }
     /// Redraw progress 0...1, then nil when it has finished (main thread).
     var onRedrawProgress: ((Double?) -> Void)?
-    // View transform: zoom relative to fit; centre in canvas pixels; the
-    // page's turn on screen (radians, clockwise), about the middle of the
-    // area it is fitted into.
+    // View transform: zoom relative to fit; the page's middle slid on the
+    // screen (viewShift); the page's turn on screen (radians, clockwise),
+    // about its own middle.
     private var viewZoom: Float = 1 { didSet { if viewZoom != oldValue { onViewChanged?() } } }
     /// The page turned on the screen, as a notebook turned on a desk
     /// (radians, clockwise). Main thread.
     var viewTurn: Float = 0 {
         didSet {
             guard viewTurn != oldValue else { return }
-            if viewCenter != nil { viewCenter = clampCenter(viewCenter!) }
             onViewChanged?()
             needsPresent = true
         }
     }
-    private var viewCenter: SIMD2<Float>? { didSet { if viewCenter != oldValue { onViewChanged?() } } }
-    /// The whole page slid on the screen by two fingers at zoom 1, in
-    /// drawable pixels (it may slide under the bars). Kept so the page's
-    /// middle stays on the screen (see shiftInView).
+    /// The whole page slid on the screen by two fingers, in drawable
+    /// pixels from the middle of the space between the bars (it may slide
+    /// under the bars). Kept so some of the page stays on the screen (see
+    /// shiftInView).
     private var viewShift = SIMD2<Float>(0, 0) { didSet { if viewShift != oldValue { onViewChanged?() } } }
     /// The canvas moved on screen (zoom, pan, a new size): views that
     /// follow something on it (a guide's menu) lay themselves out again.
@@ -431,6 +430,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         case clear
         case dry
         case undo
+        case redo
         case load(StrokeDocument)
         case snapshot(completion: (UUID, CanvasSnapshot?) -> Void)
         case restore(StrokeDocument, CanvasSnapshot)
@@ -486,20 +486,12 @@ final class Renderer: NSObject, MTKViewDelegate {
         guard i != displayInsets else { return }
         displayInsets = i
         onViewChanged?()
-        if viewCenter != nil { viewCenter = clampCenter(viewCenter!) }
         needsPresent = true
     }
 
-    /// The part of the drawable the canvas is fitted into: origin and
-    /// size, slid by two fingers (viewShift).
+    /// The part of the drawable inside the bars: what the page is fitted
+    /// to at zoom 1, before it is slid.
     private func fitArea() -> (origin: SIMD2<Float>, size: SIMD2<Float>) {
-        let a = baseFitArea()
-        return (a.origin + shiftInView(a), a.size)
-    }
-
-    /// The part of the drawable inside the bars, where the page sits
-    /// before it is slid.
-    private func baseFitArea() -> (origin: SIMD2<Float>, size: SIMD2<Float>) {
         let dw = Float(drawableSize.width), dh = Float(drawableSize.height)
         let i = displayInsets
         var w = dw - i.y - i.w, h = dh - i.x - i.z
@@ -509,13 +501,25 @@ final class Renderer: NSObject, MTKViewDelegate {
         return (SIMD2<Float>(i.y, i.x), SIMD2<Float>(w, h))
     }
 
-    /// The slide, held so the middle of the page stays on the screen
-    /// (the drawable may have changed size since it was made).
-    private func shiftInView(_ base: (origin: SIMD2<Float>, size: SIMD2<Float>)) -> SIMD2<Float> {
-        let mid = base.origin + base.size * 0.5
-        let lo = -mid
-        let hi = SIMD2<Float>(Float(drawableSize.width), Float(drawableSize.height)) - mid
-        return pointwiseMin(pointwiseMax(viewShift, lo), hi)
+    /// A slide held so a band of the page (a fifth of the screen's short
+    /// side, or all of it when smaller) stays on the screen, at any zoom.
+    private func shiftInView(_ shift: SIMD2<Float>) -> SIMD2<Float> {
+        let a = fitArea()
+        let mid = a.origin + a.size * 0.5
+        let screen = SIMD2<Float>(Float(drawableSize.width), Float(drawableSize.height))
+        let half = SIMD2<Float>(Float(canvasWidth), Float(canvasHeight)) * 0.5 * fitScale(a) * viewZoom
+        let band = pointwiseMin(half, SIMD2<Float>(repeating: 0.2 * min(screen.x, screen.y)))
+        // The page's middle may go from (band - half) off the left or top
+        // to as far past the right or bottom.
+        let lo = band - half - mid, hi = screen - band + half - mid
+        return pointwiseMin(pointwiseMax(shift, lo), pointwiseMax(lo, hi))
+    }
+
+    /// Where the page's middle is on the screen (drawable pixels): the
+    /// middle of the space between the bars, slid. The page turns about it.
+    private func pageMiddle() -> SIMD2<Float> {
+        let a = fitArea()
+        return a.origin + a.size * 0.5 + shiftInView(viewShift)
     }
     private var drawableSize = CGSize.zero { didSet { if drawableSize != oldValue { onViewChanged?() } } }
 
@@ -530,6 +534,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         var bytes = 0
     }
     private var undoStack: [UndoLevel] = []
+    /// What Undo took back, newest last: the same blocks as they were just
+    /// before it (Redo restores them). Anything new that opens an undo
+    /// level clears it, here and in the document.
+    private var redoStack: [UndoLevel] = []
     private let maxUndo = StrokeDocument.undoLevels
     // Undo levels together stay under this (a block is 200 KB, so a stroke
     // across a whole 2048 x 1536 canvas holds about 150 MB); the oldest
@@ -1058,6 +1066,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         /// What Undo goes back to while it floats, oldest first.
         var history: [PieceState] = []
+        /// States Undo went back from, newest last, with the pulls torn
+        /// then (Redo goes forward to them); a new change clears them.
+        var future: [(state: PieceState, tears: [TearStroke])] = []
 
         init(source: Source, base: MTLTexture, surf: MTLTexture?, stain: MTLTexture?, lead: MTLTexture?,
              oil: MTLTexture?, mask: MTLTexture?, size: SIMD2<Float>, origin: SIMD2<Int>, pose: PiecePose) {
@@ -1302,7 +1313,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         let p = made.piece
         // The visible part of the canvas, in canvas pixels.
         let m = displayMapping()
-        let area = baseFitArea()
+        let area = fitArea()
         let lo = pointwiseMax((area.origin - m.offset) / m.scale, SIMD2<Float>(0, 0))
         let hi = pointwiseMin((area.origin + area.size - m.offset) / m.scale,
                           SIMD2<Float>(Float(canvasWidth), Float(canvasHeight)))
@@ -1377,6 +1388,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         let now = state(of: p)
         if p.history.last != now { p.history.append(now) }
         if p.history.count > 200 { p.history.removeFirst() }
+        p.future.removeAll()
     }
 
     private func state(of p: Piece) -> PieceState {
@@ -1393,9 +1405,33 @@ final class Renderer: NSObject, MTKViewDelegate {
         let now = state(of: p)
         while let last = p.history.popLast() {
             if last == now { continue }
+            p.future.append((now, p.tears))
             p.pose = last.pose
             p.style = last.style
             if last.tears < p.tears.count { retear(p, keeping: last.tears) }
+            needsPresent = true
+            return true
+        }
+        return false
+    }
+
+    /// Redo while a piece floats: forward again to how it was before the
+    /// latest Undo of its changes. False when there is nothing to redo.
+    @discardableResult
+    func redoPieceEdit() -> Bool {
+        guard let p = piece, p.ready else { return false }
+        tearEnded()
+        let now = state(of: p)
+        while let next = p.future.popLast() {
+            if next.state == now { continue }
+            if p.history.last != now { p.history.append(now) }
+            p.pose = next.state.pose
+            p.style = next.state.style
+            if next.state.tears > p.tears.count {
+                applyTears(Array(next.tears.prefix(next.state.tears)), to: p)
+            } else if next.state.tears < p.tears.count {
+                retear(p, keeping: next.state.tears)
+            }
             needsPresent = true
             return true
         }
@@ -1929,6 +1965,20 @@ final class Renderer: NSObject, MTKViewDelegate {
         enqueue(.undo)
     }
 
+    /// Puts back what the latest Undo took back. While a piece floats, its
+    /// own changes instead.
+    func redo() {
+        if piece != nil {
+            redoPieceEdit()
+            return
+        }
+        guard replay == nil else { return }
+        if strokes.isActive { strokeEnded(nil) }
+        guard document.canRedo else { return }
+        document.redo()
+        enqueue(.redo)
+    }
+
     /// Shows `doc`: reallocates the canvas for its size and redraws its
     /// strokes (a replay on a simulated clock; see `isRedrawing`). The doc
     /// becomes the one new strokes are recorded into.
@@ -2206,10 +2256,7 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     /// The middle of the area the canvas is fitted into (drawable
     /// pixels): what the page turns about.
-    private func turnPivot() -> SIMD2<Float> {
-        let a = fitArea()
-        return a.origin + a.size * 0.5
-    }
+    private func turnPivot() -> SIMD2<Float> { pageMiddle() }
 
     /// A drawable point as it would be with the page not turned.
     private func unturned(_ p: SIMD2<Float>) -> SIMD2<Float> {
@@ -2250,8 +2297,8 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     #if canImport(UIKit)
     /// The page's outline on screen (UIKit points, the canvas view's
-    /// coordinates): where it lies at zoom 1, which zoomed marks are cut
-    /// to, turned with it, its corners rounded as shown. Nil before the
+    /// coordinates): where it lies at its zoom, turned with it, its
+    /// corners rounded as shown. Nil before the
     /// canvas is laid out.
     func pageOutline(scale: CGFloat) -> UIBezierPath? {
         let f = displayFrame()
@@ -2275,124 +2322,84 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// Zoom by `factor` keeping the canvas point under `viewPoint` fixed.
     func zoom(by factor: Float, around viewPoint: CGPoint, scale: CGFloat) {
         guard canvasWidth > 0 else { return }
-        let anchor = canvasPoint(fromViewPoint: viewPoint, scale: scale)
-        let before = displayMapping()
+        let was = viewZoom
+        let c = pageMiddle(), from = shiftInView(viewShift)
         viewZoom = min(max(viewZoom * factor, 1), 16)
-        let m = displayMapping()
-        // Keep `anchor` under the fingers: shift the centre by the difference.
-        let screen = unturned(SIMD2<Float>(Float(viewPoint.x * scale), Float(viewPoint.y * scale)))
-        let centre = currentViewCenter()
-        let drift = (screen - (anchor * m.scale + m.offset)) / m.scale
-        _ = before
-        viewCenter = clampCenter(centre - drift)
+        let k = viewZoom / was
+        // Keep the page point under `viewPoint` there: the page's middle
+        // moves toward or away from it by the change in scale (the same
+        // turned or not).
+        let p = SIMD2<Float>(Float(viewPoint.x * scale), Float(viewPoint.y * scale))
+        viewShift = shiftInView(from + (p - c) * (1 - k))
         needsPresent = true
     }
 
-    /// Two fingers dragging: at zoom 1 the whole page slides on the
-    /// screen (under the bars if need be); zoomed in, the view moves
-    /// over the page inside its frame.
+    /// Two fingers dragging: the whole page slides on the screen, under
+    /// the bars if need be, zoomed or not.
     func pan(by delta: CGPoint, scale: CGFloat) {
         guard canvasWidth > 0 else { return }
         let v = SIMD2<Float>(Float(delta.x * scale), Float(delta.y * scale))
-        if !isZoomedIn {
-            let base = baseFitArea()
-            let mid = base.origin + base.size * 0.5
-            let room = SIMD2<Float>(Float(drawableSize.width), Float(drawableSize.height)) - mid
-            viewShift = pointwiseMin(pointwiseMax(shiftInView(base) + v, -mid), room)
-            needsPresent = true
-            return
-        }
-        let m = displayMapping()
-        let d = canvasDirection(fromViewVector: v) / m.scale
-        viewCenter = clampCenter(currentViewCenter() - d)
+        viewShift = shiftInView(shiftInView(viewShift) + v)
         needsPresent = true
     }
 
     /// Zoomed in past the fit (the Zoom button shows it lit). Main thread.
     var isZoomedIn: Bool { viewZoom > 1.001 }
 
-    /// The Zoom button: to 2x about the middle of what shows between the
-    /// bars, or back to the fit (the page keeps where it was slid).
+    /// The Zoom button: to 2x about the middle of the space between the
+    /// bars (or the page's own middle when the page has slid away from
+    /// it), and back the same way.
     func toggleZoom(scale: CGFloat) {
         guard canvasWidth > 0 else { return }
-        if isZoomedIn {
-            viewZoom = 1
-            viewCenter = nil
-            needsPresent = true
-            return
-        }
-        let a = baseFitArea()
-        let mid = (a.origin + a.size * 0.5) / Float(max(scale, 1e-3))
-        // About the middle of the screen, or the page's own middle when
-        // the page has slid away from it.
+        let a = fitArea()
+        let k = 1 / Float(max(scale, 1e-3))
+        let mid = (a.origin + a.size * 0.5) * k
         var at = CGPoint(x: CGFloat(mid.x), y: CGFloat(mid.y))
         if !isInsideFrame(viewPoint: at, scale: scale) {
-            let f = fitArea()
-            let c = (f.origin + f.size * 0.5) / Float(max(scale, 1e-3))
+            let c = pageMiddle() * k
             at = CGPoint(x: CGFloat(c.x), y: CGFloat(c.y))
         }
-        zoom(by: 2 / viewZoom, around: at, scale: scale)
+        zoom(by: isZoomedIn ? 1 / viewZoom : 2 / viewZoom, around: at, scale: scale)
     }
 
+    /// Back to the whole page fitted between the bars, not slid (the
+    /// turn is left as it is).
     func resetView() {
         viewZoom = 1
-        viewCenter = nil
         viewShift = SIMD2<Float>(0, 0)
         needsPresent = true
     }
 
-    private func currentViewCenter() -> SIMD2<Float> {
-        viewCenter ?? SIMD2<Float>(Float(canvasWidth), Float(canvasHeight)) * 0.5
-    }
-
-    private func clampCenter(_ c: SIMD2<Float>) -> SIMD2<Float> {
-        // What shows is cut to the page's place at zoom 1, so the centre
-        // may go as far as keeps that place filled with canvas (the same
-        // turned or not).
-        let size = SIMD2<Float>(Float(canvasWidth), Float(canvasHeight))
-        let half = size * 0.5 / max(viewZoom, 1)
-        var out = c
-        for i in 0..<2 {
-            out[i] = size[i] <= 2 * half[i] ? size[i] * 0.5 : min(max(c[i], half[i]), size[i] - half[i])
-        }
-        return out
-    }
-
-    /// Canvas -> drawable mapping: aspect fit into the area inside the
-    /// insets, times the zoom, centred on that area's centre.
+    /// Canvas -> drawable mapping, before the turn: aspect fit into the
+    /// area inside the insets, times the zoom, the page's middle at
+    /// pageMiddle().
     private func displayMapping() -> (scale: Float, offset: SIMD2<Float>) {
         let dw = Float(drawableSize.width), dh = Float(drawableSize.height)
         guard canvasWidth > 0, dw > 0, dh > 0 else { return (1, SIMD2<Float>(0, 0)) }
-        let area = fitArea()
-        let s = fitScale(area) * viewZoom
-        let centre = viewCenter ?? SIMD2<Float>(Float(canvasWidth), Float(canvasHeight)) * 0.5
-        let off = area.origin + area.size * 0.5 - centre * s
-        return (s, off)
+        let s = fitScale(fitArea()) * viewZoom
+        let centre = SIMD2<Float>(Float(canvasWidth), Float(canvasHeight)) * 0.5
+        return (s, pageMiddle() - centre * s)
     }
 
-    /// Drawable pixels per canvas pixel at zoom 1: the whole page fits
-    /// the area, turned as it is.
+    /// Drawable pixels per canvas pixel at zoom 1: the whole page, square
+    /// to the screen, fits the area. Turning doesn't change it (a turned
+    /// page's corners go under the bars).
     private func fitScale(_ area: (origin: SIMD2<Float>, size: SIMD2<Float>)) -> Float {
         let w = Float(canvasWidth), h = Float(canvasHeight)
-        let c = abs(cos(viewTurn)), s = abs(sin(viewTurn))
-        return min(area.size.x / max(w * c + h * s, 1), area.size.y / max(w * s + h * c, 1))
+        return min(area.size.x / max(w, 1), area.size.y / max(h, 1))
     }
 
-    /// Where the canvas sits in the drawable at zoom 1 (x0, y0, x1, y1),
-    /// before the turn:
-    /// the boundary it stays inside when zoomed.
+    /// Where the page lies in the drawable (x0, y0, x1, y1), before the
+    /// turn, at its zoom: nothing outside it is shown.
     private func displayFrame() -> SIMD4<Float> {
         let dw = Float(drawableSize.width), dh = Float(drawableSize.height)
         guard canvasWidth > 0, canvasHeight > 0, dw > 0, dh > 0 else { return SIMD4<Float>(0, 0, 0, 0) }
-        let area = fitArea()
-        let s = fitScale(area)
-        let size = SIMD2<Float>(Float(canvasWidth), Float(canvasHeight)) * s
-        let lo = area.origin + (area.size - size) * 0.5
-        return SIMD4<Float>(lo.x, lo.y, lo.x + size.x, lo.y + size.y)
+        let m = displayMapping()
+        let size = SIMD2<Float>(Float(canvasWidth), Float(canvasHeight)) * m.scale
+        return SIMD4<Float>(m.offset.x, m.offset.y, m.offset.x + size.x, m.offset.y + size.y)
     }
 
-    /// Whether a view point (UIKit points) is inside the canvas's boundary
-    /// at zoom 1, the part of the screen where it is shown.
+    /// Whether a view point (UIKit points) is on the page as it is shown.
     func isInsideFrame(viewPoint p: CGPoint, scale: CGFloat) -> Bool {
         let f = displayFrame()
         guard f.z > f.x else { return true }
@@ -2628,7 +2635,12 @@ final class Renderer: NSObject, MTKViewDelegate {
                 metrics?.touchdowns.removeAll()
                 compute?.endEncoding()
                 compute = nil
-                undoLast(cb, now: now)
+                undoLast(cb, now: now, keepRedo: true)
+            case .redo:
+                metrics?.touchdowns.removeAll()
+                compute?.endEncoding()
+                compute = nil
+                redoLast(cb, now: now)
             case .surface(let next):
                 // Only the paper changes; strokes, wet ink and undo remain.
                 surface = next
@@ -2640,6 +2652,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 metrics?.touchdowns.removeAll()
                 undoStack.forEach(recycle)
                 undoStack.removeAll()
+                dropRedo()
                 encodeClear(encoder())
                 inkTiles.reset()
                 oilTiles.clear()
@@ -2661,6 +2674,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 }
                 undoStack.forEach(recycle)
                 undoStack.removeAll()
+                dropRedo()
                 encodePaper(encoder())
                 encodeClear(encoder())
                 inkTiles.reset()
@@ -2669,7 +2683,6 @@ final class Renderer: NSObject, MTKViewDelegate {
                 contentBlocks.clear()
                 movePaper = nil; moveMarks = nil; moveShift = nil
                 viewZoom = 1
-                viewCenter = nil
                 viewShift = SIMD2<Float>(0, 0)
                 needsFullComposite = true
                 startReplay(doc)
@@ -2687,6 +2700,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 }
                 undoStack.forEach(recycle)
                 undoStack.removeAll()
+                dropRedo()
                 encodePaper(encoder())
                 encodeClear(encoder())
                 compute?.endEncoding()
@@ -2697,7 +2711,6 @@ final class Renderer: NSObject, MTKViewDelegate {
                 contentBlocks.clear()
                 movePaper = nil; moveMarks = nil; moveShift = nil
                 viewZoom = 1
-                viewCenter = nil
                 viewShift = SIMD2<Float>(0, 0)
                 needsFullComposite = true
                 needsPresent = true
@@ -4019,6 +4032,11 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
 
     private func openUndoLevel() {
+        // Something new: what was undone can't come back.
+        if !redoStack.isEmpty {
+            dropRedo()
+            document.clearRedo()
+        }
         if undoStack.count >= maxUndo { recycle(undoStack.removeFirst()) }
         undoStack.append(UndoLevel(blocks: Array(repeating: nil, count: blockGrid.count)))
     }
@@ -4040,7 +4058,9 @@ final class Renderer: NSObject, MTKViewDelegate {
                 // An incomplete snapshot cannot be restored safely.
                 undoStack.forEach(recycle)
                 undoStack.removeAll()
+                dropRedo()
                 document.dropOldestUndo(Int.max)
+                document.clearRedo()
                 break
             }
             undoStack[level].saved.append(block)
@@ -4053,6 +4073,11 @@ final class Renderer: NSObject, MTKViewDelegate {
         // whose undoable events match these levels oldest to newest.
         // Short of memory, they are freed rather than kept as spares.
         var total = undoStack.reduce(0) { $0 + $1.bytes }
+        // Redo's copies go first.
+        if !redoStack.isEmpty, Self.memoryIsShort || total + redoStack.reduce(0, { $0 + $1.bytes }) > undoBudget {
+            dropRedo()
+            document.clearRedo()
+        }
         while undoStack.count > 1 {
             let short = Self.memoryIsShort
             guard short || total > undoBudget else { break }
@@ -4092,8 +4117,74 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
     }
 
-    private func undoLast(_ cb: MTLCommandBuffer, now: Double) {
+    /// Undo: the newest level's blocks go back as they were. With
+    /// `keepRedo` (the user's Undo, not a lift taken back), those blocks
+    /// as they are now are kept first, for Redo.
+    private func undoLast(_ cb: MTLCommandBuffer, now: Double, keepRedo: Bool = false) {
         guard let level = undoStack.popLast() else { return }
+        if keepRedo {
+            if let back = copyBlocks(level.saved, cb: cb) {
+                redoStack.append(back)
+            } else {
+                dropRedo()
+                document.clearRedo()
+            }
+        }
+        restoreBlocks(of: level, cb: cb, now: now)
+        // The restore copies are encoded before these buffers can be reused.
+        recycle(level)
+    }
+
+    /// Redo: the blocks the latest Undo restored go back to how they were
+    /// before it, and an undo level holding them as they are now opens
+    /// again (the document has put the event back as undoable).
+    private func redoLast(_ cb: MTLCommandBuffer, now: Double) {
+        guard let level = redoStack.popLast() else { return }
+        if let back = copyBlocks(level.saved, cb: cb) {
+            if undoStack.count >= maxUndo { recycle(undoStack.removeFirst()) }
+            undoStack.append(back)
+        } else {
+            // No room to keep Undo in step: none of it is kept.
+            undoStack.forEach(recycle)
+            undoStack.removeAll()
+            document.dropOldestUndo(Int.max)
+        }
+        restoreBlocks(of: level, cb: cb, now: now)
+        recycle(level)
+    }
+
+    private func dropRedo() {
+        redoStack.forEach(recycle)
+        redoStack.removeAll()
+    }
+
+    /// A level holding `blocks` of the canvas as they are now; nil when
+    /// there is no memory for it.
+    private func copyBlocks(_ blocks: [Int], cb: MTLCommandBuffer) -> UndoLevel? {
+        var level = UndoLevel(blocks: Array(repeating: nil, count: blockGrid.count))
+        let layers = undoLayers
+        let bytes = layers.reduce(0) { $0 + $1.bytes } * undoBlockSize * undoBlockSize
+        for block in blocks where level.blocks[block] == nil {
+            guard let buffer = spareBlocks.popLast() ?? device.makeBuffer(length: bytes, options: .storageModePrivate) else {
+                recycle(level)
+                return nil
+            }
+            level.saved.append(block)
+            level.blocks[block] = buffer
+            level.bytes += bytes
+        }
+        guard !level.saved.isEmpty, let blit = cb.makeBlitCommandEncoder() else { return level }
+        for block in level.saved {
+            transferBlock(block, buffer: level.blocks[block]!, layers: layers, blit: blit, restore: false)
+        }
+        blit.endEncoding()
+        return level
+    }
+
+    /// Copies a level's blocks back onto the canvas (in an encoder of its
+    /// own, after any copy just made of the same blocks).
+    private func restoreBlocks(of level: UndoLevel, cb: MTLCommandBuffer, now: Double) {
+        guard !level.saved.isEmpty else { return }
         let layers = undoLayers
         let blit = cb.makeBlitCommandEncoder()!
         for block in level.saved {
@@ -4107,8 +4198,6 @@ final class Renderer: NSObject, MTKViewDelegate {
             grid.forEachTile(rect, margin: 1) { dirty.insert($0) }
         }
         blit.endEncoding()
-        // The restore copies are encoded before these buffers can be reused.
-        recycle(level)
     }
 
     // MARK: - Saved canvas

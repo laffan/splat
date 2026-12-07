@@ -241,6 +241,9 @@ final class CanvasViewController: UIViewController {
     private var moveButton = UIButton()
     /// Zoom, under Move: the page at 2x and back.
     private var zoomButton = UIButton()
+    /// The page's angle, over the sidebar while it is turned; a tap puts
+    /// the page back square at its whole size.
+    private let turnLabel = UIButton(configuration: .plain())
     /// The scissors: an outline drawn on the canvas cuts out the marks in
     /// it, which then float to be moved, turned and scaled (as a pasted or
     /// dropped image does) until they are placed.
@@ -329,6 +332,10 @@ final class CanvasViewController: UIViewController {
         let undoTap = UITapGestureRecognizer(target: self, action: #selector(twoFingerTapped))
         undoTap.numberOfTouchesRequired = 2
         undoTap.require(toFail: pan)
+        // Three-finger tap: redo.
+        let redoTap = UITapGestureRecognizer(target: self, action: #selector(threeFingerTapped))
+        redoTap.numberOfTouchesRequired = 3
+        redoTap.require(toFail: pan)
         // One finger held still: the eyedropper.
         let hold = UILongPressGestureRecognizer(target: self, action: #selector(longPressed(_:)))
         hold.minimumPressDuration = 0.45
@@ -338,14 +345,15 @@ final class CanvasViewController: UIViewController {
         // (it is not zoomed while it turns; see turned(_:)).
         let twist = UIRotationGestureRecognizer(target: self, action: #selector(turned(_:)))
         undoTap.require(toFail: twist)
-        for g in [pan, twist, undoTap, hold] as [UIGestureRecognizer] {
+        redoTap.require(toFail: twist)
+        for g in [pan, twist, undoTap, redoTap, hold] as [UIGestureRecognizer] {
             g.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
             // A finger dragging with the move tool ends the move as it lifts,
             // not once these have given up on it.
             g.delaysTouchesEnded = false
             cv.addGestureRecognizer(g)
         }
-        canvasGestures = [pan, twist, undoTap, hold]
+        canvasGestures = [pan, twist, undoTap, redoTap, hold]
         zoomGestures = [pan, twist]
         cv.onCut = { [weak self] outline in self?.cut(outline) }
         cv.onStroke = { [weak self] in self?.strokeStarted() }
@@ -362,6 +370,7 @@ final class CanvasViewController: UIViewController {
         pieceOverlay.onTear = { [weak self] in self?.toggleTearing() }
         pieceOverlay.onGuide = { [weak self] in self?.createGuide() }
         pieceOverlay.onUndo = { [weak self] in self?.undoTapped() }
+        pieceOverlay.onRedo = { [weak self] in self?.redoTapped() }
         guideOverlay.renderer = r
         guideOverlay.frame = cv.bounds
         guideOverlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -372,12 +381,12 @@ final class CanvasViewController: UIViewController {
             if Thread.isMainThread {
                 self?.guideOverlay.refresh()
                 self?.updateChipMask()
-                self?.updateZoomButton()
+                self?.updateViewControls()
             } else {
                 DispatchQueue.main.async {
                     self?.guideOverlay.refresh()
                     self?.updateChipMask()
-                    self?.updateZoomButton()
+                    self?.updateViewControls()
                 }
             }
         }
@@ -1285,6 +1294,23 @@ final class CanvasViewController: UIViewController {
         view.addSubview(sidebarClip)
         sidebarClip.addSubview(sidebar)
         sidebarView = sidebar
+        // The page's angle rides just above the sidebar's top, but never
+        // under the top bar (over Move, if the sidebar has slid that high).
+        var turnConfig = UIButton.Configuration.plain()
+        turnConfig.baseForegroundColor = UIColor(white: 0.3, alpha: 1)
+        turnConfig.contentInsets = NSDirectionalEdgeInsets(top: 2, leading: 4, bottom: 2, trailing: 4)
+        turnConfig.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { a in
+            var a = a
+            a.font = UIFont.monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
+            return a
+        }
+        turnLabel.configuration = turnConfig
+        turnLabel.accessibilityLabel = "Page angle"
+        turnLabel.accessibilityHint = "Puts the page back square, at its whole size"
+        turnLabel.addAction(UIAction { [weak self] _ in self?.squareUpView() }, for: .touchUpInside)
+        turnLabel.isHidden = true
+        turnLabel.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(turnLabel)
         let area = UILayoutGuide()
         view.addLayoutGuide(area)
         sidebarArea = area
@@ -1305,6 +1331,13 @@ final class CanvasViewController: UIViewController {
             sidebarClip.trailingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: 12),
             sidebar.leadingAnchor.constraint(equalTo: sidebarClip.leadingAnchor),
             top,
+            {
+                let c = turnLabel.bottomAnchor.constraint(equalTo: palette.topAnchor, constant: -2)
+                c.priority = .defaultHigh
+                return c
+            }(),
+            turnLabel.topAnchor.constraint(greaterThanOrEqualTo: panel.bottomAnchor, constant: 2),
+            turnLabel.centerXAnchor.constraint(equalTo: toolList.centerXAnchor),
             // The presets fill the space down to the bottom, wherever the
             // sidebar is, and scroll on their own when there are more.
             sidebar.bottomAnchor.constraint(equalTo: area.bottomAnchor),
@@ -2199,14 +2232,21 @@ final class CanvasViewController: UIViewController {
     }
 
     override var keyCommands: [UIKeyCommand]? {
-        guard placing else { return super.keyCommands }
+        // Command-Z undoes and Command-Shift-Z redoes, on the canvas and
+        // while a piece floats.
+        let undo = UIKeyCommand(input: "z", modifierFlags: .command, action: #selector(undoKey))
+        undo.discoverabilityTitle = "Undo"
+        let redo = UIKeyCommand(input: "z", modifierFlags: [.command, .shift], action: #selector(redoKey))
+        redo.discoverabilityTitle = "Redo"
+        guard placing else {
+            guard canvasShowing, presentedViewController == nil else { return super.keyCommands }
+            return (super.keyCommands ?? []) + [undo, redo]
+        }
         let place = UIKeyCommand(input: "\r", modifierFlags: [], action: #selector(placeKey))
         place.discoverabilityTitle = "Place"
         let cancel = UIKeyCommand(input: UIKeyCommand.inputEscape, modifierFlags: [], action: #selector(cancelKey))
         cancel.discoverabilityTitle = "Cancel"
-        let undo = UIKeyCommand(input: "z", modifierFlags: .command, action: #selector(undoKey))
-        undo.discoverabilityTitle = "Undo"
-        guard renderer?.pieceIsCut == true else { return [place, cancel, undo] }
+        guard renderer?.pieceIsCut == true else { return [place, cancel, undo, redo] }
         // Cut marks: Delete removes them, Command-D copies them.
         let remove = UIKeyCommand(input: "\u{8}", modifierFlags: [], action: #selector(removeKey))
         remove.discoverabilityTitle = "Remove"
@@ -2214,10 +2254,17 @@ final class CanvasViewController: UIViewController {
         copy.discoverabilityTitle = "Copy"
         let cut = UIKeyCommand(input: "x", modifierFlags: .command, action: #selector(cutKey))
         cut.discoverabilityTitle = "Cut"
-        return [place, cancel, undo, copy, cut, remove]
+        return [place, cancel, undo, redo, copy, cut, remove]
     }
 
-    @objc private func undoKey() { undoTapped() }
+    @objc private func undoKey() {
+        guard placing || (editsEnabled && canvasView?.isDrawing != true) else { return }
+        undoTapped()
+    }
+    @objc private func redoKey() {
+        guard placing || (editsEnabled && canvasView?.isDrawing != true) else { return }
+        redoTapped()
+    }
 
     @objc private func placeKey() { finishPlacing(apply: true) }
     @objc private func cancelKey() { finishPlacing(apply: false) }
@@ -2947,6 +2994,49 @@ final class CanvasViewController: UIViewController {
         if !opening { stripOpening = nil }
     }
 
+    /// A copy of a page, put after it; the open page is saved first and
+    /// stays open.
+    private func duplicatePage(_ id: UUID) {
+        guard let r = renderer, !opening else { return }
+        if id == r.latestDocument.id {
+            finishPlacing(apply: true)
+            autosave(force: true)
+        }
+        library.duplicatePage(id) { [weak self] copy in
+            guard let self = self else { return }
+            if copy == nil {
+                self.showMessage("Can't Duplicate", "The page could not be read.")
+            }
+            self.refreshPageStrip()
+        }
+    }
+
+    /// Clears a page after asking: all its strokes go (Undo can't bring
+    /// them back). The open page is cleared as Clear Drawing clears it.
+    private func confirmClearPage(_ id: UUID) {
+        guard let n = library.notebook(ofPage: id), let i = n.pages.firstIndex(of: id) else { return }
+        let alert = UIAlertController(title: "Clear page \(i + 1)?",
+                                      message: "Its strokes are removed. This can't be undone.",
+                                      preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Clear", style: .destructive) { [weak self] _ in
+            guard let self = self, let r = self.renderer, !self.opening else { return }
+            if id == r.latestDocument.id {
+                self.clearTapped()
+                return
+            }
+            self.library.clearPage(id) { [weak self] cleared in
+                guard let self = self else { return }
+                self.canvasSavedAt[id] = nil
+                self.canvasSavedWet.remove(id)
+                self.pageThumbs[id] = nil
+                if !cleared { self.showMessage("Can't Clear", "The page could not be read.") }
+                self.refreshPageStrip()
+            }
+        })
+        present(alert, animated: true)
+    }
+
     /// Deletes a page after asking; an open page gives way to its neighbour.
     private func confirmDeletePage(_ id: UUID) {
         guard let n = library.notebook(ofPage: id), n.pages.count > 1,
@@ -3053,14 +3143,20 @@ final class CanvasViewController: UIViewController {
             }
             b.accessibilityLabel = "Page \(i + 1)" + (isCurrent ? ", open" : "")
             b.addAction(UIAction { [weak self] _ in self?.openPage(id) }, for: .touchUpInside)
-            // Hold a page for Delete (not the last one).
+            // Hold a page for Duplicate, Clear and Delete (not the last one).
+            var actions: [UIMenuElement] = [
+                UIAction(title: "Duplicate Page", image: UIImage(systemName: "plus.square.on.square")) {
+                    [weak self] _ in self?.duplicatePage(id)
+                },
+                UIAction(title: "Clear Page", image: UIImage(systemName: "eraser"), attributes: .destructive) {
+                    [weak self] _ in self?.confirmClearPage(id)
+                },
+            ]
             if n.pages.count > 1 {
-                b.menu = UIMenu(children: [
-                    UIAction(title: "Delete Page", image: UIImage(systemName: "trash"), attributes: .destructive) {
-                        [weak self] _ in self?.confirmDeletePage(id)
-                    },
-                ])
+                actions.append(UIAction(title: "Delete Page", image: UIImage(systemName: "trash"),
+                                        attributes: .destructive) { [weak self] _ in self?.confirmDeletePage(id) })
             }
+            b.menu = UIMenu(children: actions)
             pageStack.addArrangedSubview(cell)
             if isCurrent { current = cell }
         }
@@ -3330,7 +3426,30 @@ final class CanvasViewController: UIViewController {
     private func toggleZoom() {
         guard let cv = canvasView, let r = renderer else { return }
         r.toggleZoom(scale: cv.contentScaleFactor)
+        updateViewControls()
+    }
+
+    /// The angle at the top of the sidebar: back to the page square, at
+    /// its whole size, between the bars.
+    private func squareUpView() {
+        guard let r = renderer else { return }
+        r.resetView()
+        r.viewTurn = 0
+        updateViewControls()
+    }
+
+    /// Zoom lit while zoomed in; the page's angle shown while it is turned.
+    private func updateViewControls() {
         updateZoomButton()
+        let t = renderer?.viewTurn ?? 0
+        turnLabel.isHidden = t == 0
+        if t != 0 {
+            let degrees = Int((atan2(sin(t), cos(t)) * 180 / .pi).rounded())
+            var config = turnLabel.configuration
+            config?.title = "\(degrees)°"
+            turnLabel.configuration = config
+            turnLabel.accessibilityValue = "\(degrees) degrees"
+        }
     }
 
     /// Zoom lit (and its icon a minus) while the page is zoomed in.
@@ -3348,8 +3467,6 @@ final class CanvasViewController: UIViewController {
     }
 
     private var turnStart: Float = 0
-    /// Turns within this of square snap to it.
-    private static let turnSnap: Float = 6 * .pi / 180
 
     @objc private func turned(_ g: UIRotationGestureRecognizer) {
         guard let r = renderer else { return }
@@ -3357,21 +3474,14 @@ final class CanvasViewController: UIViewController {
         case .began:
             turnStart = r.viewTurn
         case .changed:
-            r.viewTurn = Self.snappedTurn(turnStart + Float(g.rotation))
+            r.viewTurn = turnStart + Float(g.rotation)
         default:
             // Kept between -pi and pi.
-            var t = Self.snappedTurn(turnStart + Float(g.rotation))
+            var t = turnStart + Float(g.rotation)
             t = atan2(sin(t), cos(t))
             if abs(t) < 1e-4 { t = 0 }
             r.viewTurn = t
         }
-    }
-
-    /// A turn near a quarter turn is that quarter turn.
-    private static func snappedTurn(_ t: Float) -> Float {
-        let quarter = Float.pi / 2
-        let nearest = (t / quarter).rounded() * quarter
-        return abs(t - nearest) < turnSnap ? nearest : t
     }
 
     /// Opening another notebook or scrap squares the page up again
@@ -3415,6 +3525,27 @@ final class CanvasViewController: UIViewController {
         guard canvasView?.isDrawing != true, editsEnabled else { return }
         undoTapped()
     }
+
+    /// Redo: what the latest Undo took back comes back (while a piece
+    /// floats, its own latest undone change).
+    @objc private func redoTapped() {
+        guard let r = renderer else { return }
+        r.redo()
+        if placing, r.isPlacing {
+            pieceOverlay.update(cut: r.pieceIsCut, copied: r.pieceIsCopied, tearing: r.isTearing,
+                                guide: r.pieceIsGuide)
+            pieceOverlay.pieceChanged()
+        }
+    }
+
+    @objc private func threeFingerTapped() {
+        guard canvasView?.isDrawing != true, editsEnabled else { return }
+        redoTapped()
+    }
+
+    // The system's own three-finger undo and redo (and its menu) would
+    // answer the same touches as the canvas's three-finger tap.
+    override var editingInteractionConfiguration: UIEditingInteractionConfiguration { .none }
     @objc private func dryTapped() { renderer?.dryAll() }
 
     // MARK: - Eyedropper
