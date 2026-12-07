@@ -765,7 +765,9 @@ final class CanvasViewController: UIViewController {
         layoutRecentColors()
     }
 
-    /// Centred under the tray's bottom edge, their tops tucked under it.
+    /// Centred under the tray's bottom edge as it sits in the bar, their
+    /// tops tucked under it. They stay put while the tray is pulled down
+    /// (it covers them) or pushed up.
     private func layoutRecentColors() {
         guard let tray = mixingTray else { return }
         let n = CGFloat(recentColors.count)
@@ -773,7 +775,7 @@ final class CanvasViewController: UIViewController {
         recentColorHolder.isHidden = hidden
         guard !hidden else { return }
         let w = n * Self.recentChip + max(n - 1, 0) * recentColorStack.spacing
-        let frame = CGRect(x: (tray.frame.midX - w / 2).rounded(), y: tray.bottomEdge - Self.recentTuck,
+        let frame = CGRect(x: (tray.frame.midX - w / 2).rounded(), y: tray.restingBottomEdge - Self.recentTuck,
                            width: w, height: Self.recentChip)
         if recentColorHolder.frame != frame {
             recentColorHolder.frame = frame
@@ -3950,42 +3952,59 @@ final class CanvasViewController: UIViewController {
     /// nothing else is opening or importing.
     @objc private func incomingFileArrived() {
         guard IncomingFiles.pending.first != nil else { return }
-        guard renderer != nil, !opening, !importing else {
+        // (Nor while a message is up: the next file waits for it to be read.)
+        guard renderer != nil, !opening, !importing, !(presentedViewController is UIAlertController) else {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.incomingFileArrived() }
             return
         }
-        guard let url = IncomingFiles.take() else { return }
-        let ext = url.pathExtension.lowercased()
-        guard ext == "psd" || ext == "psb" else {
-            Self.removeInboxCopy(url)
-            showMessage("Could not import", "Splat opens Photoshop files (.psd) from other apps.")
+        guard let item = IncomingFiles.take() else { return }
+        Self.removeInboxCopy(item.original)
+        let shown = item.ext.isEmpty ? item.name : "\(item.name).\(item.ext)"
+        // A menu or sheet left open would stand in the way of a message or
+        // of opening it.
+        if presentedViewController != nil { dismiss(animated: false) }
+        guard let copy = item.copy else {
+            showMessage("Could not import", "Splat could not read “\(shown)”."
+                        + (item.failure.map { " \($0)" } ?? ""))
             incomingFileArrived()
             return
         }
-        // A menu or sheet left open would stand in the way of opening it.
-        if presentedViewController != nil { dismiss(animated: false) }
-        importPhotoshop(at: url)
+        // Known by its first bytes, not its name.
+        guard IncomingFiles.isPhotoshop(copy) else {
+            try? FileManager.default.removeItem(at: copy)
+            showMessage("Could not import", "“\(shown)” is not a Photoshop file. Splat opens Photoshop files (.psd) from other apps.")
+            incomingFileArrived()
+            return
+        }
+        importPhotoshop(at: copy, name: item.name, removeAfter: true)
     }
 
     /// iPadOS hands Splat a copy of a shared file in Documents/Inbox;
     /// once read, the copy is not needed.
     private static func removeInboxCopy(_ url: URL) {
         guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
-        let inbox = docs.appendingPathComponent("Inbox", isDirectory: true).standardizedFileURL.path
-        guard url.standardizedFileURL.path.hasPrefix(inbox + "/") else { return }
+        // Resolved, so /private/var and /var compare alike.
+        let inbox = docs.appendingPathComponent("Inbox", isDirectory: true).resolvingSymlinksInPath().path
+        guard url.resolvingSymlinksInPath().path.hasPrefix(inbox + "/") else { return }
         try? FileManager.default.removeItem(at: url)
     }
 
     /// Reads a Photoshop file and makes a layered scrap of it, then opens it.
-    fileprivate func importPhotoshop(at url: URL) {
-        guard renderer != nil, !opening, !importing else { return }
+    /// `name`: the scrap's name (the file's own, by default); `removeAfter`:
+    /// the file is Splat's own copy, deleted once read.
+    fileprivate func importPhotoshop(at url: URL, name: String? = nil, removeAfter: Bool = false) {
+        guard renderer != nil, !opening, !importing else {
+            if removeAfter { try? FileManager.default.removeItem(at: url) }
+            return
+        }
         importing = true
-        let name = url.deletingPathExtension().lastPathComponent
+        let name = name ?? url.deletingPathExtension().lastPathComponent
         browser?.setBusy("Reading \(name)")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let access = url.startAccessingSecurityScopedResource()
             let result = Result { try PSDFile.read(try Data(contentsOf: url, options: .mappedIfSafe)) }
             if access { url.stopAccessingSecurityScopedResource() }
+            if removeAfter { try? FileManager.default.removeItem(at: url) }
             Self.removeInboxCopy(url)
             DispatchQueue.main.async { self?.finishImport(result, name: name) }
         }
@@ -4395,7 +4414,7 @@ enum PaperPresets {
                           : UIColor(red: 0.62, green: 0.65, blue: 0.70, alpha: 1))
                 : (p.dark ? UIColor(red: 0.24, green: 0.33, blue: 0.42, alpha: 1)
                           : UIColor(red: 0.56, green: 0.74, blue: 0.88, alpha: 1))
-            rule.set()
+            rule.withAlphaComponent(CGFloat(p.patternOpacity) / 100).set()
             g.setLineWidth(0.75)
             let pitch = 8 * CGFloat(p.spacingScale)
             switch p.pattern {
@@ -4461,6 +4480,9 @@ final class PaperControls: NSObject {
     private let spacingSlider = UISlider()
     private let spacingLabel = UILabel()
     private var spacingRow = UIView()
+    private let opacitySlider = UISlider()
+    private let opacityLabel = UILabel()
+    private var opacityRow = UIView()
     private let toneControl = UISegmentedControl(items: ["Light", "Dark"])
     private let presetStack = UIStackView()
     private let presetEmpty = UILabel()
@@ -4468,9 +4490,11 @@ final class PaperControls: NSObject {
 
     var isEnabled = true {
         didSet {
-            let controls: [UIControl] = [hueSlider, tintSlider, grainSlider, spacingSlider, patternControl, toneControl]
+            let controls: [UIControl] = [hueSlider, tintSlider, grainSlider, spacingSlider, opacitySlider,
+                                         patternControl, toneControl]
             for c in controls { c.isEnabled = isEnabled }
             spacingSlider.isEnabled = isEnabled && surface.pattern != .none
+            opacitySlider.isEnabled = isEnabled && surface.pattern != .none
             presetStack.isUserInteractionEnabled = isEnabled
         }
     }
@@ -4570,11 +4594,18 @@ final class PaperControls: NSObject {
         spacingLabel.font = .monospacedDigitSystemFont(ofSize: 13, weight: .regular)
         spacingLabel.textAlignment = .right
         spacingLabel.widthAnchor.constraint(equalToConstant: 48).isActive = true
-        spacingRow = Self.row([Self.caption("Spacing"), spacingSlider, spacingLabel])
-        page(patternPage, [patternControl, spacingRow])
+        spacingRow = Self.row([Self.caption("Spacing", width: 58), spacingSlider, spacingLabel])
+        // How strongly the pattern is printed.
+        opacitySlider.minimumValue = 0
+        opacitySlider.maximumValue = 100
+        opacityLabel.font = .monospacedDigitSystemFont(ofSize: 13, weight: .regular)
+        opacityLabel.textAlignment = .right
+        opacityLabel.widthAnchor.constraint(equalToConstant: 48).isActive = true
+        opacityRow = Self.row([Self.caption("Opacity", width: 58), opacitySlider, opacityLabel])
+        page(patternPage, [patternControl, spacingRow, opacityRow])
         patternPage.spacing = 14
 
-        for s in [hueSlider, tintSlider, grainSlider, spacingSlider] {
+        for s in [hueSlider, tintSlider, grainSlider, spacingSlider, opacitySlider] {
             s.addTarget(self, action: #selector(changed), for: .valueChanged)
         }
         patternControl.addTarget(self, action: #selector(changed), for: .valueChanged)
@@ -4645,6 +4676,7 @@ final class PaperControls: NSObject {
         grainSlider.value = Float(surface.grain)
         patternControl.selectedSegmentIndex = surface.pattern.rawValue
         spacingSlider.value = Float(surface.spacing)
+        opacitySlider.value = Float(surface.patternOpacity)
         toneControl.selectedSegmentIndex = surface.dark ? 1 : 0
         refreshLabels()
     }
@@ -4652,10 +4684,13 @@ final class PaperControls: NSObject {
     private func refreshLabels() {
         tintSwatch.backgroundColor = PaperPresets.paperColor(surface)
         spacingLabel.text = String(format: "%.2g×", surface.spacingScale)
+        opacityLabel.text = "\(surface.patternOpacity)%"
         spacingSlider.isEnabled = isEnabled && surface.pattern != .none
+        opacitySlider.isEnabled = isEnabled && surface.pattern != .none
         let hide = surface.pattern == .none
         if spacingRow.isHidden != hide {
             spacingRow.isHidden = hide
+            opacityRow.isHidden = hide
             onResize?()
         }
     }
@@ -4665,7 +4700,8 @@ final class PaperControls: NSObject {
                                pattern: SurfaceKind.Pattern(rawValue: patternControl.selectedSegmentIndex) ?? .none,
                                spacing: Int(spacingSlider.value.rounded()),
                                hue: Int(hueSlider.value.rounded()), tint: Int(tintSlider.value.rounded()),
-                               dark: toneControl.selectedSegmentIndex == 1)
+                               dark: toneControl.selectedSegmentIndex == 1,
+                               patternOpacity: Int(opacitySlider.value.rounded()))
         guard next != surface else { return }
         surface = next
         refreshLabels()
@@ -5121,8 +5157,9 @@ final class MixingTray: UIView, UIGestureRecognizerDelegate {
     /// height: kept as they are when it is narrowed or widened.
     private static let capFraction: CGFloat = 0.22
     /// The well's edge, in from the picture's edge, as a share of its
-    /// height: past the red rim (measured on the picture: 21 of 638 pixels).
-    private static let rimFraction: Float = 0.045
+    /// height: the red rim's inner edge (measured on the picture: 21 of
+    /// 638 pixels), so paint goes everywhere inside the rim.
+    private static let rimFraction: Float = 21.0 / 638.0
 
     init?(device: MTLDevice) {
         guard let r = Renderer(device: device) else { return nil }
@@ -5206,8 +5243,7 @@ final class MixingTray: UIView, UIGestureRecognizerDelegate {
             _ = renderer.newDocument(scale: 1, name: "Mixing tray", size: SIMD2<Float>(Float(pw), Float(ph)))
             sampleRing.isHidden = true
             // The well inside the red rim (the rim is about 3.3% of the
-            // picture's height thick, its inner corners rounded about 15%;
-            // kept a little further in).
+            // picture's height thick, its inner corners rounded about 15%).
             let H = Float(ph)
             let inset = H * Self.rimFraction
             renderer.well = (SIMD4<Float>(inset, inset, Float(pw) - inset, H - inset), H * 0.14)
@@ -5224,6 +5260,9 @@ final class MixingTray: UIView, UIGestureRecognizerDelegate {
 
     /// Where the tray's bottom edge shows, in its superview.
     var bottomEdge: CGFloat { frame.maxY - Self.inset + min(pull, 0) }
+    /// Where its bottom edge shows when it sits in the bar, neither pulled
+    /// down nor pushed up.
+    var restingBottomEdge: CGFloat { frame.minY + barHeight - Self.inset }
 
     private var maxPull: CGFloat { max(trayHeight + 2 * Self.inset - barHeight, 0) }
 

@@ -375,9 +375,15 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
     private let gridLayer = CAShapeLayer()
     private let handleLayer = CAShapeLayer()
     private let repeatLayer = CAShapeLayer()
-    /// Lines between the copies' middles, and the blue dots on them.
+    /// Lines between the copies' middles, and the blue dot of the copy
+    /// hovered over (or being dragged).
     private let meshLayer = CAShapeLayer()
     private let dotLayer = CAShapeLayer()
+    /// Red rings round the copies dragged in Distort, and the X on one
+    /// hovered over (a tap there lets it go back to the grid).
+    private let pinLayer = CAShapeLayer()
+    /// Where the Pencil or pointer hovers (view points), if it does.
+    private var hoverPoint: CGPoint?
     /// The piece's corners in view points (clockwise from its top left),
     /// the grid of copies' outer corners (the same with no copies), and
     /// the outline round all the copies.
@@ -444,9 +450,20 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         dotLayer.shadowOpacity = 0.35
         dotLayer.shadowRadius = 1.5
         dotLayer.shadowOffset = .zero
-        for l in [frameShade, frameLayer, gridLayer, meshLayer, handleLayer, repeatLayer, dotLayer] {
+        pinLayer.strokeColor = UIColor.systemRed.cgColor
+        pinLayer.fillColor = nil
+        pinLayer.lineWidth = 2
+        pinLayer.lineCap = .round
+        pinLayer.shadowColor = UIColor.black.cgColor
+        pinLayer.shadowOpacity = 0.35
+        pinLayer.shadowRadius = 1.5
+        pinLayer.shadowOffset = .zero
+        for l in [frameShade, frameLayer, gridLayer, meshLayer, handleLayer, repeatLayer, dotLayer, pinLayer] {
             layer.addSublayer(l)
         }
+        // The Pencil or a pointer hovering shows the copy's dot under it.
+        let hover = UIHoverGestureRecognizer(target: self, action: #selector(hovered(_:)))
+        addGestureRecognizer(hover)
 
         let drag = UIPanGestureRecognizer(target: self, action: #selector(dragged(_:)))
         drag.maximumNumberOfTouches = 1
@@ -1116,7 +1133,7 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
             copies = []
             dots = []
             repeatHandles = []
-            for l in [frameLayer, frameShade, gridLayer, handleLayer, repeatLayer, meshLayer, dotLayer] { l.path = nil }
+            for l in [frameLayer, frameShade, gridLayer, handleLayer, repeatLayer, meshLayer, dotLayer, pinLayer] { l.path = nil }
             return
         }
         copies = renderer?.pieceCopies(scale: viewScale) ?? []
@@ -1151,6 +1168,7 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
             repeatLayer.path = nil
             meshLayer.path = nil
             dotLayer.path = nil
+            pinLayer.path = nil
             repeatHandles = []
             dots = []
             return
@@ -1167,6 +1185,7 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
             repeatLayer.path = nil
             meshLayer.path = nil
             dotLayer.path = nil
+            pinLayer.path = nil
             dots = []
             return
         }
@@ -1191,14 +1210,18 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         drawDots()
     }
 
-    /// The copies' blue dots, and thin lines joining each to its
-    /// neighbours across and down (the grid as it is shaped). The piece's
-    /// own middle has none: dragging inside it moves everything.
+    /// Thin lines joining each copy's middle to its neighbours across and
+    /// down (the grid as it is shaped); the blue dot of the copy hovered
+    /// over or being dragged (the dots are there to grab all the same);
+    /// and a red ring round each copy dragged in Distort, with an X while
+    /// it is hovered over. The piece's own middle has no dot: dragging
+    /// inside it moves everything.
     private func drawDots() {
         guard copies.count > 1, let g = renderer?.pieceStyle?.grid else {
             dots = []
             meshLayer.path = nil
             dotLayer.path = nil
+            pinLayer.path = nil
             return
         }
         var at: [Int: CGPoint] = [:]
@@ -1218,18 +1241,76 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         }
         meshLayer.path = mesh
         dots = copies.filter { $0.column != 0 || $0.row != 0 }.map { ($0.column, $0.row, $0.centre) }
-        // A dragged copy (Distort) shows a ring round its dot.
         let pinned = Set(g.livePins.map { key($0.column, $0.row) })
-        let d = CGMutablePath()
+        // The copy being dragged, and the one hovered over: its dot if
+        // the hover is near one, else the copy it is over.
+        var dragging: Int?
+        if case .copy(let i, let j)? = grab { dragging = key(i, j) }
+        var hoverDot: Int?, hoverCopy: Int?
+        if let h = hoverPoint {
+            if let d = dot(near: h) { hoverDot = key(d.column, d.row) }
+            hoverCopy = hoverDot ?? copies.first(where: { k in
+                (k.column != 0 || k.row != 0) && k.corners.count == 4 && Self.quad(k.corners).contains(h)
+            }).map { key($0.column, $0.row) }
+        }
+        let d = CGMutablePath(), rings = CGMutablePath()
         let r = Self.dotRadius
         for dot in dots {
-            d.addEllipse(in: CGRect(x: dot.at.x - r, y: dot.at.y - r, width: 2 * r, height: 2 * r))
-            if pinned.contains(key(dot.column, dot.row)) {
-                d.addEllipse(in: CGRect(x: dot.at.x - r - 3, y: dot.at.y - r - 3, width: 2 * r + 6, height: 2 * r + 6))
+            let k = key(dot.column, dot.row)
+            let ring = CGRect(x: dot.at.x - r - 3, y: dot.at.y - r - 3, width: 2 * r + 6, height: 2 * r + 6)
+            if pinned.contains(k) {
+                rings.addEllipse(in: ring)
+                if k == hoverDot, k != dragging {
+                    // An X: a tap lets this copy go back.
+                    let x = r * 0.75
+                    rings.move(to: CGPoint(x: dot.at.x - x, y: dot.at.y - x))
+                    rings.addLine(to: CGPoint(x: dot.at.x + x, y: dot.at.y + x))
+                    rings.move(to: CGPoint(x: dot.at.x + x, y: dot.at.y - x))
+                    rings.addLine(to: CGPoint(x: dot.at.x - x, y: dot.at.y + x))
+                    continue
+                }
+            }
+            if k == hoverCopy || k == dragging {
+                d.addEllipse(in: CGRect(x: dot.at.x - r, y: dot.at.y - r, width: 2 * r, height: 2 * r))
             }
         }
-        dotLayer.fillRule = .evenOdd
         dotLayer.path = d
+        pinLayer.path = rings
+    }
+
+    private static func quad(_ pts: [CGPoint]) -> CGPath {
+        let path = CGMutablePath()
+        path.addLines(between: pts)
+        path.closeSubpath()
+        return path
+    }
+
+    /// The copy's dot nearest `p`, if it is within reach.
+    private func dot(near p: CGPoint) -> (column: Int, row: Int, at: CGPoint)? {
+        guard let d = dots.min(by: { hypot(p.x - $0.at.x, p.y - $0.at.y) < hypot(p.x - $1.at.x, p.y - $1.at.y) }),
+              hypot(p.x - d.at.x, p.y - d.at.y) <= Self.dotReach else { return nil }
+        return d
+    }
+
+    @objc private func hovered(_ g: UIHoverGestureRecognizer) {
+        switch g.state {
+        case .began, .changed: hoverPoint = g.location(in: self)
+        default: hoverPoint = nil
+        }
+        refresh()
+    }
+
+    /// A copy dragged in Distort, let go: it goes back where the grid
+    /// puts it (a step Undo takes back).
+    private func unpin(column i: Int, row j: Int) -> Bool {
+        guard let r = renderer, var style = r.pieceStyle, var g = style.grid, g.mode == .distort,
+              let k = g.pins.firstIndex(where: { $0.column == i && $0.row == j }) else { return false }
+        r.notePieceEdit()
+        g.pins.remove(at: k)
+        style.grid = g
+        r.setPieceStyle(style)
+        refresh()
+        return true
     }
 
     /// The piece's axes on screen: a step across and down its width and height.
@@ -1299,10 +1380,7 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         }), hypot(p.x - repeatHandles[i].x, p.y - repeatHandles[i].y) <= 24 {
             return .repeats(corner: i)
         }
-        if let d = dots.min(by: { hypot(p.x - $0.at.x, p.y - $0.at.y) < hypot(p.x - $1.at.x, p.y - $1.at.y) }),
-           hypot(p.x - d.at.x, p.y - d.at.y) <= Self.dotReach {
-            return .copy(column: d.column, row: d.row)
-        }
+        if let d = dot(near: p) { return .copy(column: d.column, row: d.row) }
         return isInside(p) ? .move : nil
     }
 
@@ -1346,9 +1424,12 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
             r.setPiecePose(pose)
             refresh()
         default:
+            let wasCopy: Bool
+            if case .copy? = grab { wasCopy = true } else { wasCopy = false }
             grab = nil
             startPose = nil
             startGrid = nil
+            if wasCopy { refresh() }
         }
     }
 
@@ -1444,7 +1525,10 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
 
     @objc private func tapped(_ g: UITapGestureRecognizer) {
         let p = g.location(in: self)
-        if grabKind(at: p) == nil { if editingGuide { onGuide?() } else { onPlace?() } }
+        let kind = grabKind(at: p)
+        // A tap on a copy dragged in Distort (its red ring) lets it go.
+        if case .copy(let i, let j)? = kind { _ = unpin(column: i, row: j); return }
+        if kind == nil { if editingGuide { onGuide?() } else { onPlace?() } }
     }
 
     @objc private func twoFingerTapped() {

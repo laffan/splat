@@ -235,7 +235,7 @@ typedef struct {
     int   coarseH;
     simd_float2 paperOrigin; // canvas pixel offset of this canvas on the sheet
     float layerOpacity;     // k_composite with SPLAT_COMPOSITE_LAYERS: the open layer's opacity
-    float pad2;
+    float patternFade;      // k_paperInit: how faint the paper's printed pattern is (0 = as printed, 1 = gone)
 } SplatUniforms;            // 288 bytes
 
 // ---------------------------------------------------------------------------

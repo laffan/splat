@@ -150,6 +150,10 @@ struct SurfaceKind: Equatable, Codable, CustomStringConvertible {
     var hue = 0
     /// 0 (untinted) .. 15.
     var tint = 0
+    /// How strongly the pattern is printed, in percent (100: as it always
+    /// was). Kept above the 32 bits the documents and the shaders read as
+    /// the kind: as how much fainter, so 0 means as printed.
+    var patternOpacity = 100
 
     static let usualSpacing = 10
     static let maxGrain = 127
@@ -163,7 +167,7 @@ struct SurfaceKind: Equatable, Codable, CustomStringConvertible {
     }
 
     /// A paper from the canvas settings.
-    init(grain: Int, pattern: Pattern, spacing: Int, hue: Int, tint: Int, dark: Bool) {
+    init(grain: Int, pattern: Pattern, spacing: Int, hue: Int, tint: Int, dark: Bool, patternOpacity: Int = 100) {
         self.grain = min(max(grain, 0), Self.maxGrain)
         self.texture = self.grain >= 64 ? .watercolor : .flat
         self.dark = dark
@@ -172,6 +176,7 @@ struct SurfaceKind: Equatable, Codable, CustomStringConvertible {
         self.spacing = min(max(spacing, 0), 31)
         self.hue = ((hue % Self.hues) + Self.hues) % Self.hues
         self.tint = min(max(tint, 0), Self.maxTint)
+        self.patternOpacity = min(max(patternOpacity, 0), 100)
     }
 
     init?(rawValue: Int) {
@@ -181,7 +186,7 @@ struct SurfaceKind: Equatable, Codable, CustomStringConvertible {
         if rawValue & Int(SPLAT_SURFACE_CUSTOM_BIT) != 0 {
             self.init(grain: (rawValue >> 6) & 127, pattern: Pattern(rawValue: (rawValue >> 13) & 7) ?? .none,
                       spacing: (rawValue >> 16) & 31, hue: (rawValue >> 21) & 63, tint: (rawValue >> 27) & 15,
-                      dark: dark)
+                      dark: dark, patternOpacity: 100 - min((rawValue >> Self.fadeShift) & 127, 100))
             return
         }
         guard let t = Texture(rawValue: rawValue & 15) else { return nil }
@@ -192,10 +197,19 @@ struct SurfaceKind: Equatable, Codable, CustomStringConvertible {
         var v = texture.rawValue | (dark ? Int(SPLAT_SURFACE_DARK_BIT) : 0)
         if custom {
             v |= Int(SPLAT_SURFACE_CUSTOM_BIT) | grain << 6 | pattern.rawValue << 13 | spacing << 16
-                | hue << 21 | tint << 27
+                | hue << 21 | tint << 27 | (100 - patternOpacity) << Self.fadeShift
         }
         return v
     }
+
+    /// Where the pattern's fade sits in the stored Int, above the 32 bits
+    /// of the kind (see StrokeDocument's file, which keeps it apart).
+    static let fadeShift = 32
+
+    /// The kind as the shaders read it (the low 32 bits).
+    var kind32: Int32 { Int32(truncatingIfNeeded: rawValue) }
+    /// How faint the pattern is, 0 (as printed) to 1 (gone).
+    var patternFade: Float { custom ? Float(100 - patternOpacity) / 100 : 0 }
 
     /// This paper as the settings show it: the four papers as the texture
     /// and pattern they have (graph paper is fairly smooth).
@@ -220,7 +234,7 @@ struct SurfaceKind: Equatable, Codable, CustomStringConvertible {
 
     var description: String {
         guard custom else { return "\(texture)\(dark ? " dark" : "")" }
-        return "grain \(grain) \(pattern) x\(spacingScale) hue \(hue) tint \(tint)\(dark ? " dark" : "")"
+        return "grain \(grain) \(pattern) x\(spacingScale) \(patternOpacity)% hue \(hue) tint \(tint)\(dark ? " dark" : "")"
     }
 
     // Codable as its stored Int.
@@ -2071,7 +2085,9 @@ final class Renderer: NSObject, MTKViewDelegate {
     func strokeBegan(_ s: StylusSample) {
         guard replay == nil, piece == nil else { return }
         if strokes.isActive { strokeEnded(nil) }
-        wellReach = tool.radius / document.magnification * document.scale * 1.1 + 2
+        // The brush's centre stays in the well; the rest of it may go over
+        // the rim, where nothing shows (the shader keeps marks in the well).
+        wellReach = 0
         let s = keptInWell(s)
         // The size slider is in screen pixels on the paper: on a magnified
         // (cropped) document the stroke is recorded correspondingly smaller.
@@ -2120,10 +2136,11 @@ final class Renderer: NSObject, MTKViewDelegate {
     var well: (box: SIMD4<Float>, radius: Float)? {
         didSet { needsPresent = true }
     }
-    /// How far the brush's centre stays from the well's edge this stroke.
+    /// How far the brush's centre stays from the well's edge this stroke
+    /// (none: up to the rim).
     private var wellReach: Float = 0
 
-    /// `s` moved to the nearest point where the whole brush is in the well.
+    /// `s` moved to the nearest point in the well.
     private func keptInWell(_ s: StylusSample) -> StylusSample {
         guard let w = well else { return s }
         var out = s
@@ -3027,7 +3044,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     private func uniforms(tool t: ToolState? = nil) -> SplatUniforms {
         var u = SplatUniforms()
         u.canvasSize = SIMD2<Int32>(Int32(canvasWidth), Int32(canvasHeight))
-        u.surfaceKind = Int32(surface.rawValue)
+        u.surfaceKind = surface.kind32
+        u.patternFade = surface.patternFade
         u.dt = 1.0 / 120.0
         // Paper and the physical scale of the paint follow the canvas's
         // paper density (stroke geometry is already in canvas pixels).
@@ -3037,7 +3055,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         u.coarseH = Int32(coarseH)
         let L = simd_normalize(SIMD3<Float>(-0.45, -0.55, 0.70))
         u.light = SIMD4<Float>(L, 0)
-        u.surface = SplatDefaultSurface(Int32(surface.rawValue))
+        u.surface = SplatDefaultSurface(surface.kind32)
         var k = Renderer.redrawDryingFactor(density: document.density, magnification: document.magnification)
         if let seconds = dryTime { k *= Renderer.dryingMultiplier(seconds: seconds, paper: surface.texture) }
         // The mixing tray: nothing evaporates or soaks in, so its ink

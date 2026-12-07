@@ -69,6 +69,8 @@ kernel void k_paperInit(constant SplatUniforms& U          [[buffer(BUF_UNIFORMS
     // canvas shows the same fibres and sizing at the same physical size.
     float2 x = splat::toF2(p) + 0.5f + U.paperOrigin;
     splat::PaperSample s = splat::paperSample(U.surfaceKind, x, U.pxPerMM);
+    // The settings' pattern opacity.
+    s.line *= 1.0f - saturate(U.patternFade);
     paper.write(splat::f4(s.height, s.absorb, s.shade, s.line), gid);
 }
 

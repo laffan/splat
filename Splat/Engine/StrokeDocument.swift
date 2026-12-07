@@ -807,9 +807,11 @@ extension StrokeDocument {
     // copies that overlap (a negative gap).
     // 10: grids of copies reshaped by dragging them (skewed, or pinned in
     // Distort; a style's grid flag 2, see write(_ style:)).
+    // 11: a paper whose printed pattern is faded (its opacity below 100%):
+    // the kind's bits above 32 as a byte after each surface kind.
     // A document with no tears is still written as version 5, so the
     // versions before tearing still open it.
-    private static let fileVersion: UInt32 = 10
+    private static let fileVersion: UInt32 = 11
 
     public enum FileError: Error { case notADocument, newerVersion, damaged }
 
@@ -847,14 +849,24 @@ extension StrokeDocument {
             default: return false
             }
         }
+        // A surface kind past 32 bits (a faded pattern).
+        let faded = surface >> 32 != 0 || events.contains { e in
+            if case .surface(let k, _) = e { return k >> 32 != 0 }
+            return false
+        }
+        let version: UInt32 = faded ? 11 : shaped ? 10 : wet || overlapping ? 9 : styled ? 8 : torn ? 7 : 5
+        func writeSurface(_ k: Int) {
+            w.i32(Int32(truncatingIfNeeded: k))
+            if version >= 11 { w.u8(UInt8(truncatingIfNeeded: (k >> 32) & 0xFF)) }
+        }
         w.u32(Self.magic)
-        w.u32(shaped ? Self.fileVersion : wet || overlapping ? 9 : styled ? 8 : torn ? 7 : 5)
+        w.u32(version)
         withUnsafeBytes(of: id.uuid) { w.data.append(contentsOf: $0) }
         w.f64(modified.timeIntervalSince1970)
         w.string(name)
         w.f32(size.x); w.f32(size.y)
         w.f32(paperOrigin.x); w.f32(paperOrigin.y)
-        w.i32(Int32(surface))
+        writeSurface(surface)
         w.f32(dryTime ?? .nan)
         w.f32(scale); w.f32(density)
         w.f64(elapsed)
@@ -877,7 +889,7 @@ extension StrokeDocument {
             case .dry(let time):
                 w.u8(1); w.f64(time)
             case .surface(let kind, let time):
-                w.u8(2); w.i32(Int32(kind)); w.f64(time)
+                w.u8(2); writeSurface(kind); w.f64(time)
             case .dryTime(let seconds, let time):
                 w.u8(3); w.f32(seconds ?? .nan); w.f64(time)
             case .move(let offset, let time):
@@ -930,7 +942,13 @@ extension StrokeDocument {
         let name = try r.string()
         let size = SIMD2<Float>(try r.f32(), try r.f32())
         let origin = SIMD2<Float>(try r.f32(), try r.f32())
-        let surface = Int(try r.i32())
+        // The low 32 bits as a non-negative Int (bit 31 is never set), then
+        // from version 11 the bits above.
+        func readSurface() throws -> Int {
+            let low = Int(try r.i32())
+            return version >= 11 ? low | Int(try r.u8()) << 32 : low
+        }
+        let surface = try readSurface()
         let dry = try r.f32()
         let scale = try r.f32(), density = try r.f32()
         let elapsed = try r.f64()
@@ -969,7 +987,7 @@ extension StrokeDocument {
             case 1:
                 doc.append(.dry(time: try r.f64()), undoable: false)
             case 2:
-                let kind = Int(try r.i32())
+                let kind = try readSurface()
                 doc.append(.surface(kind: kind, time: try r.f64()), undoable: false)
             case 3:
                 let s = try r.f32()
