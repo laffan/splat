@@ -21,6 +21,11 @@ final class ScrubControl: UIControl {
     }
     /// Points of vertical travel for the whole range.
     var travel: CGFloat = 220
+    /// Steps the value takes (the pencil's grades), nil for any value. A
+    /// tick of the selection feedback marks each step.
+    var snap: ((Float) -> Float)?
+    /// How far one VoiceOver swipe moves the value.
+    var step: Float = 0.05
 
     var title: String {
         didSet { nameLabel.text = title; refresh() }
@@ -81,7 +86,11 @@ final class ScrubControl: UIControl {
     }
 
     override func continueTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
-        let next = startValue + Float((startY - touch.location(in: self).y) / travel)
+        var next = startValue + Float((startY - touch.location(in: self).y) / travel)
+        if let snap = snap {
+            next = snap(min(max(next, 0), 1))
+            if next != value { UISelectionFeedbackGenerator().selectionChanged() }
+        }
         if next != value {
             value = next
             sendActions(for: .valueChanged)
@@ -107,13 +116,13 @@ final class ScrubControl: UIControl {
     }
 
     override func accessibilityIncrement() {
-        value += 0.05
+        value = (snap ?? { $0 })(min(value + step, 1))
         sendActions(for: .valueChanged)
         sendActions(for: .editingDidEnd)
     }
 
     override func accessibilityDecrement() {
-        value -= 0.05
+        value = (snap ?? { $0 })(max(value - step, 0))
         sendActions(for: .valueChanged)
         sendActions(for: .editingDidEnd)
     }
@@ -223,7 +232,8 @@ extension ToolPreset {
         let size = "\(Int((radius * 2).rounded())) px"
         switch kind {
         case .pencil:
-            return [size, (soluble ?? false) ? "Water-soluble" : nil].compactMap { $0 }.joined(separator: " · ")
+            return [size, PencilGrade.name(of: hardness ?? PencilGrade.defaultHardness),
+                    (soluble ?? false) ? "Water-soluble" : nil].compactMap { $0 }.joined(separator: " · ")
         case .ink:
             return "\(size) · Load \(pc(load)) · Water \(pc(water)) · Presence \(pc(presence))"
         case .oil:
@@ -289,6 +299,9 @@ struct ToolPreset: Codable, Equatable {
     var patternSeed: Float?
     /// Pencil: a water-soluble lead; absent in older presets.
     var soluble: Bool?
+    /// Pencil: its grade's hardness (PencilGrade); absent in older presets,
+    /// which were the 4B the pencil was before grades.
+    var hardness: Float?
 
     var kind: ToolKind { ToolKind(rawValue: tool) ?? .ink }
 
@@ -434,6 +447,7 @@ struct ToolPreset: Codable, Equatable {
         let c = color + [0, 0, 0]
         let base = SIMD3<Float>(c[0], c[1], c[2])
         let paint = load, wet = water, density = paintDensity
+        let grade = hardness ?? PencilGrade.defaultHardness
         var px = [UInt8](repeating: 0, count: pw * ph * 4)
         for y in 0..<ph {
             let v = (Float(y) + 0.5) / fs
@@ -459,9 +473,11 @@ struct ToolPreset: Codable, Equatable {
                     let mottle = N.noise(u / 4.5, v / 4.5, 12)
                     let streak = N.noise(u / 5, v / 0.8, 13)
                     let grain = 0.45 * tooth + 0.2 * mottle + 0.35 * streak
-                    let cover = 0.25 + 0.75 * N.smooth(0.32, 0.62, grain)
+                    // Harder grades: greyer and grainier.
+                    let bite = 0.32 + 0.22 * grade
+                    let cover = 0.25 + 0.75 * N.smooth(bite, bite + 0.30, grain)
                     edge = 1 - 0.25 * N.noise(u / 1.5, v / 1.5, 14)
-                    a = N.smooth(edge, edge - aa - 0.12, s) * cover * 0.95
+                    a = N.smooth(edge, edge - aa - 0.12, s) * cover * 0.95 * (1 - 0.6 * grade)
                 case .ink:
                     let swell = 0.62 + 0.38 * sin(Float.pi * min(t * 1.1, 1))
                     edge = swell * (1 - 0.35 * N.smooth(0.8, 1, t)) * (1 - 0.05 * N.noise(u / 1.2, v / 1.2, 21))

@@ -23,17 +23,27 @@ struct CanvasTiles {
 
     // Bounding box of the oriented contact ellipse in SplatCore.h, including
     // the displaced centre when shading with the side or dragging a wet nib.
-    func contact(_ dab: Dab, kind: ToolKind, radius: Float) -> PixelRect {
+    /// `pencilHardness`: a graded pencil's hardness (pencilDabGraded), nil
+    /// for the pencil before grades and the eraser end.
+    func contact(_ dab: Dab, kind: ToolKind, radius: Float, pencilHardness: Float? = nil) -> PixelRect {
         var centre = dab.pos
         let extent: SIMD2<Float>
         switch kind {
         case .pencil:
             let tilt = min(max((1.15 - dab.altitude) / 0.80, 0), 1)
-            let r = radius * (0.52 + 0.48 * dab.pressure)
+            let p = min(max(dab.pressure, 0), 1)
+            var r = radius * (0.52 + 0.48 * p)
+            // A graded lead: pencilTipRadius, its wandering outline
+            // (PENCIL_EDGE_WANDER) and the crumbs past it (PENCIL_CRUMB_Q).
+            var outer: Float = 1
+            if let h = pencilHardness.map({ min(max($0, 0), 1) }) {
+                r = radius * ((0.52 + 0.2 * h) + (0.48 - 0.2 * h) * p) * (1 + 0.22 * (1 - h) * p * p)
+                outer = 1.12 * Float(1.5).squareRoot()
+            }
             let major = r * (1 + 3 * tilt)
             centre += dab.azimuth * (0.35 * (major - r))
-            extent = ellipseExtent(axis: dab.azimuth, major: major + 0.65,
-                                   minor: r * (1 + 0.55 * tilt) + 0.65)
+            extent = ellipseExtent(axis: dab.azimuth, major: (major + 0.65) * outer + 1,
+                                   minor: (r * (1 + 0.55 * tilt) + 0.65) * outer + 1)
         case .ink:
             let p = dab.pressure
             let r = max(0.8, radius * (0.07 + 0.93 * p * (0.75 + 0.25 * p)))

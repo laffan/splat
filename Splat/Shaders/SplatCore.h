@@ -1632,7 +1632,7 @@ SPL_INLINE float4 halfDither(float4 v, uint seed)
 }
 
 // ---------------------------------------------------------------------------
-// Graphite (soft 4B)
+// Graphite
 // ---------------------------------------------------------------------------
 
 struct PencilOut {
@@ -1640,8 +1640,39 @@ struct PencilOut {
     float burnish;  // burnish exponent contributed by this dab
 };
 
-SPL_INLINE PencilOut pencilDab(float2 x, SplatDab d, SplatToolParams T, float paperH,
-                               float burnish, float paintCover, SplatSurfaceParams S)
+// Grades run 8B ... B, HB, F, H ... 6H: hardness 0 is 8B, each grade a
+// fifteenth harder, 1 is 6H. Below 0: the pencil before grades (strokes
+// recorded by older versions), drawn exactly as it was.
+SPL_INLINE bool pencilGraded(SplatToolParams T) { return T.hardness >= 0.0f; }
+
+// The darkest a grade can make the paper (graphite on the tooth, as in
+// pencilAccumulate). Soft leads are mostly graphite and fill the tooth
+// to a near black; hard leads are mostly clay and never pass a mid grey
+// however long they are worked. 4B is the old pencil's tuning.
+SPL_INLINE float pencilCap(SplatToolParams T)
+{
+    return pencilGraded(T) ? 1.6f * exp(-1.85f * saturate(T.hardness)) : GRAPHITE_MAX;
+}
+
+// Radius of the point's contact at a pressure. A soft lead squashes and
+// widens as it is pressed; a hard point keeps its width. Never narrower
+// than the old pencil's (StrokeEngine spaces the dabs for that), and
+// CanvasTiles.contact follows this law.
+SPL_INLINE float pencilTipRadius(float R, float p, float h)
+{
+    if (h < 0.0f) return R * (0.52f + 0.48f * p);
+    return R * (mix(0.52f, 0.72f, h) + mix(0.48f, 0.28f, h) * p) * (1.0f + 0.22f * (1.0f - h) * p * p);
+}
+
+// How far, in contact radii, a graded dab can reach: its outline wanders
+// out by up to PENCIL_EDGE_WANDER and soft leads drop crumbs out to
+// sqrt(PENCIL_CRUMB_Q) radii.
+SPL_CONSTANT float PENCIL_EDGE_WANDER = 0.12f;
+SPL_CONSTANT float PENCIL_CRUMB_Q     = 1.5f;
+
+// The pencil before grades.
+SPL_INLINE PencilOut pencilDabBefore(float2 x, SplatDab d, SplatToolParams T, float paperH,
+                                     float burnish, float paintCover, SplatSurfaceParams S)
 {
     PencilOut o;
     o.k = 0.0f;
@@ -1681,6 +1712,117 @@ SPL_INLINE PencilOut pencilDab(float2 x, SplatDab d, SplatToolParams T, float pa
     o.k = GRAPHITE_RATE * travel * mask * (1.0f - 0.26f * q) * contact * amount;
     o.burnish = 0.85f * load * load * mask * contact * travel;
     return o;
+}
+
+// A graded lead, as a pencil behaves rather than a stamp:
+//  - The point bears hardest at its middle and hardly at all at its rim,
+//    so at the rim only the highest grains of the tooth are touched and
+//    the line's edge breaks up into the paper's grain instead of a smooth
+//    outline. A soft lead flattens and bears more evenly across.
+//  - The lead's face is never even: grit and worn ridges in it leave fine
+//    lines running with the stroke, denser or emptier, that drift apart
+//    and rejoin as the point wears (scratchy in hard leads, broad in soft).
+//  - Each side of the line wanders a little as the point turns, and the
+//    tone drifts along the stroke as the hand's pressure does.
+//  - Soft leads shed crumbs: dark specks in the line and just outside it,
+//    caught on the tooth.
+//  - Hardness sets how deep the point reaches into the tooth, how fast it
+//    lays graphite, how dark it can get (pencilCap) and how much pressure
+//    widens it. A quick stroke skips more of the tooth than a slow one.
+SPL_INLINE PencilOut pencilDabGraded(float2 x, SplatDab d, SplatToolParams T, float paperH,
+                                     float burnish, float paintCover, SplatSurfaceParams S)
+{
+    PencilOut o;
+    o.k = 0.0f;
+    o.burnish = 0.0f;
+
+    float h = saturate(T.hardness);
+    float soft = 1.0f - h;
+    float p = saturate(d.pressure);
+    float res = max(S.resScale, 0.05f);            // canvas pixels per reference pixel
+    uint seed = uint(d.seed * 65535.0f) * 2654435761U;
+    // 0 = upright on the point, 1 = shading with the side of the lead.
+    float tilt = saturate((1.15f - d.altitude) / 0.80f);
+    float r = pencilTipRadius(T.radius, p, h);
+    float rMinor = r * (1.0f + 0.55f * tilt);
+    float rMajor = r * (1.0f + 3.0f * tilt);
+    float2 rel = x - d.pos;
+    float along = dot(rel, d.azimuth) - 0.35f * (rMajor - r);
+    float across = rel.y * d.azimuth.x - rel.x * d.azimuth.y;
+    // Across the path (not the barrel): the line's two sides and the
+    // lead's streaks are laid out along it.
+    float lateral = rel.y * d.dir.x - rel.x * d.dir.y;
+
+    // Each side of the line wanders on its own over a few millimetres.
+    float wander = noise1(d.travel / (res * (16.0f + 10.0f * soft)), seed + (lateral > 0.0f ? 11U : 23U));
+    float edge = 1.0f + PENCIL_EDGE_WANDER * (0.5f + 0.5f * soft) * (2.0f * wander - 1.0f);
+    float ra = rMajor * edge + 0.65f;
+    float rb = rMinor * edge + 0.65f;
+    float q = sq(along / ra) + sq(across / rb);
+    if (q >= PENCIL_CRUMB_Q) return o;
+
+    // The paper's relief and a finer stationary grain (as before grades).
+    float2 grainCell = floor(x / res);
+    float fleck = h01(hash2i(int(grainCell.x), int(grainCell.y), 277U)) - 0.5f;
+    float tooth = (paperH - 0.50f) * (0.60f + 0.90f * S.tooth)
+                + fleck * (0.20f + 0.22f * S.tooth);
+    tooth *= (1.0f - 0.82f * paintCover) * (1.0f - 0.45f * burnish);
+
+    float face = saturate(0.5f + 0.5f * along / rMajor);
+    float load = p * mix(1.0f, 0.40f + 0.24f * face, tilt);
+    // Soft graphite comes off at a touch; a hard lead needs pressing.
+    float light = 0.40f - 0.30f * h;
+    float amount = load * (light + (1.0f - light) * load);
+    float travel = min(d.ds / (2.0f * rMinor), 1.0f);
+
+    // Crumbs off a soft lead, once per stretch of the stroke at each grain.
+    float crumbs = sq(saturate((soft - 0.30f) / 0.70f));
+    if (crumbs > 0.0f) {
+        uint stretch = uint(int(floor(d.travel / max(1.5f * r, 1.0f))));
+        uint hc = hash2i(int(grainCell.x), int(grainCell.y), seed ^ (stretch * 0x9e3779b9U) ^ 0x51edU);
+        float rim = q < 1.0f ? 0.5f : 2.0f * (PENCIL_CRUMB_Q - q);
+        float chance = 0.05f * crumbs * load * rim * (0.4f + 1.2f * saturate(paperH));
+        if (h01(hc) < chance) o.k += 5.0f * travel * (0.5f + 0.5f * load);
+    }
+    if (q >= 1.0f) return o;
+    float mask = saturate((1.0f - q) * rb / 1.45f);
+
+    // Streaks in the lead's face, two sizes, re-forming as it wears.
+    float grit = res * (1.3f + 1.5f * soft);
+    float streak = 0.65f * noise1Morph(lateral / grit, seed + 101U, d.travel / (res * 60.0f))
+                 + 0.35f * noise1Morph(lateral / (3.1f * grit), seed + 211U, d.travel / (res * 150.0f));
+    streak = 2.0f * streak - 1.0f;
+
+    // Bearing pressure across the point: highest in the middle, nothing
+    // at the rim. Soft leads flatten and bear more evenly.
+    float bear = pow(saturate(1.0f - q), mix(0.45f, 1.0f, h));
+    float local = load * 1.3f * bear;
+    // How deep into the tooth the point reaches: hard points ride the
+    // tops of the grain, soft ones sink into it under pressure, but no
+    // point reaches the bottom of the deepest pits.
+    float plane = (0.12f + 0.06f * h) - (0.66f - 0.32f * h) * local
+                + 0.05f * saturate(d.speed / (2500.0f * res))
+                - 0.10f * (0.7f + 0.6f * h) * streak;
+    plane = max(plane, -0.34f + 0.22f * h);
+    float width = 0.10f + 0.10f * soft;
+    float contact = smoothstep(plane - width, plane + width, tooth);
+
+    // The hand's pressure drifts along the stroke.
+    float drift = 1.0f + (0.10f + 0.08f * soft) * (2.0f * noise1(d.travel / (res * 45.0f), seed + 307U) - 1.0f);
+    float rate = GRAPHITE_RATE * exp(-0.8f * (h - 4.0f / 15.0f));
+    o.k += rate * travel * mask * (1.0f - 0.26f * q) * contact * amount * drift
+         * max(1.0f + 0.40f * streak, 0.0f);
+    // Hard points press into the paper more for the same hand.
+    o.burnish = 0.85f * (0.75f + 0.5f * h) * load * load * mask * contact * travel;
+    return o;
+}
+
+SPL_INLINE PencilOut pencilDab(float2 x, SplatDab d, SplatToolParams T, float paperH,
+                               float burnish, float paintCover, SplatSurfaceParams S)
+{
+    // The eraser end keeps the old contact whatever the grade.
+    if (!pencilGraded(T) || T.erase > 0.5f) return pencilDabBefore(x, d, T, paperH, burnish, paintCover, S);
+    return pencilDabGraded(x, d, T, paperH, burnish, paintCover, S);
 }
 
 // Water-soluble leads (watercolour pencils, water-soluble graphite). The
@@ -2184,9 +2326,9 @@ SPL_INLINE float3 inkTint(float3 paint, float volume, float3 pigment)
 // paper = (height, absorb, -, -); surf = (graphite, burnish, dryH, -);
 // oil = (rgb, volume); ink = (suspended rgb, water)
 
-SPL_INLINE float2 pencilAccumulate(float g, float burnish, float kSum, float bSum)
+SPL_INLINE float2 pencilAccumulate(float g, float burnish, float kSum, float bSum, float cap)
 {
-    float g2 = GRAPHITE_MAX - max(GRAPHITE_MAX - g, 0.0f) * exp(-kSum);
+    float g2 = cap - max(cap - g, 0.0f) * exp(-kSum);
     float b2 = 1.0f - (1.0f - burnish) * exp(-bSum);
     return f2(max(g, g2), b2);
 }

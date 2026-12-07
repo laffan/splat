@@ -1,6 +1,7 @@
 // engine.cpp - CPU mirror of Kernels.metal. Keep in step with that file.
 
 #include "engine.h"
+#include <cstdlib>
 #include <algorithm>
 #include <cmath>
 
@@ -54,6 +55,9 @@ void Engine::init(int width, int height, int surfaceKind, float pxPerMM, float r
     TY = (H + SPLAT_TILE_SIZE - 1) / SPLAT_TILE_SIZE;
     U = SplatUniforms{};
     U.canvasSize = simd_int2{W, H};
+    // The app's pencil: 4B (PencilGrade.defaultHardness). -1 draws the
+    // pencil before grades.
+    U.tool.hardness = getenv("SPLAT_PENCIL_HARDNESS") ? float(atof(getenv("SPLAT_PENCIL_HARDNESS"))) : 4.0f / 15.0f;
     U.coarseW = CW;
     U.coarseH = CH;
     U.surfaceKind = surfaceKind;
@@ -145,7 +149,11 @@ Rect Engine::dabRect(const std::vector<SplatDab>& dabs, float reach) const
 void Engine::pencil(const std::vector<SplatDab>& dabs)
 {
     if (dabs.empty()) return;
-    float reach = U.tool.radius * 5.05f + 2.0f;
+    // As CanvasTiles.contact: a graded lead is wider under pressure, its
+    // edge wanders and soft leads drop crumbs past it.
+    float reach = pencilGraded(U.tool) && U.tool.erase <= 0.5f
+        ? U.tool.radius * 1.22f * (5.05f * (1.0f + PENCIL_EDGE_WANDER) * sqrt(PENCIL_CRUMB_Q)) + 3.0f
+        : U.tool.radius * 5.05f + 2.0f;
     Rect r = dabRect(dabs, reach);
     #pragma omp parallel for schedule(dynamic, 4)
     for (int y = r.y0; y < r.y1; ++y) {
@@ -170,7 +178,7 @@ void Engine::pencil(const std::vector<SplatDab>& dabs)
                 continue;
             }
             if (kSum <= 0.0f && bSum <= 0.0f) continue;
-            float2 gb = pencilAccumulate(sf.x, sf.y, kSum, bSum);
+            float2 gb = pencilAccumulate(sf.x, sf.y, kSum, bSum, pencilCap(U.tool));
             surf.write(toHalf(f4(gb.x, gb.y, sf.z, sf.w)), xx, y);
             float added = gb.x - max(sf.x, 0.0f);
             if (added > 0.0f) {

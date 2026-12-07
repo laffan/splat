@@ -178,7 +178,7 @@ kernel void k_pencil(constant SplatUniforms& U               [[buffer(BUF_UNIFOR
         return;
     }
     if (kSum <= 0.0f && bSum <= 0.0f) return;
-    float2 gb = splat::pencilAccumulate(sf.x, sf.y, kSum, bSum);
+    float2 gb = splat::pencilAccumulate(sf.x, sf.y, kSum, bSum, splat::pencilCap(U.tool));
     surf.write(splat::f4(gb.x, gb.y, sf.z, sf.w), c);
     float added = gb.x - max(sf.x, 0.0f);
     if (added > 0.0f) {

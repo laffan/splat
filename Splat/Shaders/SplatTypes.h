@@ -209,7 +209,9 @@ typedef struct {
     float erase;            // 1: the pencil and ink take away instead of laying down, the oil brush carries solvent
     float neat;             // ink: 1 = full strength whatever `water` (the mixing tray), which then
                             // sets only how much liquid the brush lays, not how dilute it is
-    float padT2, padT3;
+    float hardness;         // pencil grade, 0 = 8B .. 1 = 6H (splat::pencilGrade); below 0 the pencil
+                            // as it was before grades (strokes older versions recorded)
+    float padT3;
 } SplatToolParams;          // 64 bytes
 
 // ---------------------------------------------------------------------------

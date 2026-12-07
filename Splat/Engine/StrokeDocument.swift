@@ -36,10 +36,13 @@ public struct RecordedTool {
     /// The other end of the tool (a double tap on the Pencil's barrel):
     /// the pencil and ink brush erase, the oil brush carries solvent.
     public var erase: Bool
+    /// Pencil: its grade (PencilGrade.hardness, 0 = 8B ... 1 = 6H); nil for
+    /// strokes older versions recorded, which redraw as the pencil was then.
+    public var hardness: Float?
 
     public init(kind: ToolKind, radius: Float, load: Float, water: Float, presence: Float,
                 paintDensity: Float = 0.5, color: SIMD3<Float>, seed: Float, shape: Float = 0,
-                soluble: Bool = false, erase: Bool = false) {
+                soluble: Bool = false, erase: Bool = false, hardness: Float? = nil) {
         self.kind = kind
         self.radius = radius
         self.load = load
@@ -51,7 +54,30 @@ public struct RecordedTool {
         self.shape = shape
         self.soluble = soluble
         self.erase = erase
+        self.hardness = kind == .pencil ? hardness.map { min(max($0, 0), 1) } : nil
     }
+}
+
+/// Art pencil grades, soft to hard: 8B ... B, HB, F, H ... 6H. A pencil's
+/// hardness is its grade's place along the list, 0 (8B) to 1 (6H).
+public enum PencilGrade {
+    public static let names = ["8B", "7B", "6B", "5B", "4B", "3B", "2B", "B", "HB", "F",
+                               "H", "2H", "3H", "4H", "5H", "6H"]
+    /// The pencil's grade before there were grades, and a new pencil's.
+    public static let defaultHardness = hardness(ofIndex: 4)
+
+    public static func hardness(ofIndex i: Int) -> Float {
+        Float(min(max(i, 0), names.count - 1)) / Float(names.count - 1)
+    }
+
+    public static func index(of hardness: Float) -> Int {
+        Int((min(max(hardness, 0), 1) * Float(names.count - 1)).rounded())
+    }
+
+    /// The nearest grade's hardness.
+    public static func snapped(_ hardness: Float) -> Float { self.hardness(ofIndex: index(of: hardness)) }
+
+    public static func name(of hardness: Float) -> String { names[index(of: hardness)] }
 }
 
 /// Stylus samples in reference pixels; timestamps in document seconds.
@@ -828,7 +854,7 @@ extension StrokeDocument {
     // the kind's bits above 32 as a byte after each surface kind.
     // A document with no tears is still written as version 5, so the
     // versions before tearing still open it.
-    private static let fileVersion: UInt32 = 11
+    private static let fileVersion: UInt32 = 12
 
     public enum FileError: Error { case notADocument, newerVersion, damaged }
 
@@ -871,7 +897,13 @@ extension StrokeDocument {
             if case .surface(let k, _) = e { return k >> 32 != 0 }
             return false
         }
-        let version: UInt32 = faded ? 11 : shaped ? 10 : wet || overlapping ? 9 : styled ? 8 : torn ? 7 : 5
+        // Pencil strokes with a grade (flag 4, the grade in the paint
+        // density's place).
+        let graded = events.contains { e in
+            if case .stroke(let s) = e { return s.tool.hardness != nil }
+            return false
+        }
+        let version: UInt32 = graded ? 12 : faded ? 11 : shaped ? 10 : wet || overlapping ? 9 : styled ? 8 : torn ? 7 : 5
         func writeSurface(_ k: Int) {
             w.i32(Int32(truncatingIfNeeded: k))
             if version >= 11 { w.u8(UInt8(truncatingIfNeeded: (k >> 32) & 0xFF)) }
@@ -894,9 +926,9 @@ extension StrokeDocument {
                 w.u8(0)
                 let t = s.tool
                 w.u8(UInt8(t.kind.rawValue))
-                for v in [t.radius, t.load, t.water, t.presence, t.paintDensity,
+                for v in [t.radius, t.load, t.water, t.presence, t.hardness ?? t.paintDensity,
                           t.color.x, t.color.y, t.color.z, t.seed, t.shape] { w.f32(v) }
-                w.u8((t.soluble ? 1 : 0) | (t.erase ? 2 : 0))
+                w.u8((t.soluble ? 1 : 0) | (t.erase ? 2 : 0) | (t.hardness != nil ? 4 : 0))
                 if let r = s.resume { w.u8(1); w.f32(r.reservoir); w.f32(r.travel) } else { w.u8(0) }
                 w.u32(UInt32(s.samples.count))
                 for p in s.samples {
@@ -984,9 +1016,11 @@ extension StrokeDocument {
                 var v: [Float] = []
                 for _ in 0..<10 { v.append(try r.f32()) }
                 let flags = try r.u8()
+                let graded = flags & 4 != 0 && kind == .pencil
                 let tool = RecordedTool(kind: kind, radius: v[0], load: v[1], water: v[2], presence: v[3],
-                                        paintDensity: v[4], color: SIMD3(v[5], v[6], v[7]), seed: v[8],
-                                        shape: v[9], soluble: flags & 1 != 0, erase: flags & 2 != 0)
+                                        paintDensity: graded ? 0.5 : v[4], color: SIMD3(v[5], v[6], v[7]),
+                                        seed: v[8], shape: v[9], soluble: flags & 1 != 0, erase: flags & 2 != 0,
+                                        hardness: graded ? v[4] : nil)
                 var resume: StrokeResume?
                 if try r.u8() != 0 { resume = StrokeResume(reservoir: try r.f32(), travel: try r.f32()) }
                 let n = Int(try r.u32())

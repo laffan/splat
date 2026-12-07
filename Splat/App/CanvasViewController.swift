@@ -40,6 +40,8 @@ final class CanvasViewController: UIViewController {
         var keptSeed: Float?
         /// Pencil: a water-soluble lead.
         var soluble = false
+        /// Pencil: its grade's hardness (PencilGrade), 0 = 8B ... 1 = 6H.
+        var hardness: Float = PencilGrade.defaultHardness
         var color: UIColor
         var sizeRange: ClosedRange<Float>
     }
@@ -51,7 +53,7 @@ final class CanvasViewController: UIViewController {
     private var renderer: Renderer?
     private var canvasView: CanvasView?
 
-    private static let toolNames: [ToolKind: String] = [.ink: "Ink brush", .pencil: "Pencil 4B", .oil: "Oil",
+    private static let toolNames: [ToolKind: String] = [.ink: "Ink brush", .pencil: "Pencil", .oil: "Oil",
                                                         .sponge: "Sponge"]
     /// The tools, top to bottom in the sidebar.
     private static let toolOrder: [ToolKind] = [.pencil, .ink, .oil, .sponge]
@@ -75,6 +77,8 @@ final class CanvasViewController: UIViewController {
     private let waterScrub = ScrubControl(title: "Water")
     private let presenceScrub = ScrubControl(title: "Presence")
     private let densityScrub = ScrubControl(title: "Density")
+    /// Pencil: its grade, soft (8B) to hard (6H), in steps of one grade.
+    private let gradeScrub = ScrubControl(title: "Grade")
     // Sponge: its outline, and whether each press keeps the same pattern.
     private let shapeButton = UIButton(type: .system)
     private let keepPatternButton = UIButton(type: .system)
@@ -1167,6 +1171,14 @@ final class CanvasViewController: UIViewController {
         waterScrub.addTarget(self, action: #selector(waterChanged), for: .valueChanged)
         presenceScrub.addTarget(self, action: #selector(presenceChanged), for: .valueChanged)
         densityScrub.addTarget(self, action: #selector(densityChanged), for: .valueChanged)
+        gradeScrub.addTarget(self, action: #selector(gradeChanged), for: .valueChanged)
+        // Slide up for harder, down for softer; one grade every 14 points.
+        gradeScrub.format = { PencilGrade.name(of: $0) }
+        gradeScrub.snap = { PencilGrade.snapped($0) }
+        gradeScrub.step = 1 / Float(PencilGrade.names.count - 1)
+        gradeScrub.travel = CGFloat(PencilGrade.names.count - 1) * 14
+        gradeScrub.accessibilityLabel = "Pencil grade"
+        gradeScrub.accessibilityHint = "Slide up for a harder, lighter lead, down for a softer, darker one."
         presenceScrub.accessibilityLabel = "Brush Presence"
         // Dry time: how long a typical ink stroke stays wet (1 s to 2 min,
         // on a log scale), set when the finger lifts. Dry dries everything
@@ -1183,7 +1195,7 @@ final class CanvasViewController: UIViewController {
         solubleButton.accessibilityHint = "Water dissolves the pencil's marks, like a watercolour pencil."
         solubleButton.addAction(UIAction { [weak self] _ in self?.toggleSoluble() }, for: .touchUpInside)
         // The tray is as wide as the tool's button, less a sliver each side.
-        for v in [sizeScrub, loadScrub, waterScrub, presenceScrub, densityScrub, shapeButton, keepPatternButton,
+        for v in [sizeScrub, gradeScrub, loadScrub, waterScrub, presenceScrub, densityScrub, shapeButton, keepPatternButton,
                   solubleButton, dryTimeScrub, dryButton] as [UIView] {
             v.widthAnchor.constraint(equalToConstant: Self.toolButtonWidth - 4).isActive = true
             toolOptions.addArrangedSubview(v)
@@ -1675,7 +1687,8 @@ final class CanvasViewController: UIViewController {
                           presence: p.presence, paintDensity: p.paintDensity,
                           color: ToolPreset.components(of: p.color),
                           shape: sponge ? p.shape : nil, patternSeed: sponge ? p.keptSeed : nil,
-                          soluble: kind == .pencil ? p.soluble : nil)
+                          soluble: kind == .pencil ? p.soluble : nil,
+                          hardness: kind == .pencil ? p.hardness : nil)
     }
 
     private func savePreset() {
@@ -1703,7 +1716,10 @@ final class CanvasViewController: UIViewController {
             p.shape = preset.shape ?? 0
             p.keptSeed = preset.patternSeed
         }
-        if kind == .pencil { p.soluble = preset.soluble ?? false }
+        if kind == .pencil {
+            p.soluble = preset.soluble ?? false
+            p.hardness = PencilGrade.snapped(preset.hardness ?? PencilGrade.defaultHardness)
+        }
         p.color = preset.uiColor
         prefs[kind] = p
     }
@@ -1962,6 +1978,8 @@ final class CanvasViewController: UIViewController {
         waterScrub.value = p.water
         presenceScrub.value = p.presence
         densityScrub.value = p.paintDensity
+        gradeScrub.value = p.hardness
+        gradeScrub.isHidden = kind != .pencil
         showColor(p.color)
         loadScrub.isHidden = kind == .pencil
         waterScrub.isHidden = kind != .ink
@@ -2293,7 +2311,8 @@ final class CanvasViewController: UIViewController {
                           presence: p.presence, paintDensity: p.paintDensity,
                           color: Self.linear(p.color), shape: p.shape,
                           soluble: currentTool == .pencil && p.soluble,
-                          erase: erasing && Self.eraseSymbols[currentTool] != nil)
+                          erase: erasing && Self.eraseSymbols[currentTool] != nil,
+                          hardness: currentTool == .pencil ? p.hardness : nil)
         t.keptSeed = currentTool == .sponge ? p.keptSeed : nil
         renderer?.tool = t
         // The mixing tray takes ink, oil and the sponge, always at the same
@@ -2427,6 +2446,13 @@ final class CanvasViewController: UIViewController {
     @objc private func densityChanged() {
         guard var p = prefs[currentTool] else { return }
         p.paintDensity = densityScrub.value
+        prefs[currentTool] = p
+        pushTool()
+    }
+
+    @objc private func gradeChanged() {
+        guard var p = prefs[currentTool], currentTool == .pencil else { return }
+        p.hardness = PencilGrade.snapped(gradeScrub.value)
         prefs[currentTool] = p
         pushTool()
     }

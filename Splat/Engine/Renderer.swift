@@ -35,6 +35,9 @@ struct ToolState {
     var shape: Float = 0
     /// Pencil: a water-soluble lead, whose marks water dissolves.
     var soluble = false
+    /// Pencil: its grade (0 = 8B ... 1 = 6H); nil draws as the pencil did
+    /// before grades (strokes older versions recorded).
+    var hardness: Float? = PencilGrade.defaultHardness
     /// The other end of the tool (a double tap on the Pencil's barrel): the
     /// pencil and ink brush erase, the oil brush carries solvent.
     var erase = false
@@ -67,6 +70,7 @@ struct ToolState {
         p.paintDensity = paintDensity
         p.shape = kind == .sponge ? shape : 0
         p.erase = erases ? 1 : 0
+        p.hardness = kind == .pencil ? (hardness ?? -1) : 0
         return p
     }
 
@@ -80,6 +84,10 @@ struct ToolState {
     /// Erasing (pencil, ink) or lifting with solvent (oil).
     var erases: Bool { erase && kind != .sponge }
 
+    /// A graded pencil's hardness for its dabs' reach (CanvasTiles.contact);
+    /// nil for the pencil before grades and the eraser end.
+    var pencilReach: Float? { kind == .pencil && !erases ? hardness : nil }
+
     var brushConfig: BrushConfig {
         BrushConfig(kind: kind, radius: canvasRadius, load: strokeLoad, seed: seed, resume: resume,
                     neverDry: kind == .ink && (erases || StrokeEngine.inkNeverDries(load: load)))
@@ -88,12 +96,14 @@ struct ToolState {
     var recorded: RecordedTool {
         RecordedTool(kind: kind, radius: radius, load: load, water: water, presence: presence,
                      paintDensity: paintDensity, color: color, seed: seed, shape: shape,
-                     soluble: kind == .pencil && soluble, erase: erases)
+                     soluble: kind == .pencil && soluble, erase: erases,
+                     hardness: kind == .pencil ? hardness : nil)
     }
 
     init(kind: ToolKind, radius: Float, load: Float, water: Float = 0, presence: Float = 0.5,
          paintDensity: Float = 0.5, color: SIMD3<Float>, resScale: Float = 1, density: Float = 1,
-         seed: Float = 0.5, shape: Float = 0, soluble: Bool = false, erase: Bool = false) {
+         seed: Float = 0.5, shape: Float = 0, soluble: Bool = false, erase: Bool = false,
+         hardness: Float? = PencilGrade.defaultHardness) {
         self.kind = kind
         self.radius = radius
         self.load = load
@@ -107,12 +117,13 @@ struct ToolState {
         self.shape = shape
         self.soluble = soluble
         self.erase = erase
+        self.hardness = hardness
     }
 
     init(_ r: RecordedTool, for doc: StrokeDocument) {
         self.init(kind: r.kind, radius: r.radius, load: r.load, water: r.water, presence: r.presence,
                   paintDensity: r.paintDensity, color: r.color, resScale: doc.scale, density: doc.density, seed: r.seed,
-                  shape: r.shape, soluble: r.soluble, erase: r.erase)
+                  shape: r.shape, soluble: r.soluble, erase: r.erase, hardness: r.hardness)
     }
 }
 
@@ -2839,7 +2850,8 @@ final class Renderer: NSObject, MTKViewDelegate {
                 let kinds: [ToolKind] = segment.tool.kind == .ink ? [.ink, .oil] : [segment.tool.kind]
                 for d in segment.dabs {
                     for kind in kinds {
-                        let r = grid.contact(d, kind: kind, radius: segment.tool.canvasRadius)
+                        let r = grid.contact(d, kind: kind, radius: segment.tool.canvasRadius,
+                                                 pencilHardness: segment.tool.pencilReach)
                         blockGrid.forEachTile(r) { pendingBlocks.insert($0) }
                     }
                 }
@@ -3213,7 +3225,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             encodeDabTiles(seg, enc: enc, now: now)
             if t.soluble {
                 for d in seg.dabs {
-                    grid.forEachTile(grid.contact(d, kind: .pencil, radius: t.canvasRadius)) { solubleTiles.insert($0) }
+                    grid.forEachTile(grid.contact(d, kind: .pencil, radius: t.canvasRadius, pencilHardness: t.pencilReach)) { solubleTiles.insert($0) }
                 }
             }
 
@@ -3352,7 +3364,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             bins.removeAll(keepingCapacity: true)
             for d in seg.dabs[start..<min(start + batchSize, seg.dabs.count)] {
                 let bit = UInt32(1) << dabs.count
-                let r = grid.contact(d, kind: t.kind, radius: t.canvasRadius)
+                let r = grid.contact(d, kind: t.kind, radius: t.canvasRadius, pencilHardness: t.pencilReach)
                 dabs.append(toSplat(d))
                 grid.forEachTile(r) { dabBins.insert(tile: $0, bit: bit) }
                 grid.forEachTile(r, margin: 1) { dirty.insert($0) }

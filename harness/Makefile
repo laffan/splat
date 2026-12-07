@@ -4,6 +4,7 @@
 #                  metal_stdlib (catches C++-level mistakes, not Metal-only rules)
 #   make psd       PSD reader and writer: round trip, damaged files, and a
 #                  cross-check with ImageMagick when it is installed
+#   make pencil    a test sheet of the pencil's grades (build/out)
 #   make run       build everything, render all scenarios on all surfaces
 #                  into build/out/*.png
 #
@@ -18,7 +19,7 @@ BUILD    := build
 SCENARIOS := ink wash pencil oil mixed interact blend
 SURFACES  := 0 1 2
 
-.PHONY: all check test run clean psd
+.PHONY: all check test run clean psd pencil
 
 all: $(BUILD)/run $(BUILD)/strokegen
 
@@ -52,6 +53,17 @@ $(BUILD)/place_test: place_test.cpp engine.cpp engine.h $(SHADERS)/SplatCore.h $
 
 STROKE_TEST_SRC := ../Splat/Engine/StrokeEngine.swift ../Splat/Engine/CanvasTiles.swift \
                    ../Splat/Engine/ImageExport.swift ../Splat/Engine/StrokeDocument.swift
+
+$(BUILD)/pencil_preview: pencil_preview.cpp engine.cpp engine.h $(SHADERS)/SplatCore.h $(SHADERS)/SplatCompat.h $(SHADERS)/SplatTypes.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) pencil_preview.cpp engine.cpp -o $@
+
+# The pencil's grades side by side (8B to 6H, and the pencil before
+# grades) on cold-press and smooth paper: build/out/pencil_sheet_*.png
+pencil: $(BUILD)/pencil_preview
+	mkdir -p $(BUILD)/out
+	$(BUILD)/pencil_preview $(BUILD)/out 2
+	$(BUILD)/pencil_preview $(BUILD)/out 0
+	python3 topng.py $(BUILD)/out
 
 $(BUILD)/stroke_test: stroke_test/main.swift $(STROKE_TEST_SRC) | $(BUILD)
 	$(SWIFTC) -O $(STROKE_TEST_SRC) stroke_test/main.swift -o $@
