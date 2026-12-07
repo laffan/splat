@@ -124,7 +124,7 @@ final class ScrubControl: UIControl {
 struct ToolSettings: Codable, Equatable {
     var current: Int           // ToolKind.rawValue
     var tools: [ToolPreset]
-    /// The sidebar's buttons top to bottom ("move", "cut", "tool.<raw>");
+    /// The sidebar's buttons top to bottom ("move", "zoom", "cut", "tool.<raw>");
     /// nil in settings saved before the tools could be put in order.
     var order: [String]? = nil
 

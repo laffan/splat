@@ -303,6 +303,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
     }
     private var viewCenter: SIMD2<Float>? { didSet { if viewCenter != oldValue { onViewChanged?() } } }
+    /// The whole page slid on the screen by two fingers at zoom 1, in
+    /// drawable pixels (it may slide under the bars). Kept so the page's
+    /// middle stays on the screen (see shiftInView).
+    private var viewShift = SIMD2<Float>(0, 0) { didSet { if viewShift != oldValue { onViewChanged?() } } }
     /// The canvas moved on screen (zoom, pan, a new size): views that
     /// follow something on it (a guide's menu) lay themselves out again.
     var onViewChanged: (() -> Void)?
@@ -486,8 +490,16 @@ final class Renderer: NSObject, MTKViewDelegate {
         needsPresent = true
     }
 
-    /// The part of the drawable the canvas is fitted into: origin and size.
+    /// The part of the drawable the canvas is fitted into: origin and
+    /// size, slid by two fingers (viewShift).
     private func fitArea() -> (origin: SIMD2<Float>, size: SIMD2<Float>) {
+        let a = baseFitArea()
+        return (a.origin + shiftInView(a), a.size)
+    }
+
+    /// The part of the drawable inside the bars, where the page sits
+    /// before it is slid.
+    private func baseFitArea() -> (origin: SIMD2<Float>, size: SIMD2<Float>) {
         let dw = Float(drawableSize.width), dh = Float(drawableSize.height)
         let i = displayInsets
         var w = dw - i.y - i.w, h = dh - i.x - i.z
@@ -495,6 +507,15 @@ final class Renderer: NSObject, MTKViewDelegate {
         if w < dw * 0.3 || h < dh * 0.3 { return (SIMD2<Float>(0, 0), SIMD2<Float>(dw, dh)) }
         w = max(w, 1); h = max(h, 1)
         return (SIMD2<Float>(i.y, i.x), SIMD2<Float>(w, h))
+    }
+
+    /// The slide, held so the middle of the page stays on the screen
+    /// (the drawable may have changed size since it was made).
+    private func shiftInView(_ base: (origin: SIMD2<Float>, size: SIMD2<Float>)) -> SIMD2<Float> {
+        let mid = base.origin + base.size * 0.5
+        let lo = -mid
+        let hi = SIMD2<Float>(Float(drawableSize.width), Float(drawableSize.height)) - mid
+        return pointwiseMin(pointwiseMax(viewShift, lo), hi)
     }
     private var drawableSize = CGSize.zero { didSet { if drawableSize != oldValue { onViewChanged?() } } }
 
@@ -1281,7 +1302,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         let p = made.piece
         // The visible part of the canvas, in canvas pixels.
         let m = displayMapping()
-        let area = fitArea()
+        let area = baseFitArea()
         let lo = pointwiseMax((area.origin - m.offset) / m.scale, SIMD2<Float>(0, 0))
         let hi = pointwiseMin((area.origin + area.size - m.offset) / m.scale,
                           SIMD2<Float>(Float(canvasWidth), Float(canvasHeight)))
@@ -2267,17 +2288,56 @@ final class Renderer: NSObject, MTKViewDelegate {
         needsPresent = true
     }
 
+    /// Two fingers dragging: at zoom 1 the whole page slides on the
+    /// screen (under the bars if need be); zoomed in, the view moves
+    /// over the page inside its frame.
     func pan(by delta: CGPoint, scale: CGFloat) {
         guard canvasWidth > 0 else { return }
+        let v = SIMD2<Float>(Float(delta.x * scale), Float(delta.y * scale))
+        if !isZoomedIn {
+            let base = baseFitArea()
+            let mid = base.origin + base.size * 0.5
+            let room = SIMD2<Float>(Float(drawableSize.width), Float(drawableSize.height)) - mid
+            viewShift = pointwiseMin(pointwiseMax(shiftInView(base) + v, -mid), room)
+            needsPresent = true
+            return
+        }
         let m = displayMapping()
-        let d = canvasDirection(fromViewVector: SIMD2<Float>(Float(delta.x * scale), Float(delta.y * scale))) / m.scale
+        let d = canvasDirection(fromViewVector: v) / m.scale
         viewCenter = clampCenter(currentViewCenter() - d)
         needsPresent = true
+    }
+
+    /// Zoomed in past the fit (the Zoom button shows it lit). Main thread.
+    var isZoomedIn: Bool { viewZoom > 1.001 }
+
+    /// The Zoom button: to 2x about the middle of what shows between the
+    /// bars, or back to the fit (the page keeps where it was slid).
+    func toggleZoom(scale: CGFloat) {
+        guard canvasWidth > 0 else { return }
+        if isZoomedIn {
+            viewZoom = 1
+            viewCenter = nil
+            needsPresent = true
+            return
+        }
+        let a = baseFitArea()
+        let mid = (a.origin + a.size * 0.5) / Float(max(scale, 1e-3))
+        // About the middle of the screen, or the page's own middle when
+        // the page has slid away from it.
+        var at = CGPoint(x: CGFloat(mid.x), y: CGFloat(mid.y))
+        if !isInsideFrame(viewPoint: at, scale: scale) {
+            let f = fitArea()
+            let c = (f.origin + f.size * 0.5) / Float(max(scale, 1e-3))
+            at = CGPoint(x: CGFloat(c.x), y: CGFloat(c.y))
+        }
+        zoom(by: 2 / viewZoom, around: at, scale: scale)
     }
 
     func resetView() {
         viewZoom = 1
         viewCenter = nil
+        viewShift = SIMD2<Float>(0, 0)
         needsPresent = true
     }
 
@@ -2610,6 +2670,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 movePaper = nil; moveMarks = nil; moveShift = nil
                 viewZoom = 1
                 viewCenter = nil
+                viewShift = SIMD2<Float>(0, 0)
                 needsFullComposite = true
                 startReplay(doc)
             case .restore(let doc, let snap):
@@ -2637,6 +2698,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 movePaper = nil; moveMarks = nil; moveShift = nil
                 viewZoom = 1
                 viewCenter = nil
+                viewShift = SIMD2<Float>(0, 0)
                 needsFullComposite = true
                 needsPresent = true
                 if encodeRestore(cb, snap, now: now) {

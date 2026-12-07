@@ -1732,7 +1732,7 @@ final class HueStrip: UIControl {
 /// The ruler: a long, light blue strip drawn over the canvas in screen
 /// space, marked in real inches (sixteenths) out both ways from 0, which
 /// starts at the middle of the screen. While it shows, two fingers move
-/// and turn it (in place of zoom and pan; it holds at each 45°), one finger
+/// and turn it (in place of pan and turn; it holds at each 45°), one finger
 /// along it slides the markings, and a double tap on it brings 0 back to
 /// the middle of the screen. Pencil strokes that start near either edge
 /// (or on the ruler) run along that edge. It takes no touches itself:

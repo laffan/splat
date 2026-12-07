@@ -12,8 +12,9 @@
 // up or down to change it; the ink brush's include the dry time and Dry),
 // and below them the saved presets (+ saves the current tool). Hold a
 // preset or a saved colour to put them in order or delete them.
-// Two fingers zoom and pan the view, or twist to turn the page (as a
-// notebook turned on a desk); a two-finger tap undoes.
+// Two fingers slide the page on the screen (zoomed in, they move the
+// view over it), or twist to turn the page (as a notebook turned on a
+// desk); a two-finger tap undoes. Zoom, under Move, shows the page at 2x.
 // Drawings save themselves a moment after each change (DocumentLibrary).
 
 import ImageIO
@@ -238,6 +239,8 @@ final class CanvasViewController: UIViewController {
     /// brush selected before stays current underneath.
     private var moveMode = false
     private var moveButton = UIButton()
+    /// Zoom, under Move: the page at 2x and back.
+    private var zoomButton = UIButton()
     /// The scissors: an outline drawn on the canvas cuts out the marks in
     /// it, which then float to be moved, turned and scaled (as a pasted or
     /// dropped image does) until they are placed.
@@ -248,11 +251,11 @@ final class CanvasViewController: UIViewController {
     /// The ruler (the sidebar's Ruler shows and hides it).
     private let rulerOverlay = RulerOverlay()
     private var rulerButton = UIButton()
-    /// Zoom and pan: off while the ruler shows (two fingers move it).
+    /// Pan and turn: off while the ruler shows (two fingers move it).
     private var zoomGestures: [UIGestureRecognizer] = []
     /// A piece floats over the canvas with its frame shown.
     private var placing = false
-    /// The canvas's own finger gestures (zoom, pan, undo, eyedropper),
+    /// The canvas's own finger gestures (pan, turn, undo, eyedropper),
     /// paused while a piece is placed.
     private var canvasGestures: [UIGestureRecognizer] = []
 
@@ -317,15 +320,14 @@ final class CanvasViewController: UIViewController {
         r.onRedrawProgress = { [weak self] p in self?.redrawProgress(p) }
 
         // Fingers navigate (the Pencil draws).
-        let pinch = UIPinchGestureRecognizer(target: self, action: #selector(pinched(_:)))
+        // Two fingers slide the page (no pinch: the Zoom button zooms).
         let pan = UIPanGestureRecognizer(target: self, action: #selector(panned(_:)))
         pan.minimumNumberOfTouches = 2
-        // Two-finger tap: undo, as soon as the fingers lift. It requires pinch
-        // and pan to fail, so zooming or panning never undoes; both fail the
+        // Two-finger tap: undo, as soon as the fingers lift. It requires pan
+        // and the twist to fail, so moving never undoes; they fail the
         // moment still fingers lift, so the tap does not wait.
         let undoTap = UITapGestureRecognizer(target: self, action: #selector(twoFingerTapped))
         undoTap.numberOfTouchesRequired = 2
-        undoTap.require(toFail: pinch)
         undoTap.require(toFail: pan)
         // One finger held still: the eyedropper.
         let hold = UILongPressGestureRecognizer(target: self, action: #selector(longPressed(_:)))
@@ -336,15 +338,15 @@ final class CanvasViewController: UIViewController {
         // (it is not zoomed while it turns; see turned(_:)).
         let twist = UIRotationGestureRecognizer(target: self, action: #selector(turned(_:)))
         undoTap.require(toFail: twist)
-        for g in [pinch, pan, twist, undoTap, hold] as [UIGestureRecognizer] {
+        for g in [pan, twist, undoTap, hold] as [UIGestureRecognizer] {
             g.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
             // A finger dragging with the move tool ends the move as it lifts,
             // not once these have given up on it.
             g.delaysTouchesEnded = false
             cv.addGestureRecognizer(g)
         }
-        canvasGestures = [pinch, pan, twist, undoTap, hold]
-        zoomGestures = [pinch, pan, twist]
+        canvasGestures = [pan, twist, undoTap, hold]
+        zoomGestures = [pan, twist]
         cv.onCut = { [weak self] outline in self?.cut(outline) }
         cv.onStroke = { [weak self] in self?.strokeStarted() }
         pieceOverlay.renderer = r
@@ -370,10 +372,12 @@ final class CanvasViewController: UIViewController {
             if Thread.isMainThread {
                 self?.guideOverlay.refresh()
                 self?.updateChipMask()
+                self?.updateZoomButton()
             } else {
                 DispatchQueue.main.async {
                     self?.guideOverlay.refresh()
                     self?.updateChipMask()
+                    self?.updateZoomButton()
                 }
             }
         }
@@ -1070,6 +1074,12 @@ final class CanvasViewController: UIViewController {
         moveButton = moveB
         Self.squareOffCorners(moveB)
         sidebarButtons["move"] = moveB
+        let zoomB = makeSidebarIcon("plus.magnifyingglass", label: "Zoom")
+        zoomB.accessibilityHint = "Shows the page at twice the size, or back to the whole page"
+        zoomB.addAction(UIAction { [weak self] _ in self?.toggleZoom() }, for: .touchUpInside)
+        zoomButton = zoomB
+        Self.squareOffCorners(zoomB)
+        sidebarButtons["zoom"] = zoomB
         let cutB = makeArtButton(label: "Cut")
         cutB.accessibilityHint = "Draw around marks to cut them out, then move, turn or scale them"
         cutB.addAction(UIAction { [weak self] _ in self?.selectCut() }, for: .touchUpInside)
@@ -1099,7 +1109,11 @@ final class CanvasViewController: UIViewController {
         if !order.isEmpty, !order.contains("ruler") {
             order.insert("ruler", at: order.firstIndex(of: "cut").map { $0 + 1 } ?? order.count)
         }
-        let defaults = ["move", "cut", "ruler"] + Self.toolOrder.map { Self.sidebarID($0) }
+        // So did Zoom: under Move.
+        if !order.isEmpty, !order.contains("zoom") {
+            order.insert("zoom", at: order.firstIndex(of: "move").map { $0 + 1 } ?? 0)
+        }
+        let defaults = ["move", "zoom", "cut", "ruler"] + Self.toolOrder.map { Self.sidebarID($0) }
         for id in defaults where !order.contains(id) { order.append(id) }
         for id in Array(NSOrderedSet(array: order)) as? [String] ?? defaults {
             if let b = sidebarButtons[id] { toolColumn.addArrangedSubview(b) }
@@ -2022,7 +2036,7 @@ final class CanvasViewController: UIViewController {
     }
 
     /// The canvas's finger gestures: none while a piece floats (its frame
-    /// takes the touches), and no zoom or pan while the ruler shows.
+    /// takes the touches), and no pan or turn while the ruler shows.
     private func updateCanvasGestures() {
         for g in canvasGestures {
             g.isEnabled = !placing && !(rulerOverlay.isShown && zoomGestures.contains(where: { $0 === g }))
@@ -3312,10 +3326,25 @@ final class CanvasViewController: UIViewController {
 
     // MARK: - View navigation
 
-    @objc private func pinched(_ g: UIPinchGestureRecognizer) {
-        guard let cv = canvasView else { return }
-        renderer?.zoom(by: Float(g.scale), around: g.location(in: cv), scale: cv.contentScaleFactor)
-        g.scale = 1
+    /// The Zoom button: 2x about the middle of the screen, or back.
+    private func toggleZoom() {
+        guard let cv = canvasView, let r = renderer else { return }
+        r.toggleZoom(scale: cv.contentScaleFactor)
+        updateZoomButton()
+    }
+
+    /// Zoom lit (and its icon a minus) while the page is zoomed in.
+    private func updateZoomButton() {
+        let on = renderer?.isZoomedIn ?? false
+        let b = zoomButton
+        var config = b.configuration
+        config?.image = UIImage(systemName: on ? "minus.magnifyingglass" : "plus.magnifyingglass")
+        config?.background.backgroundColor = .clear
+        config?.baseForegroundColor = on ? UIColor.white : UIColor.label
+        b.configuration = config
+        b.backgroundColor = on ? UIColor.tintColor : UIColor.clear
+        b.accessibilityTraits = on ? [.button, .selected] : .button
+        b.accessibilityValue = on ? "2x" : nil
     }
 
     private var turnStart: Float = 0
