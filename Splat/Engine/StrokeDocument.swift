@@ -134,7 +134,9 @@ public struct PieceGrid: Equatable {
     public var gap: SIMD2<Float>
     public var skewX = SIMD2<Float>(0, 0)
     public var skewY = SIMD2<Float>(0, 0)
-    public var mode = Mode.skew
+    /// What dragging a copy does (a grid written without one, square and
+    /// unpinned, opens in Transform).
+    public var mode = Mode.transform
     /// Copies dragged in Distort, first dragged first.
     public var pins: [Pin] = []
 
@@ -143,6 +145,9 @@ public struct PieceGrid: Equatable {
         case skew = 0
         /// Copies are dragged one by one and the grid bends between them.
         case distort = 1
+        /// The grid spreads or closes up from one dragged copy, across and
+        /// down (its spacing, as the old sliders set it), staying square.
+        case transform = 2
     }
 
     /// A copy dragged in Distort: `offset` from where the skewed grid
@@ -169,6 +174,8 @@ public struct PieceGrid: Equatable {
     /// The most the copies overlap with the old spacing sliders: a
     /// quarter of the piece apart (files before version 10).
     public static let minGap: Float = -0.75
+    /// The widest Transform spreads them: ten pieces apart.
+    public static let maxGap: Float = 10
     /// The most copies a grid holds (the piece among them).
     public static let maxCopies = 400
 
@@ -280,6 +287,16 @@ public struct PieceGrid: Equatable {
         }
         g.pins = []
         return g
+    }
+
+    /// Spreads or closes the grid so copy (column, row) moves by `d`
+    /// (fractions of the piece's size) as near as its spacing can take it:
+    /// the step across changes by d.x over its column, the step down by
+    /// d.y over its row (a copy in the piece's own column or row changes
+    /// only the other), down to copies overlapping by `minGap`.
+    public mutating func stretch(column i: Int, row j: Int, by d: SIMD2<Float>) {
+        if i != 0 { gap.x = min(max(gap.x + d.x / Float(i), Self.minGap), Self.maxGap) }
+        if j != 0 { gap.y = min(max(gap.y + d.y / Float(j), Self.minGap), Self.maxGap) }
     }
 
     /// Leans the whole grid so copy (column, row) moves by `d` (fractions

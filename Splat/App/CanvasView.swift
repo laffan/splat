@@ -343,7 +343,7 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
     private let rightDivider = PieceOverlay.divider()
 
     /// Over the tray: the sliders of Tear, Hue or Tint, or the grid of
-    /// copies' Skew and Distort, one at a time.
+    /// copies' Transform, Skew and Distort, one at a time.
     private enum Panel { case tear, hue, tint, grid }
     private var panelKind: Panel?
     /// Hue or Tint was pressed: its panel shows until pressed again.
@@ -360,8 +360,9 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
     private let tintAmountSlider = UISlider()
     private let tintSwatch = UIView()
     private let tintValue = UILabel()
-    /// Skew or Distort, for dragging the copies' dots.
-    private let modeControl = UISegmentedControl(items: ["Skew", "Distort"])
+    /// Transform, Skew or Distort, for dragging the copies' dots.
+    private let modeControl = UISegmentedControl(items: ["Transform", "Skew", "Distort"])
+    private static let modes: [PieceGrid.Mode] = [.transform, .skew, .distort]
     private let copiesLabel = UILabel()
     private let straightenButton = PieceOverlay.resetButton("Straighten") {}
 
@@ -761,7 +762,7 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
                                                     Self.cell("Strength", tintAmountSlider, tintValue)]),
                                          Self.resetButton("No Tint") { [weak self] in self?.reset(.tint) }])
 
-        // The grid of copies: Skew or Distort for dragging their dots, how
+        // The grid of copies: Transform, Skew or Distort for dragging their dots, how
         // many there are, Straighten (the grid square again) and No Copies.
         modeControl.selectedSegmentIndex = 0
         modeControl.accessibilityLabel = "Reshape copies"
@@ -883,7 +884,7 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
     }
 
     /// The panel that shows: the tear's while tearing, else Hue's or
-    /// Tint's when chosen, else Skew and Distort while there are copies.
+    /// Tint's when chosen, else Transform, Skew and Distort while there are copies.
     private func showPanel() {
         var kind: Panel?
         if tearing {
@@ -950,18 +951,20 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         refresh()
     }
 
-    /// Skew or Distort chosen. Skew leans the whole grid through the first
-    /// copy dragged in Distort (the others go back on the grid); Distort
-    /// starts from the grid as it leans.
+    /// Transform, Skew or Distort chosen. Leaving Distort, the whole grid
+    /// leans through the first copy dragged there (the others go back on
+    /// the grid); Distort starts from the grid as it leans.
     private func modeChosen() {
         guard let r = renderer, var style = r.pieceStyle, var g = style.grid else { return }
-        let mode: PieceGrid.Mode = modeControl.selectedSegmentIndex == 1 ? .distort : .skew
+        let i = modeControl.selectedSegmentIndex
+        let mode = Self.modes.indices.contains(i) ? Self.modes[i] : .transform
         guard mode != g.mode else { return }
         r.notePieceEdit()
-        if mode == .skew {
-            g = g.skewedFromFirstPin(size: SIMD2<Float>(1, 1))
-        } else {
+        if mode == .distort {
             g.mode = .distort
+        } else {
+            g = g.skewedFromFirstPin(size: SIMD2<Float>(1, 1))
+            g.mode = mode
         }
         style.grid = g
         r.setPieceStyle(style)
@@ -996,7 +999,7 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
             tintSwatch.backgroundColor = .clear
         }
         if let g = style.grid {
-            modeControl.selectedSegmentIndex = g.mode == .distort ? 1 : 0
+            modeControl.selectedSegmentIndex = Self.modes.firstIndex(of: g.mode) ?? 0
             copiesLabel.text = "\(g.columns.count) × \(g.rows.count)"
             straightenButton.isEnabled = g.isShaped
         }
@@ -1433,7 +1436,9 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         }
     }
 
-    /// A copy's dot dragged by `d` (view points). Skew: the whole grid
+    /// A copy's dot dragged by `d` (view points). Transform: the grid's
+    /// spacing across and down grows or shrinks so that copy follows the
+    /// touch as near as it can, the grid staying as it leans. Skew: the whole grid
     /// leans and spreads so that copy follows the touch, the piece staying
     /// put. Distort: the copy follows the touch and stays where it is
     /// left, and the grid bends smoothly between it, the other dragged
@@ -1442,6 +1447,8 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         guard let r = renderer, var style = r.pieceStyle, var g = startGrid,
               let share = r.pieceShare(fromViewMove: d, at: grabStart, scale: viewScale) else { return }
         switch g.mode {
+        case .transform:
+            g.stretch(column: i, row: j, by: share)
         case .skew:
             g.lean(column: i, row: j, by: share)
         case .distort:
