@@ -520,6 +520,13 @@ final class StampPad: UIView {
         }
     }
 
+    /// The freehand pen's place, eased toward the touch (see smoothed).
+    private var eased: CGPoint?
+    private var easedTime: TimeInterval = 0
+    /// How quickly the pen catches up with the touch (seconds): enough to
+    /// even out a shaky hand, too little to feel behind.
+    private static let easing: TimeInterval = 0.016
+
     /// A shape being dragged out: where it started, and the face before it.
     private var shapeStart: CGPoint?
     private var shapeBase: CGImage?
@@ -614,6 +621,8 @@ final class StampPad: UIView {
             return
         }
         last = [p]
+        eased = p
+        easedTime = t.timestamp
         context.setFillColor(gray: white ? 1 : 0, alpha: 1)
         context.fillEllipse(in: CGRect(x: p.x - tip / 2, y: p.y - tip / 2, width: tip, height: tip))
         show()
@@ -626,8 +635,26 @@ final class StampPad: UIView {
             show()
             return
         }
-        for c in event?.coalescedTouches(for: t) ?? [t] { add(c.location(in: self)) }
+        for c in event?.coalescedTouches(for: t) ?? [t] { add(smoothed(c)) }
         show()
+    }
+
+    /// The touch's place, eased: each sample moves the pen part of the way
+    /// to it, more the longer since the last, so a tremor's quick wobbles
+    /// mostly cancel while the stroke's own course comes through.
+    private func smoothed(_ touch: UITouch) -> CGPoint {
+        let p = touch.location(in: self)
+        guard let e = eased else {
+            eased = p
+            easedTime = touch.timestamp
+            return p
+        }
+        let dt = max(touch.timestamp - easedTime, 0)
+        easedTime = touch.timestamp
+        let k = CGFloat(1 - exp(-dt / Self.easing))
+        let next = CGPoint(x: e.x + (p.x - e.x) * k, y: e.y + (p.y - e.y) * k)
+        eased = next
+        return next
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -644,10 +671,12 @@ final class StampPad: UIView {
             endShape()
             return
         }
+        // To where the pen lifted (the easing trails it a little).
         add(t.location(in: self))
         if let a = last.last { segment(from: last.count >= 2 ? mid(last[last.count - 2], a) : a, control: a, to: a) }
         touch = nil
         last = []
+        eased = nil
         show()
     }
 

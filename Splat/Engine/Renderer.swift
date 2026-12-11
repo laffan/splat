@@ -1087,11 +1087,34 @@ final class Renderer: NSObject, MTKViewDelegate {
         /// each way, as makeLiftPiece makes it); nil uncropped. The frame,
         /// and the copies' spacing, follow it.
         var cropBox: SIMD4<Float>?
-        var box: SIMD4<Float> { cropBox ?? SIMD4<Float>(0, 0, size.x, size.y) }
+        /// The frame where a side handle drew it out past the piece (piece
+        /// pixels; empty there), nil when it reaches no further than the
+        /// piece. The copies' spacing follows it; what is recorded is the
+        /// piece within it (see recordedGrid).
+        var frame: SIMD4<Float>?
+        /// What is kept of the piece: its crop box, or all of it.
+        var contentBox: SIMD4<Float> { cropBox ?? SIMD4<Float>(0, 0, size.x, size.y) }
+        var box: SIMD4<Float> { frame ?? contentBox }
         /// The frame's width and height (piece pixels): the copies' tile.
         var tileSize: SIMD2<Float> { SIMD2<Float>(box.z - box.x, box.w - box.y) }
         /// The frame's middle from the piece's (piece pixels, on its axes).
         var boxShift: SIMD2<Float> { SIMD2<Float>((box.x + box.z) * 0.5, (box.y + box.w) * 0.5) - size * 0.5 }
+        /// The kept part's middle from the piece's (piece pixels, on its axes).
+        var contentShift: SIMD2<Float> {
+            let b = contentBox
+            return SIMD2<Float>((b.x + b.z) * 0.5, (b.y + b.w) * 0.5) - size * 0.5
+        }
+        /// Its repeats as recorded: the piece is recorded as the kept part,
+        /// so a grid spaced by a frame drawn out past it is rescaled to
+        /// put every copy where it shows.
+        var recordedStyle: PieceStyle {
+            guard frame != nil, var g = style.grid else { return style }
+            let b = contentBox
+            g = g.rescaled(from: tileSize, to: SIMD2<Float>(b.z - b.x, b.w - b.y))
+            var out = style
+            out.grid = g
+            return out
+        }
         /// The grid its copies' offsets were last worked out for, and them.
         private var warpGrid: PieceGrid?
         private var warpSize: SIMD2<Float>?
@@ -1155,6 +1178,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         var style: PieceStyle
         var crop: SIMD4<Float>?
         var cropBox: SIMD4<Float>?
+        var frame: SIMD4<Float>?
     }
 
     private var piece: Piece?
@@ -1455,7 +1479,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
 
     private func state(of p: Piece) -> PieceState {
-        PieceState(pose: p.pose, tears: p.tears.count, style: p.style, crop: p.crop, cropBox: p.cropBox)
+        PieceState(pose: p.pose, tears: p.tears.count, style: p.style, crop: p.crop, cropBox: p.cropBox,
+                   frame: p.frame)
     }
 
     /// Undo while a piece floats: it goes back to how it was before its
@@ -1471,6 +1496,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             p.future.append((now, p.tears))
             p.pose = last.pose
             p.style = last.style
+            p.frame = last.frame
             if last.crop != p.crop {
                 p.crop = last.crop
                 p.cropBox = last.cropBox
@@ -1500,6 +1526,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             let cropChanged = next.state.crop != p.crop
             p.crop = next.state.crop
             p.cropBox = next.state.cropBox
+            p.frame = next.state.frame
             if next.state.tears > p.tears.count {
                 applyTears(Array(next.tears.prefix(next.state.tears)), to: p)
             } else if next.state.tears < p.tears.count {
@@ -1548,18 +1575,28 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// The piece can be cropped (not the guide being moved).
     var pieceCanCrop: Bool { piece.map { $0.ready && !$0.isGuide } ?? false }
 
-    /// Crops the floating piece to `rect` (piece pixels, rounded to whole
-    /// ones; nil or the whole piece: uncropped). False when that would
-    /// leave nothing (too small, or no part of a cut's outline).
+    /// The floating piece's frame (piece pixels: x0, y0, x1, y1): what the
+    /// side handles move.
+    var pieceFrame: SIMD4<Float>? { piece.map { $0.box } }
+
+    /// Sets the floating piece's frame to `rect` (piece pixels, rounded to
+    /// whole ones; nil: the whole piece). Inside the piece a side crops it;
+    /// past it, the frame reaches into empty space (the copies spread with
+    /// it). False when that would leave nothing (too small, or no part of
+    /// a cut's outline).
     @discardableResult
     func setPieceCrop(_ rect: SIMD4<Float>?) -> Bool {
         guard let p = piece, p.ready, !p.isGuide else { return false }
         var crop: SIMD4<Float>?
         var box: SIMD4<Float>?
+        var frame: SIMD4<Float>?
         if let r0 = rect {
-            let r = SIMD4<Float>(max(r0.x.rounded(), 0), max(r0.y.rounded(), 0),
-                                 min(r0.z.rounded(), p.size.x), min(r0.w.rounded(), p.size.y))
-            guard r.x.isFinite, r.y.isFinite, r.z - r.x >= 4, r.w - r.y >= 4 else { return false }
+            let raw = SIMD4<Float>(r0.x.rounded(), r0.y.rounded(), r0.z.rounded(), r0.w.rounded())
+            guard raw.x.isFinite, raw.y.isFinite, raw.z.isFinite, raw.w.isFinite,
+                  raw.z - raw.x >= 4, raw.w - raw.y >= 4 else { return false }
+            // The piece's own pixels inside it.
+            let r = SIMD4<Float>(max(raw.x, 0), max(raw.y, 0), min(raw.z, p.size.x), min(raw.w, p.size.y))
+            guard r.z - r.x >= 4, r.w - r.y >= 4 else { return false }
             if r != SIMD4<Float>(0, 0, p.size.x, p.size.y) {
                 crop = r
                 switch p.source {
@@ -1570,11 +1607,19 @@ final class Renderer: NSObject, MTKViewDelegate {
                     box = b
                 }
             }
+            // Each side drawn past the piece goes where it was drawn; the
+            // others are the kept part's.
+            let kept = box ?? SIMD4<Float>(0, 0, p.size.x, p.size.y)
+            let f = SIMD4<Float>(raw.x < 0 ? raw.x : kept.x, raw.y < 0 ? raw.y : kept.y,
+                                 raw.z > p.size.x ? raw.z : kept.z, raw.w > p.size.y ? raw.w : kept.w)
+            if f != kept { frame = f }
         }
-        guard crop != p.crop else { return true }
+        guard crop != p.crop || frame != p.frame else { return true }
+        let cropChanged = crop != p.crop
         p.crop = crop
         p.cropBox = box
-        rebuildTear(p)
+        p.frame = frame
+        if cropChanged { rebuildTear(p) }
         needsPresent = true
         return true
     }
@@ -1585,9 +1630,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         return SIMD4<Float>(crop.x + o.x, crop.y + o.y, crop.z + o.x, crop.w + o.y)
     }
 
-    /// Where the middle of the piece's frame (its crop box) lands at `pose`.
-    private static func boxCenter(_ p: Piece, at pose: PiecePose) -> SIMD2<Float> {
-        let b = p.boxShift
+    /// Where the middle of what is kept of the piece (its crop box, not a
+    /// frame drawn out past it) lands at `pose`: where it is recorded.
+    private static func contentCenter(_ p: Piece, at pose: PiecePose) -> SIMD2<Float> {
+        let b = p.contentShift
         let c = cos(pose.rotation) * pose.scale, s = sin(pose.rotation) * pose.scale
         return pose.center + SIMD2<Float>(c * b.x - s * b.y, s * b.x + c * b.y)
     }
@@ -1748,14 +1794,16 @@ final class Renderer: NSObject, MTKViewDelegate {
         let time = documentTime(CACurrentMediaTime())
         let k = document.scale
         // Cropped, it is recorded as the piece it was cut down to, whose
-        // middle is the crop box's.
-        let center = Renderer.boxCenter(p, at: p.pose)
+        // middle is the crop box's (with its frame drawn out past it, its
+        // copies spaced to match: see recordedStyle).
+        let center = Renderer.contentCenter(p, at: p.pose)
+        let style = p.recordedStyle
         switch p.source {
         case .lift(let outline):
             let kept = p.crop.map { Renderer.clip(outline, to: Renderer.canvasRect(p, $0)) } ?? outline
             document.recordLift(outline: kept.map { $0 / k },
                                 to: Placement(center: center / k, scale: p.pose.scale, rotation: p.pose.rotation,
-                                              style: p.style),
+                                              style: style),
                                 mode: p.copied ? .copy : .move, tears: p.tears, time: time)
         case .image(let image):
             var placed = image, tears = p.tears, at = center
@@ -1767,7 +1815,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 }
             }
             document.recordImage(placed, at: Placement(center: at / k, scale: p.pose.scale / k,
-                                                       rotation: p.pose.rotation, style: p.style),
+                                                       rotation: p.pose.rotation, style: style),
                                  tears: tears, time: time)
         }
         // A cropped cut: what lies outside the crop goes back where it was,
@@ -1819,7 +1867,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         let k = document.scale
         let kept = p.crop.map { Renderer.clip(outline, to: Renderer.canvasRect(p, $0)) } ?? outline
         document.recordLift(outline: kept.map { $0 / k },
-                            to: Placement(center: Renderer.boxCenter(p, at: p.start) / k, scale: 1, rotation: 0),
+                            to: Placement(center: Renderer.contentCenter(p, at: p.start) / k, scale: 1, rotation: 0),
                             mode: .remove, time: documentTime(CACurrentMediaTime()))
         // The lift already took the marks off the canvas; nothing is placed
         // (cropped, the marks outside the crop go back).

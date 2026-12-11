@@ -1463,7 +1463,7 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
             grab = grabKind(at: grabStart)
             startPose = r.piecePose
             startGrid = r.pieceStyle?.grid
-            if let full = r.pieceFullSize { startCrop = r.pieceCrop ?? SIMD4<Float>(0, 0, full.x, full.y) }
+            startCrop = r.pieceFrame
             if case .copy(let i, let j)? = grab { startOffset = r.pieceCopyOffset(column: i, row: j) }
             if grab != nil { r.notePieceEdit() }
         case .changed:
@@ -1515,11 +1515,14 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
               let move = r.pieceLocal(fromViewMove: d, at: grabStart, scale: viewScale) else { return }
         var c = start
         let least: Float = 8
+        // In to crop it, out past it (up to twice its size each way) for
+        // room round it.
+        let far = full * 2
         switch side {
-        case 0: c.y = min(max(start.y + move.y, 0), c.w - least)
-        case 1: c.z = max(min(start.z + move.x, full.x), c.x + least)
-        case 2: c.w = max(min(start.w + move.y, full.y), c.y + least)
-        default: c.x = min(max(start.x + move.x, 0), c.z - least)
+        case 0: c.y = min(max(start.y + move.y, -far.y), c.w - least)
+        case 1: c.z = max(min(start.z + move.x, full.x + far.x), c.x + least)
+        case 2: c.w = max(min(start.w + move.y, full.y + far.y), c.y + least)
+        default: c.x = min(max(start.x + move.x, -far.x), c.z - least)
         }
         if r.setPieceCrop(c) { refresh() }
     }

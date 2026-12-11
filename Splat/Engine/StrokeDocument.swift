@@ -208,6 +208,20 @@ public struct PieceGrid: Equatable {
     /// Reshaped by dragging: skewed, or with copies pinned.
     public var isShaped: Bool { skewX != .zero || skewY != .zero || !pins.isEmpty }
 
+    /// The same copies, in the same places, for a piece whose tile is
+    /// `to` where it was `from` (piece pixels): the spacing, lean and pins
+    /// are shares of the tile, so they scale by from / to.
+    public func rescaled(from: SIMD2<Float>, to: SIMD2<Float>) -> PieceGrid {
+        guard to.x > 0, to.y > 0 else { return self }
+        let r = from / to
+        var g = self
+        g.gap = (SIMD2<Float>(1, 1) + gap) * r - 1
+        g.skewX = skewX * r
+        g.skewY = skewY * r
+        g.pins = pins.map { Pin(column: $0.column, row: $0.row, offset: $0.offset * r) }
+        return g
+    }
+
     /// The steps from one column to the next and one row to the next, in
     /// piece pixels on the piece's axes, for a piece `size` piece pixels.
     public func steps(size: SIMD2<Float>) -> (x: SIMD2<Float>, y: SIMD2<Float>) {
