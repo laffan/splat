@@ -2866,6 +2866,76 @@ SPL_INLINE float roundedBoxDistance(float2 p, float4 box, float r)
     return length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f) - r;
 }
 
+// ---------------------------------------------------------------------------
+// Rubber stamps (k_stamp)
+// ---------------------------------------------------------------------------
+// A rubber stamp dabbed on an ink pad and pressed by hand. What a real
+// print shows, and where each comes from here:
+//   * the rubber meets only the paper's high points: in the hollows of a
+//     rough paper the ink is missing, as specks that follow the grain;
+//     more of them with little ink or a light press (relief vs. squeeze);
+//   * the pad never inks the rubber evenly: broad lighter and darker
+//     clouds, and the pad's own finer grain;
+//   * a hand never presses quite flat: one side of the print lighter than
+//     the other (tilt), and the block's outer edge lighter still;
+//   * ink gathers along the rubber's edges (a darker rim to each shape)
+//     and, from a wet pad, squeezes out a hair past them;
+//   * grit: the rubber's edges a little ragged, specks of missing ink and
+//     tiny dense dots, from dust and the rubber's own texture.
+struct StampInk {
+    float cover;      // share of the pixel the ink reaches, 0..1
+    float strength;   // how much dye it leaves there (1: a full, even print)
+};
+
+// face: the rubber here (0..1, sampled at the pixel); faceNear: the rubber
+// averaged over a few reference pixels round it; uv: the place on the
+// face (0..1); ref: the pixel in reference pixels (so the grit keeps its
+// size at any canvas scale); paperH, tooth: the paper's relief here and
+// its tooth; ink, tilt, seed: see SplatStampUniforms.
+SPL_INLINE StampInk stampPrint(float face, float faceNear, float2 uv, float2 ref, float paperH, float tooth,
+                               float ink, float2 tilt, float seed)
+{
+    uint s = uint(seed * 16777216.0f);
+    StampInk out;
+    out.cover = 0.0f;
+    out.strength = 0.0f;
+    float2 c = uv - 0.5f;
+    // The press: leaning across the face, a little uneven, and lighter
+    // toward the block's outer edge, where the rubber lifts first.
+    float rim = max(abs(c.x), abs(c.y));
+    float press = 1.0f + dot(c, tilt) * 2.0f + 0.16f * gnoise(uv * 2.1f, s + 11u)
+                - 0.3f * smoothstep(0.36f, 0.5f, rim);
+    // The ink the pad left on the rubber: clouds across the face and the
+    // pad's finer grain.
+    float load = ink * (1.0f + 0.5f * fbm(uv * 3.6f, 3, s + 23u)) * (1.0f + 0.2f * gnoise(uv * 34.0f, s + 31u));
+    load = max(load, 0.0f);
+    // Grit at the paper's own scale: a fine noise and a per-pixel speck.
+    float speck = h01(hash2i(int(floor(ref.x * 0.8f)), int(floor(ref.y * 0.8f)), s + 47u));
+    // The speck is kept small: on smooth paper a strong per-pixel term
+    // reads as digital noise, where real grit clumps.
+    float grit = 0.5f * gnoise(ref * 0.55f, s + 41u) + 0.4f * gnoise(ref * 0.17f, s + 43u)
+               + 0.2f * (speck - 0.5f);
+    // The rubber's edge, a little ragged.
+    float rubber = smoothstep(0.25f, 0.75f, face + 0.22f * grit * (1.0f - abs(face * 2.0f - 1.0f)));
+    // How far into the paper's grain the rubber reaches: more ink and a
+    // harder press go deeper. Hollows below that stay bare.
+    float squeeze = 0.5f * press + 0.5f * min(load, 1.4f);
+    float relief = (paperH - 0.5f) * (0.5f + tooth);
+    float floorH = 0.16f - 0.42f * squeeze;
+    float contact = smoothstep(floorH - 0.06f, floorH + 0.06f, relief + 0.06f * grit);
+    // Starved of ink: patches where the rubber held too little to print.
+    float fed = smoothstep(0.12f, 0.38f, load * press + 0.22f * grit);
+    // Ink squeezed out past the rubber's edge by a wet pad.
+    float spill = max(faceNear - face, 0.0f) * smoothstep(0.6f, 1.1f, ink) * 0.55f;
+    out.cover = clamp(rubber * contact * fed + spill * contact, 0.0f, 1.0f);
+    // Dye per covered pixel: less where the rubber held less, more along
+    // the shapes' edges where ink gathers, and the odd dense dot.
+    float gather = clamp((face - faceNear) * 3.0f, 0.0f, 1.0f) * min(ink, 1.0f);
+    float dense = speck > 0.996f - 0.006f * ink ? 0.7f : 0.0f;
+    out.strength = (0.35f + 0.65f * clamp(load * press, 0.0f, 1.2f)) * (1.0f + 0.55f * gather + dense);
+    return out;
+}
+
 } // namespace splat
 
 #endif // SPLAT_CORE_H

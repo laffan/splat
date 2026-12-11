@@ -5,6 +5,7 @@
 #   make psd       PSD reader and writer: round trip, damaged files, and a
 #                  cross-check with ImageMagick when it is installed
 #   make pencil    a test sheet of the pencil's grades (build/out)
+#   make stamp     a test sheet of rubber stamp prints (build/out)
 #   make run       build everything, render all scenarios on all surfaces
 #                  into build/out/*.png
 #
@@ -19,7 +20,7 @@ BUILD    := build
 SCENARIOS := ink wash pencil oil mixed interact blend
 SURFACES  := 0 1 2
 
-.PHONY: all check test run clean psd pencil
+.PHONY: all check test run clean psd pencil stamp
 
 all: $(BUILD)/run $(BUILD)/strokegen
 
@@ -63,6 +64,17 @@ pencil: $(BUILD)/pencil_preview
 	mkdir -p $(BUILD)/out
 	$(BUILD)/pencil_preview $(BUILD)/out 2
 	$(BUILD)/pencil_preview $(BUILD)/out 0
+	python3 topng.py $(BUILD)/out
+
+$(BUILD)/stamp_preview: stamp_preview.cpp engine.cpp engine.h $(SHADERS)/SplatCore.h $(SHADERS)/SplatCompat.h $(SHADERS)/SplatTypes.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) stamp_preview.cpp engine.cpp -o $@
+
+# Rubber stamps pressed with little, some and full ink, three faces, on
+# smooth, graph and cold-press paper: build/out/stamp_s*.png
+stamp: $(BUILD)/stamp_preview
+	mkdir -p $(BUILD)/out
+	python3 stamp_faces.py $(BUILD)/out
+	for sf in 0 1 2; do $(BUILD)/stamp_preview $(BUILD)/out $$sf || exit 1; done
 	python3 topng.py $(BUILD)/out
 
 $(BUILD)/stroke_test: stroke_test/main.swift $(STROKE_TEST_SRC) | $(BUILD)

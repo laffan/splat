@@ -101,6 +101,7 @@
 #define TEX_PIECE_IMAGE 27  // k_pieceFromImage: the image, sRGB, premultiplied alpha
 #define TEX_PIECE_TEAR  28  // k_placePiece, k_tear: r = how much of the piece is left after tearing (1: all)
 #define TEX_PIECE_OIL   29  // wet paint, still workable: rgb = colour x volume, a = volume
+#define TEX_STAMP_FACE  30  // k_stamp: r = the stamp's rubber (1: raised, takes ink), face pixels
 // k_composite in a layered scrap (SPLAT_COMPOSITE_LAYERS): the other layers,
 // flattened, sRGB with premultiplied alpha. They share their slots with
 // two piece textures, which k_composite never binds.
@@ -116,6 +117,7 @@
 #define BUF_COUNT       6   // k_liftPiece: atomic count of lifted pixels that hold marks
 #define BUF_TEAR        7   // SplatTearUniforms
 #define BUF_PIECE_WARP  8   // SplatPieceWarp
+#define BUF_STAMP       9   // SplatStampUniforms
 
 // Per-tile feedback from the ink passes.
 #define SPLAT_TILE_WET      1   // surface water remains
@@ -352,6 +354,26 @@ typedef struct {
     float scale;      // size of the edge's wander and fibres (1: as usual)
     simd_int4 rect;
 } SplatTearUniforms;          // 64 bytes
+
+// ---------------------------------------------------------------------------
+// A rubber stamp pressed on the page (k_stamp). Canvas pixel p -> face
+// pixel (dot(axisX, p - center), dot(axisY, p - center)) + size / 2, as for
+// a piece; the face is TEX_STAMP_FACE. See splat::stampPrint for the look.
+// ---------------------------------------------------------------------------
+typedef struct {
+    simd_float2 center;      // canvas pixels: the middle of the face
+    simd_float2 axisX;
+    simd_float2 axisY;
+    simd_float2 size;        // face pixels
+    simd_float4 density;     // rgb: the ink's optical density at full strength, a: its scattering body
+    simd_float2 tilt;        // how the press leans across the face (pressure change per unit of uv)
+    float ink;               // 0..1: how much ink the rubber took up from the pad
+    float seed;              // 0..1, new for each press
+    float refScale;          // canvas pixels per reference (264 ppi) pixel
+    float faceScale;         // face pixels per reference pixel
+    float stampPad0;
+    float stampPad1;
+} SplatStampUniforms;        // 80 bytes
 
 // ---------------------------------------------------------------------------
 // Default tuning. Used by Swift and by the harness; never by Metal code.

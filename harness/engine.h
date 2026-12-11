@@ -98,6 +98,9 @@ struct Engine {
     static void pieceMapping(PieceTex& piece, float2 center, float scale, float rotation);
     // k_placePiece over the whole canvas.
     void placePiece(const PieceTex& piece, bool wetPaint = false);
+    // k_stamp over the whole canvas: `face` (r = rubber, face pixels) pressed
+    // as S says (see SplatStampUniforms).
+    void stamp(const Tex4& face, const SplatStampUniforms& S);
 
     // Ink passes over explicit tiles (tileDt must be set for them).
     void inkFine(const std::vector<int>& tiles, std::vector<uint8_t>& flags);

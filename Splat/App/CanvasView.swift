@@ -7,8 +7,8 @@
 //
 // PieceOverlay, below, is the frame and handles around a cut-out or pasted
 // piece while it is moved, turned and scaled into place. GuideOverlay is
-// the menu button that rides a guide's corner, and its menu. RulerOverlay
-// is the ruler.
+// the menu button that rides a guide's corner, and its menu. RulerBand
+// is the ruler's strip (the guides themselves are in Guides.swift).
 
 import MetalKit
 import UIKit
@@ -35,6 +35,9 @@ final class CanvasView: MTKView {
     /// The scissors: the Pencil, one finger or a mouse draws a closed
     /// outline; `onCut` gets it (view points) when the touch lifts.
     var cutMode = false { didSet { if !cutMode { clearLasso() } } }
+    /// The stamp: the Pencil moves and prints the stamp (StampOverlay),
+    /// and draws nothing here.
+    var stampMode = false
     var onCut: (([CGPoint]) -> Void)?
     /// A stroke has begun on this canvas (the tool as it is now made it).
     var onStroke: (() -> Void)?
@@ -102,6 +105,7 @@ final class CanvasView: MTKView {
     var drawingEnabled = true
 
     private func accepts(_ t: UITouch) -> Bool {
+        if stampMode { return false }
         if !drawingEnabled && !moveMode && !cutMode { return false }
         #if targetEnvironment(simulator)
         return true
@@ -284,7 +288,10 @@ final class CanvasView: MTKView {
 /// The frame around a piece being placed (marks cut out with the scissors,
 /// or a pasted image), over the canvas view. Drag inside it to move it,
 /// drag a corner to scale it, drag the knob above it to turn it, or pinch
-/// and twist with two fingers. Off each corner, past the scale handle,
+/// and twist with two fingers. The bar in the middle of each side crops:
+/// drag it in to cut that side away (back out, no further than the piece
+/// went, to bring it back); cut marks outside the crop stay where they
+/// were when the piece is placed. Off each corner, past the scale handle,
 /// stands a repeat handle: drag it out to lay copies of the piece in a
 /// grid that way (back in to take them away). Each copy has a blue dot in
 /// its middle: drag it to reshape the grid. In Skew (the panel over the
@@ -396,7 +403,11 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
     private var dots: [(column: Int, row: Int, at: CGPoint)] = []
     private var knob: CGPoint?
     private var repeatHandles: [CGPoint] = []
-    private enum Grab { case move, scale, turn, repeats(corner: Int), copy(column: Int, row: Int) }
+    /// The crop handles, at the middle of each side (top, right, bottom,
+    /// left), in view points.
+    private var cropHandles: [CGPoint] = []
+    private enum Grab { case move, scale, turn, repeats(corner: Int), copy(column: Int, row: Int), crop(side: Int) }
+    private var startCrop: SIMD4<Float>?
     private var grab: Grab?
     private var grabStart = CGPoint.zero
     private var startPose: Renderer.PiecePose?
@@ -1131,6 +1142,7 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         defer { CATransaction.commit() }
         guard corners.count == 4 else {
             knob = nil
+            cropHandles = []
             outer = []
             outline = nil
             copies = []
@@ -1173,6 +1185,7 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
             dotLayer.path = nil
             pinLayer.path = nil
             repeatHandles = []
+            cropHandles = []
             dots = []
             return
         }
@@ -1180,6 +1193,24 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         let handles = CGMutablePath()
         for p in corners { handles.addEllipse(in: CGRect(x: p.x - 6, y: p.y - 6, width: 12, height: 12)) }
         handles.addEllipse(in: CGRect(x: k.x - 7, y: k.y - 7, width: 14, height: 14))
+        // The crop handles: a short bar along the middle of each side.
+        cropHandles = []
+        if renderer?.pieceCanCrop == true {
+            for i in 0..<4 {
+                let a = corners[i], b = corners[(i + 1) % 4]
+                let m = CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)
+                let len = hypot(b.x - a.x, b.y - a.y)
+                guard len > 1 else { continue }
+                let u = CGPoint(x: (b.x - a.x) / len, y: (b.y - a.y) / len)
+                let half = min(10, len / 4)
+                let bar = CGMutablePath()
+                bar.addRoundedRect(in: CGRect(x: -half, y: -3, width: 2 * half, height: 6), cornerWidth: 3, cornerHeight: 3,
+                                   transform: CGAffineTransform(a: u.x, b: u.y, c: -u.y, d: u.x, tx: m.x, ty: m.y))
+                handles.addPath(bar)
+                cropHandles.append(m)
+            }
+            if cropHandles.count != 4 { cropHandles = [] }
+        }
         handleLayer.path = handles
         // The repeat handles: off the copies' outer corners, away from the
         // middle (the guide being moved has none, nor copies).
@@ -1375,8 +1406,16 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
     }
 
     private func grabKind(at p: CGPoint) -> Grab? {
-        if let k = knob, hypot(p.x - k.x, p.y - k.y) <= Self.grabRadius { return .turn }
-        if corners.contains(where: { hypot(p.x - $0.x, p.y - $0.y) <= Self.grabRadius }) { return .scale }
+        // The nearest of the knob, the corners and the crop handles.
+        var best: (Grab, CGFloat)?
+        func consider(_ g: Grab, _ q: CGPoint, _ reach: CGFloat) {
+            let d = hypot(p.x - q.x, p.y - q.y)
+            if d <= reach, d < (best?.1 ?? .greatestFiniteMagnitude) { best = (g, d) }
+        }
+        if let k = knob { consider(.turn, k, Self.grabRadius) }
+        for q in corners { consider(.scale, q, Self.grabRadius) }
+        for (i, q) in cropHandles.enumerated() { consider(.crop(side: i), q, 22) }
+        if let b = best { return b.0 }
         if let i = repeatHandles.indices.min(by: { a, b in
             hypot(p.x - repeatHandles[a].x, p.y - repeatHandles[a].y) <
                 hypot(p.x - repeatHandles[b].x, p.y - repeatHandles[b].y)
@@ -1402,21 +1441,29 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
             grab = grabKind(at: grabStart)
             startPose = r.piecePose
             startGrid = r.pieceStyle?.grid
+            if let full = r.pieceFullSize { startCrop = r.pieceCrop ?? SIMD4<Float>(0, 0, full.x, full.y) }
             if case .copy(let i, let j)? = grab { startOffset = r.pieceCopyOffset(column: i, row: j) }
             if grab != nil { r.notePieceEdit() }
         case .changed:
             guard let kind = grab, let start = startPose else { return }
             var pose = start
-            let c = r.viewPoint(fromCanvasPoint: start.center, scale: viewScale)
+            // Scaled and turned about the frame's middle (the crop's).
+            let pivot = boxCenter(start)
+            let c = r.viewPoint(fromCanvasPoint: pivot, scale: viewScale)
             switch kind {
             case .move:
                 pose.center = start.center + canvasPoint(p) - canvasPoint(grabStart)
             case .scale:
                 let d0 = max(hypot(grabStart.x - c.x, grabStart.y - c.y), 1)
                 pose.scale = start.scale * Float(hypot(p.x - c.x, p.y - c.y) / d0)
+                pose = posed(pose, boxAt: pivot)
             case .turn:
                 let a0 = atan2(grabStart.y - c.y, grabStart.x - c.x), a1 = atan2(p.y - c.y, p.x - c.x)
                 pose.rotation = start.rotation + Float(a1 - a0)
+                pose = posed(pose, boxAt: pivot)
+            case .crop(let side):
+                dragCrop(side: side, by: CGPoint(x: p.x - grabStart.x, y: p.y - grabStart.y))
+                return
             case .repeats(let corner):
                 dragRepeats(corner: corner, by: CGPoint(x: p.x - grabStart.x, y: p.y - grabStart.y))
                 return
@@ -1432,8 +1479,41 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
             grab = nil
             startPose = nil
             startGrid = nil
+            startCrop = nil
             if wasCopy { refresh() }
         }
+    }
+
+    /// A crop handle dragged by `d` (view points): that side of the crop
+    /// moves in or out (no further out than the piece goes), the piece
+    /// staying where it is. With copies, they close up or spread to the
+    /// new size.
+    private func dragCrop(side: Int, by d: CGPoint) {
+        guard let r = renderer, let start = startCrop, let full = r.pieceFullSize,
+              let move = r.pieceLocal(fromViewMove: d, at: grabStart, scale: viewScale) else { return }
+        var c = start
+        let least: Float = 8
+        switch side {
+        case 0: c.y = min(max(start.y + move.y, 0), c.w - least)
+        case 1: c.z = max(min(start.z + move.x, full.x), c.x + least)
+        case 2: c.w = max(min(start.w + move.y, full.y), c.y + least)
+        default: c.x = min(max(start.x + move.x, 0), c.z - least)
+        }
+        if r.setPieceCrop(c) { refresh() }
+    }
+
+    /// Where the frame's middle (the crop's) lands at `pose` (canvas pixels).
+    private func boxCenter(_ pose: Renderer.PiecePose) -> SIMD2<Float> {
+        let b = renderer?.pieceBoxShift ?? .zero
+        let c = cos(pose.rotation) * pose.scale, s = sin(pose.rotation) * pose.scale
+        return pose.center + SIMD2<Float>(c * b.x - s * b.y, s * b.x + c * b.y)
+    }
+
+    /// `pose` moved so the frame's middle lands at `m`.
+    private func posed(_ pose: Renderer.PiecePose, boxAt m: SIMD2<Float>) -> Renderer.PiecePose {
+        var out = pose
+        out.center = m - (boxCenter(pose) - pose.center)
+        return out
     }
 
     /// A copy's dot dragged by `d` (view points). Transform: the grid's
@@ -1525,7 +1605,8 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         var pose = start.pose
         pose.scale = start.pose.scale * Float(pinch.scale)
         pose.rotation = start.pose.rotation + Float(twist.rotation)
-        pose.center = start.pose.center + canvasPoint(centroid) - canvasPoint(start.centroid)
+        // About the frame's middle (the crop's), carried with the fingers.
+        pose = posed(pose, boxAt: boxCenter(start.pose) + canvasPoint(centroid) - canvasPoint(start.centroid))
         r.setPiecePose(pose)
         refresh()
     }
@@ -1831,243 +1912,6 @@ final class HueStrip: UIControl {
     }
 }
 
-/// The ruler: a long, light blue strip drawn over the canvas in screen
-/// space, marked in real inches (sixteenths) out both ways from 0, which
-/// starts at the middle of the screen. While it shows, two fingers move
-/// and turn it (in place of pan and turn; it holds at each 45°), one finger
-/// along it slides the markings, and a double tap on it brings 0 back to
-/// the middle of the screen. Pencil strokes that start near either edge
-/// (or on the ruler) run along that edge. It takes no touches itself:
-/// its gestures sit on the canvas view (`install`).
-final class RulerOverlay: UIView {
-    /// The ruler is shown or hidden (the sidebar's Ruler).
-    var onShownChanged: ((Bool) -> Void)?
-    private(set) var isShown = false
-    /// Across the ruler, in points (about three quarters of an inch).
-    static let thickness: CGFloat = 96
-    /// A stroke starting this far outside an edge still runs along it.
-    static let snapReach: CGFloat = 28
-
-    private let band = RulerBand()
-    private let angleLabel = UILabel()
-    /// Where the ruler's middle line sits and which way it runs (view
-    /// points, radians); nil until first laid out.
-    private var rulerCenter: CGPoint?
-    private var angle: CGFloat = 0
-    private var gestures: [UIGestureRecognizer] = []
-    private let move = UIPanGestureRecognizer()
-    private let twist = UIRotationGestureRecognizer()
-    private let slide = UIPanGestureRecognizer()
-    private let recentre = UITapGestureRecognizer()
-    private var twoFingerStart: (center: CGPoint, angle: CGFloat, centroid: CGPoint)?
-    private var slideStart: CGFloat = 0
-    private lazy var gate = RulerGestureGate(ruler: self)
-    /// Off while a piece floats in its frame (its overlay takes touches).
-    var gesturesAllowed = true { didSet { updateGestures() } }
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        backgroundColor = .clear
-        isUserInteractionEnabled = false
-        isHidden = true
-        band.pointsPerInch = Self.pointsPerInch
-        addSubview(band)
-        angleLabel.font = .monospacedDigitSystemFont(ofSize: 17, weight: .semibold)
-        angleLabel.textColor = RulerBand.ink
-        angleLabel.backgroundColor = UIColor(white: 1, alpha: 0.85)
-        angleLabel.textAlignment = .center
-        angleLabel.layer.cornerRadius = 8
-        angleLabel.clipsToBounds = true
-        angleLabel.isHidden = true
-        addSubview(angleLabel)
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) is not used")
-    }
-
-    /// Puts the ruler's gestures on `view` (the canvas view); `undoTap`
-    /// (the two-finger tap) waits for the two-finger move to fail.
-    func install(on view: UIView, undoTap: UIGestureRecognizer?) {
-        move.minimumNumberOfTouches = 2
-        move.maximumNumberOfTouches = 2
-        move.addTarget(self, action: #selector(twoFingers(_:)))
-        twist.addTarget(self, action: #selector(twoFingers(_:)))
-        slide.maximumNumberOfTouches = 1
-        slide.addTarget(self, action: #selector(slid(_:)))
-        recentre.numberOfTapsRequired = 2
-        recentre.addTarget(self, action: #selector(recentred))
-        gestures = [move, twist, slide, recentre]
-        for g in gestures {
-            g.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
-            g.delegate = gate
-            view.addGestureRecognizer(g)
-        }
-        undoTap?.require(toFail: move)
-        updateGestures()
-    }
-
-    func setShown(_ shown: Bool) {
-        guard shown != isShown else { return }
-        isShown = shown
-        isHidden = !shown
-        updateGestures()
-        if shown { layoutRuler() }
-        onShownChanged?(shown)
-    }
-
-    private func updateGestures() {
-        for g in gestures { g.isEnabled = isShown && gesturesAllowed }
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        layoutRuler()
-    }
-
-    private var axis: CGPoint { CGPoint(x: cos(angle), y: sin(angle)) }
-    private var normal: CGPoint { CGPoint(x: -sin(angle), y: cos(angle)) }
-
-    private func layoutRuler() {
-        guard bounds.width > 0, bounds.height > 0 else { return }
-        let c = clamped(rulerCenter ?? CGPoint(x: bounds.midX, y: bounds.midY))
-        rulerCenter = c
-        // Long enough to cross the screen from anywhere on it, at any angle.
-        let length = ceil(2 * hypot(bounds.width, bounds.height))
-        let size = CGSize(width: length, height: Self.thickness)
-        if band.bounds.size != size {
-            band.transform = .identity
-            band.bounds = CGRect(origin: .zero, size: size)
-            band.setNeedsDisplay()
-        }
-        band.center = c
-        band.transform = CGAffineTransform(rotationAngle: angle)
-        angleLabel.sizeToFit()
-        angleLabel.bounds.size = CGSize(width: angleLabel.bounds.width + 16, height: angleLabel.bounds.height + 8)
-        angleLabel.center = c
-    }
-
-    /// The middle stays on screen.
-    private func clamped(_ p: CGPoint) -> CGPoint {
-        let r = bounds.insetBy(dx: 20, dy: 20)
-        guard r.width > 0, r.height > 0 else { return p }
-        return CGPoint(x: min(max(p.x, r.minX), r.maxX), y: min(max(p.y, r.minY), r.maxY))
-    }
-
-    /// Across the ruler from its middle line (view points; + toward `normal`).
-    private func across(_ p: CGPoint) -> CGFloat {
-        guard let c = rulerCenter else { return .greatestFiniteMagnitude }
-        return (p.x - c.x) * normal.x + (p.y - c.y) * normal.y
-    }
-
-    func isOnRuler(_ p: CGPoint, slop: CGFloat = 8) -> Bool {
-        isShown && abs(across(p)) <= Self.thickness / 2 + slop
-    }
-
-    /// For a stroke starting at `p`: the edge it runs along (each later
-    /// point is put on that edge, at its own place along the ruler), or
-    /// nil when it starts away from the ruler.
-    func snap(startingAt p: CGPoint) -> ((CGPoint) -> CGPoint)? {
-        guard isShown, let c = rulerCenter else { return nil }
-        let y = across(p)
-        guard abs(y) <= Self.thickness / 2 + Self.snapReach else { return nil }
-        let e = y >= 0 ? Self.thickness / 2 : -Self.thickness / 2
-        let u = axis, n = normal
-        let o = CGPoint(x: c.x + n.x * e, y: c.y + n.y * e)
-        return { q in
-            let t = (q.x - o.x) * u.x + (q.y - o.y) * u.y
-            return CGPoint(x: o.x + u.x * t, y: o.y + u.y * t)
-        }
-    }
-
-    // MARK: Gestures
-
-    fileprivate func together(_ g: UIGestureRecognizer, _ other: UIGestureRecognizer) -> Bool {
-        (g === move && other === twist) || (g === twist && other === move)
-    }
-
-    /// Sliding and the double tap start only on the ruler.
-    fileprivate func shouldBegin(_ g: UIGestureRecognizer) -> Bool {
-        if g === slide || g === recentre, let v = g.view {
-            return isOnRuler(convert(g.location(in: v), from: v))
-        }
-        return true
-    }
-
-    @objc private func twoFingers(_ g: UIGestureRecognizer) {
-        guard let v = move.view else { return }
-        let active: (UIGestureRecognizer) -> Bool = { $0.state == .began || $0.state == .changed }
-        guard active(move) || active(twist) else {
-            twoFingerStart = nil
-            angleLabel.isHidden = true
-            return
-        }
-        let centroid = convert(g.location(in: v), from: v)
-        if twoFingerStart == nil, let c = rulerCenter {
-            twoFingerStart = (c, angle, centroid)
-            twist.rotation = 0
-        }
-        guard let start = twoFingerStart else { return }
-        // Turned about the fingers, holding at each 45° within 3°.
-        var a = start.angle + twist.rotation
-        let step = CGFloat.pi / 4
-        let near = (a / step).rounded() * step
-        if abs(a - near) < 3 * .pi / 180 { a = near }
-        let turn = a - start.angle
-        let d = CGPoint(x: start.center.x - start.centroid.x, y: start.center.y - start.centroid.y)
-        let rd = CGPoint(x: d.x * cos(turn) - d.y * sin(turn), y: d.x * sin(turn) + d.y * cos(turn))
-        angle = a
-        rulerCenter = clamped(CGPoint(x: centroid.x + rd.x, y: centroid.y + rd.y))
-        var degrees = Int((a * 180 / .pi).rounded()) % 180
-        if degrees < 0 { degrees += 180 }
-        angleLabel.text = "\(degrees)°"
-        angleLabel.isHidden = false
-        layoutRuler()
-    }
-
-    @objc private func slid(_ g: UIPanGestureRecognizer) {
-        guard let v = g.view else { return }
-        switch g.state {
-        case .began:
-            slideStart = band.zeroOffset
-        case .changed, .ended:
-            let t = g.translation(in: v)
-            let along = t.x * axis.x + t.y * axis.y
-            let limit = band.bounds.width / 2 - 40
-            band.zeroOffset = min(max(slideStart + along, -limit), limit)
-        default:
-            break
-        }
-    }
-
-    @objc private func recentred() {
-        // 0 at the middle of the screen, where the ruler crosses it.
-        guard let c = rulerCenter else { return }
-        let m = CGPoint(x: bounds.midX - c.x, y: bounds.midY - c.y)
-        band.zeroOffset = m.x * axis.x + m.y * axis.y
-    }
-
-    // MARK: Inches
-
-    /// Points on screen to the inch: 163 on an iPad mini, 132 on the other
-    /// iPads (their screens have 326 and 264 pixels to the inch, at two
-    /// pixels a point).
-    static let pointsPerInch: CGFloat = {
-        var model = ProcessInfo.processInfo.environment["SIMULATOR_MODEL_IDENTIFIER"] ?? ""
-        if model.isEmpty {
-            var info = utsname()
-            uname(&info)
-            model = withUnsafeBytes(of: &info.machine) { raw in
-                String(decoding: raw.prefix(while: { $0 != 0 }), as: UTF8.self)
-            }
-        }
-        let minis: Set<String> = ["iPad2,5", "iPad2,6", "iPad2,7", "iPad4,4", "iPad4,5", "iPad4,6",
-                                  "iPad4,7", "iPad4,8", "iPad4,9", "iPad5,1", "iPad5,2", "iPad11,1",
-                                  "iPad11,2", "iPad14,1", "iPad14,2", "iPad16,1", "iPad16,2"]
-        return minis.contains(model) ? 163 : 132
-    }()
-}
-
 /// The ruler's strip, drawn lying flat (RulerOverlay turns it): a pale
 /// blue fill, a blue outline, sixteenth-inch ticks along both edges and
 /// the inches numbered down the middle, out both ways from 0.
@@ -2135,21 +1979,5 @@ final class RulerBand: UIView {
             guard at.x + size.width >= rect.minX, at.x <= rect.maxX else { continue }
             text.draw(at: at, withAttributes: attrs)
         }
-    }
-}
-
-/// The ruler's gestures' delegate (the ruler, a view, can't be: UIView has
-/// its own gestureRecognizerShouldBegin).
-private final class RulerGestureGate: NSObject, UIGestureRecognizerDelegate {
-    weak var ruler: RulerOverlay?
-    init(ruler: RulerOverlay) { self.ruler = ruler }
-
-    func gestureRecognizer(_ g: UIGestureRecognizer,
-                           shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
-        ruler?.together(g, other) ?? false
-    }
-
-    func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
-        ruler?.shouldBegin(g) ?? false
     }
 }

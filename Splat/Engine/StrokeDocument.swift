@@ -430,6 +430,34 @@ public struct TearStroke: Equatable {
     }
 }
 
+/// A stamp pressed onto the page (the stamp tool; see Renderer.printStamp).
+public struct StampPrint {
+    /// The stamp's face: a square picture (PNG), dark where the rubber
+    /// stands.
+    public var face: PlacedImage
+    /// Where its middle landed (reference pixels), how wide it is
+    /// (reference pixels) and how far it is turned (radians).
+    public var center: SIMD2<Float>
+    public var side: Float
+    public var rotation: Float
+    /// The ink: its colour (linear RGB), how much of it the pad gave the
+    /// rubber (0...1), and the seed of the press's lean, grit and mottle.
+    public var color: SIMD3<Float>
+    public var ink: Float
+    public var seed: Float
+
+    public init(face: PlacedImage, center: SIMD2<Float>, side: Float, rotation: Float, color: SIMD3<Float>,
+                ink: Float, seed: Float) {
+        self.face = face
+        self.center = center
+        self.side = side
+        self.rotation = rotation
+        self.color = color
+        self.ink = ink
+        self.seed = seed
+    }
+}
+
 public enum DocumentEvent {
     case stroke(RecordedStroke)
     case dry(time: Double)
@@ -454,6 +482,8 @@ public enum DocumentEvent {
     /// `to.center`. What `tears` took off the piece is not placed (it
     /// leaves the page), and a copy's original goes back whole.
     case lift(outline: [SIMD2<Float>], to: Placement, mode: LiftMode, tears: [TearStroke], time: Double)
+    /// A stamp printed over the marks (the ink dries first).
+    case stamp(StampPrint, time: Double)
 
     /// Document time at which the event starts.
     public var time: Double {
@@ -465,6 +495,7 @@ public enum DocumentEvent {
         case .move(_, let t): return t
         case .image(_, _, _, let t): return t
         case .lift(_, _, _, _, let t): return t
+        case .stamp(_, let t): return t
         }
     }
 
@@ -625,6 +656,11 @@ public final class StrokeDocument {
         append(.lift(outline: outline, to: placement, mode: mode, tears: tears, time: time), undoable: true)
     }
 
+    public func recordStamp(_ print: StampPrint, time: Double) {
+        endStroke()
+        append(.stamp(print, time: time), undoable: true)
+    }
+
     public func recordDryTime(_ seconds: Float?, time: Double) {
         endStroke()
         append(.dryTime(seconds: seconds, time: time), undoable: false)
@@ -775,6 +811,9 @@ public final class StrokeDocument {
                 }
                 doc.append(.lift(outline: outline.map { $0 - origin }, to: to, mode: mode, tears: moved,
                                  time: time), undoable: false)
+            case .stamp(var print, let time):
+                print.center -= origin
+                doc.append(.stamp(print, time: time), undoable: false)
             }
         }
         doc.resetUndoToEnd()
@@ -852,9 +891,12 @@ extension StrokeDocument {
     // Distort; a style's grid flag 2, see write(_ style:)).
     // 11: a paper whose printed pattern is faded (its opacity below 100%):
     // the kind's bits above 32 as a byte after each surface kind.
+    // 12: pencil grades (flag 4 of a stroke's tool).
+    // 13: stamps (event 14: a stamp with its face; event 15: a stamp whose
+    // face is an earlier stamp's, by that event's number).
     // A document with no tears is still written as version 5, so the
     // versions before tearing still open it.
-    private static let fileVersion: UInt32 = 12
+    private static let fileVersion: UInt32 = 13
 
     public enum FileError: Error { case notADocument, newerVersion, damaged }
 
@@ -903,7 +945,11 @@ extension StrokeDocument {
             if case .stroke(let s) = e { return s.tool.hardness != nil }
             return false
         }
-        let version: UInt32 = graded ? 12 : faded ? 11 : shaped ? 10 : wet || overlapping ? 9 : styled ? 8 : torn ? 7 : 5
+        let stamped = events.contains { e in
+            if case .stamp = e { return true }
+            return false
+        }
+        let version: UInt32 = stamped ? 13 : graded ? 12 : faded ? 11 : shaped ? 10 : wet || overlapping ? 9 : styled ? 8 : torn ? 7 : 5
         func writeSurface(_ k: Int) {
             w.i32(Int32(truncatingIfNeeded: k))
             if version >= 11 { w.u8(UInt8(truncatingIfNeeded: (k >> 32) & 0xFF)) }
@@ -920,7 +966,9 @@ extension StrokeDocument {
         w.f32(scale); w.f32(density)
         w.f64(elapsed)
         w.u32(UInt32(events.count))
-        for e in events {
+        // Each stamp face once: later prints of it name the first.
+        var faces: [[UInt8]: Int] = [:]
+        for (index, e) in events.enumerated() {
             switch e {
             case .stroke(let s):
                 w.u8(0)
@@ -975,6 +1023,20 @@ extension StrokeDocument {
                 for p in outline { w.f32(p.x); w.f32(p.y) }
                 if !tears.isEmpty { Self.write(tears, to: &w) }
                 w.f64(time)
+            case .stamp(let s, let time):
+                let earlier = faces[s.face.data]
+                w.u8(earlier == nil ? 14 : 15)
+                for v in [s.center.x, s.center.y, s.side, s.rotation, s.color.x, s.color.y, s.color.z, s.ink, s.seed] {
+                    w.f32(v)
+                }
+                if let i = earlier {
+                    w.u32(UInt32(i))
+                } else {
+                    faces[s.face.data] = index
+                    w.u32(UInt32(s.face.width)); w.u32(UInt32(s.face.height))
+                    w.u32(UInt32(s.face.data.count)); w.data.append(contentsOf: s.face.data)
+                }
+                w.f64(time)
             }
         }
         return w.data
@@ -1008,7 +1070,8 @@ extension StrokeDocument {
         doc.dryTime = dry.isNaN ? nil : dry
         doc.elapsed = elapsed
         let count = Int(try r.u32())
-        for _ in 0..<count {
+        var faces: [Int: PlacedImage] = [:]
+        for index in 0..<count {
             let tag = try r.u8()
             switch tag {
             case 0:
@@ -1080,6 +1143,25 @@ extension StrokeDocument {
                 let tears = tag >= 9 ? try readTears(&r, scaled: version >= 7) : []
                 doc.append(.lift(outline: outline, to: to, mode: mode, tears: tears, time: try r.f64()),
                            undoable: false)
+            case 14, 15:
+                guard version >= 13 else { throw FileError.damaged }
+                var v: [Float] = []
+                for _ in 0..<9 { v.append(try r.f32()) }
+                guard v.allSatisfy({ $0.isFinite }), v[2] > 0 else { throw FileError.damaged }
+                let face: PlacedImage
+                if tag == 15 {
+                    guard let f = faces[Int(try r.u32())] else { throw FileError.damaged }
+                    face = f
+                } else {
+                    let width = Int(try r.u32()), height = Int(try r.u32())
+                    let n = Int(try r.u32())
+                    guard width > 0, height > 0, n <= r.remaining else { throw FileError.damaged }
+                    face = PlacedImage(data: try r.bytes(n), width: width, height: height)
+                    faces[index] = face
+                }
+                let print = StampPrint(face: face, center: SIMD2(v[0], v[1]), side: v[2], rotation: v[3],
+                                       color: SIMD3(v[4], v[5], v[6]), ink: v[7], seed: v[8])
+                doc.append(.stamp(print, time: try r.f64()), undoable: false)
             default:
                 throw FileError.damaged
             }

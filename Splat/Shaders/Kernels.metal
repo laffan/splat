@@ -1212,6 +1212,52 @@ kernel void k_placePiece(constant SplatUniforms& U                   [[buffer(BU
 }
 
 // ---------------------------------------------------------------------------
+// The stamp: one press of a rubber stamp, its ink laid into the stain as a
+// dye (see splat::stampPrint). Over the tiles it covers.
+// ---------------------------------------------------------------------------
+kernel void k_stamp(constant SplatUniforms& U                  [[buffer(BUF_UNIFORMS)]],
+                    constant SplatStampUniforms& S              [[buffer(BUF_STAMP)]],
+                    device const uint* tiles                    [[buffer(BUF_TILES)]],
+                    texture2d<float, access::sample> face       [[texture(TEX_STAMP_FACE)]],
+                    texture2d<float, access::read> paper        [[texture(TEX_PAPER)]],
+                    texture2d<float, access::read_write> stain  [[texture(TEX_STAIN)]],
+                    uint2 tg [[threadgroup_position_in_grid]],
+                    uint2 tid [[thread_position_in_threadgroup]])
+{
+    int2 p = tilePixel(tiles[tg.x], tid);
+    if (!insideCanvas(p, U)) return;
+    constexpr sampler s(filter::linear, address::clamp_to_zero);
+    float2 cp = splat::toF2(p) + 0.5f;
+    float2 d = cp - S.center;
+    float2 q = splat::f2(dot(S.axisX, d), dot(S.axisY, d)) + S.size * 0.5f;
+    // The rubber's reach: a few reference pixels past its edge (spill).
+    float reach = 3.0f * S.faceScale;
+    if (q.x < -reach || q.y < -reach || q.x > S.size.x + reach || q.y > S.size.y + reach) return;
+    float2 uv = q / S.size;
+    // The face over the pixel (2 x 2 taps, so a large face shrunk onto the
+    // canvas does not alias), and round it, 2.5 reference pixels out.
+    float2 px = splat::f2(length(S.axisX), length(S.axisY)) / S.size * 0.25f;
+    float f = 0.25f * (face.sample(s, uv + splat::f2(-px.x, -px.y)).x + face.sample(s, uv + splat::f2(px.x, -px.y)).x
+                     + face.sample(s, uv + splat::f2(-px.x, px.y)).x + face.sample(s, uv + splat::f2(px.x, px.y)).x);
+    float2 r = splat::f2(2.5f, 2.5f) * S.faceScale / S.size;
+    float near = 0.0f;
+    for (int k = 0; k < 8; ++k) {
+        float a = float(k) * 0.785398f;
+        near += face.sample(s, uv + splat::f2(cos(a) * r.x, sin(a) * r.y)).x;
+    }
+    near = 0.5f * f + 0.5f * near / 8.0f;
+    if (f <= 0.0f && near <= 0.0f) return;
+    uint2 c = splat::toU2(p);
+    float4 pa = paper.read(c);
+    splat::StampInk ink = splat::stampPrint(f, near, uv, cp / S.refScale, pa.x, U.surface.tooth,
+                                            S.ink, S.tilt, S.seed);
+    if (ink.cover <= 0.0f) return;
+    float k = ink.cover * ink.strength;
+    float4 st = stain.read(c);
+    stain.write(splat::roundHalf(splat::f4(st.xyz + S.density.xyz * k, st.w + S.density.w * k)), c);
+}
+
+// ---------------------------------------------------------------------------
 // Composite + lighting into the display texture, over a tile list.
 // ---------------------------------------------------------------------------
 // k_composite: the marks alone, on flat white, alpha = how much they hide

@@ -1169,3 +1169,47 @@ void Engine::compositeClear(std::vector<uint8_t>& rgba) const
         px[3] = uint8_t(a);
     }
 }
+
+// k_stamp. The face is sampled as Metal's clamp_to_zero sampler does.
+void Engine::stamp(const Tex4& face, const SplatStampUniforms& S)
+{
+    auto sampleZero = [&](float2 uv) {
+        float2 t = uv * f2(float(face.w), float(face.h)) - 0.5f;
+        float2 f0 = floor(t);
+        float2 f = t - f0;
+        int x0 = int(f0.x), y0 = int(f0.y);
+        auto at = [&](int x, int y) { return (x < 0 || y < 0 || x >= face.w || y >= face.h) ? 0.0f : face.read(x, y).x; };
+        float a = at(x0, y0) + (at(x0 + 1, y0) - at(x0, y0)) * f.x;
+        float b = at(x0, y0 + 1) + (at(x0 + 1, y0 + 1) - at(x0, y0 + 1)) * f.x;
+        return a + (b - a) * f.y;
+    };
+    #pragma omp parallel for schedule(dynamic, 8)
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x) {
+            float2 cp = f2(float(x), float(y)) + 0.5f;
+            float2 d = cp - S.center;
+            float2 q = f2(splat::dot(S.axisX, d), splat::dot(S.axisY, d)) + S.size * 0.5f;
+            float reach = 3.0f * S.faceScale;
+            if (q.x < -reach || q.y < -reach || q.x > S.size.x + reach || q.y > S.size.y + reach) continue;
+            float2 uv = q / S.size;
+            float2 px = f2(splat::length(S.axisX), splat::length(S.axisY)) / S.size * 0.25f;
+            float fc = 0.25f * (sampleZero(uv + f2(-px.x, -px.y)) + sampleZero(uv + f2(px.x, -px.y))
+                              + sampleZero(uv + f2(-px.x, px.y)) + sampleZero(uv + f2(px.x, px.y)));
+            float2 r = f2(2.5f, 2.5f) * S.faceScale / S.size;
+            float nearF = 0.0f;
+            for (int k = 0; k < 8; ++k) {
+                float a = float(k) * 0.785398f;
+                nearF += sampleZero(uv + f2(std::cos(a) * r.x, std::sin(a) * r.y));
+            }
+            nearF = 0.5f * fc + 0.5f * nearF / 8.0f;
+            if (fc <= 0.0f && nearF <= 0.0f) continue;
+            float4 pa = paper.read(x, y);
+            splat::StampInk ink = splat::stampPrint(fc, nearF, uv, cp / S.refScale, pa.x, U.surface.tooth,
+                                                    S.ink, S.tilt, S.seed);
+            if (ink.cover <= 0.0f) continue;
+            float k = ink.cover * ink.strength;
+            float4 st = stain.read(x, y);
+            stain.write(splat::roundHalf(f4(st.x + S.density.x * k, st.y + S.density.y * k,
+                                            st.z + S.density.z * k, st.w + S.density.w * k)), x, y);
+        }
+}

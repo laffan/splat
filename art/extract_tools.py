@@ -13,7 +13,12 @@ from PIL import Image
 HERE = os.path.dirname(os.path.abspath(__file__))
 # Points on screen per pixel of the sheet, per tool: the sizes keep their
 # proportions to each other. Saved at 3 pixels a point (the @3x image).
-SCALE = {"pencil": 0.2, "ink": 0.26, "oil": 0.2, "sponge": 0.17, "cut": 0.23, "ruler": 0.1}
+SCALE = {"pencil": 0.2, "ink": 0.26, "oil": 0.2, "sponge": 0.17, "cut": 0.23, "ruler": 0.1,
+         # The guides' stencils (shown whole, about 44 points tall) and the
+         # stamp (its rubber is the tip; the handle's knob runs off the edge).
+         "circle": 0.104, "square": 0.092, "stamp": 0.125}
+# Pictures with one size and no tip colour, shown as they are.
+SINGLE = ("cut", "ruler", "circle", "square", "stamp")
 # Every picture but the sponge is at least this long (points), its far end
 # made straight and long enough that the screen's edge always cuts through
 # the body, never shows its rounded end, even drawn smaller (see
@@ -102,8 +107,9 @@ def lengthen(p, mask, kind, need):
     sheet pixels long. The sponge is cut where its far end is thickest and
     not lengthened (ToolArt.pick keeps it long enough to reach the edge)."""
     h, w = p.shape[:2]
-    if kind == "ruler":
-        # Long enough as it is; repeating a column would repeat a tick.
+    if kind in ("ruler", "circle", "square", "stamp"):
+        # Long enough as they are (a ruler's column repeated would repeat
+        # a tick; a stencil or the stamp is shown whole).
         return p, None
     hs = heights(p)
     if kind == "sponge":
@@ -162,18 +168,23 @@ def save(name, p, f, mask=None):
     if mask is not None:
         write(name + "-tip", resized(Image.fromarray((np.clip(mask, 0, 1) * 255).astype(np.uint8), "L"), f))
 
-def main():
+def main(only=None):
+    """Every picture, or only the kinds named (python3 art/extract_tools.py
+    circle square stamp); the tip widths are written only for all."""
     os.makedirs(OUT, exist_ok=True)
     json.dump({"info": {"author": "xcode", "version": 1}, "properties": {"provides-namespace": False}},
               open(os.path.join(OUT, "Contents.json"), "w"), indent=2)
     summary, tips = {}, {}
     for kind, sheet, tip in [("pencil", "pencil-sizes.png", "lead"), ("ink", "ink-sizes.png", "bristles"),
                              ("oil", "oil-sizes.png", "bristles"), ("sponge", "sponge-sizes.png", None),
-                             ("cut", "cut-tool.png", None), ("ruler", "ruler-tool.png", None)]:
+                             ("cut", "cut-tool.png", None), ("ruler", "ruler-tool.png", None),
+                             ("circle", "circle-stencil.png", None), ("square", "square-stencil.png", None),
+                             ("stamp", "stamp-tool.png", None)]:
+        if only and kind not in only: continue
         ps = pieces(os.path.join(SHEETS, sheet))
         sizes = []
         for i, p in enumerate(ps):
-            name = f"tool-{kind}-{i}" if kind not in ("cut", "ruler") else f"tool-{kind}"
+            name = f"tool-{kind}-{i}" if kind not in SINGLE else f"tool-{kind}"
             mask, ferrule = None, 0
             if tip == "lead": mask = lead_mask(p)
             elif tip == "bristles": mask, ferrule = bristle_mask(p)
@@ -186,7 +197,7 @@ def main():
         summary[kind] = sizes
         print(kind, len(ps), "sizes in points:", sizes)
     print("tip widths (points):", tips)
-    generate(tips)
+    if not only: generate(tips)
     return summary
 
 def generate(tips):
@@ -202,4 +213,4 @@ def generate(tips):
     open(path, "w").write(src[:i] + block + src[j:])
 
 if __name__ == "__main__":
-    main()
+    main(set(sys.argv[1:]) or None)

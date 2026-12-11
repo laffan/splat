@@ -1,0 +1,911 @@
+// Stampbox.swift
+//
+// The stamp tool. StampStore keeps the stamps (shared by every drawing in
+// the app). Stampbox is the window where they are made: the stamps down
+// the left (tap one to use it; hold one to edit, duplicate or delete it),
+// and on the right a 400-point square to draw a stamp's face in, with a
+// black pen (the raised rubber) and a white one (cut away), five tips.
+// StampOverlay is the stamp over the canvas while the tool is selected,
+// in the guides' blue: drag it, turn it (two fingers, or its knob), and
+// tap it to print it in the current colour (see Renderer.printStamp and
+// splat::stampPrint for the print itself).
+
+import UIKit
+
+// MARK: - The stamps
+
+final class StampStore {
+    static let shared = StampStore()
+    /// Posted when stamps are added, changed, removed or chosen.
+    static let didChange = Notification.Name("StampStoreDidChange")
+    /// A face's pixels across (and down): the 400-point drawing square at
+    /// two pixels a point.
+    static let faceSide = 800
+    /// A stamp prints this many reference pixels across (an inch and a
+    /// half at 264 to the inch).
+    static let printSide: Float = 400
+
+    private(set) var ids: [String] = []
+    private let folder: URL
+    private var thumbnails: [String: UIImage] = [:]
+    private var faces: [String: PlacedImage] = [:]
+    private static let selectedKey = "stampSelected"
+    private static let inkKey = "stampInk"
+
+    private init() {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        folder = base.appendingPathComponent("Stamps", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        if let data = try? Data(contentsOf: indexURL), let saved = try? JSONDecoder().decode([String].self, from: data) {
+            ids = saved.filter { FileManager.default.fileExists(atPath: url($0).path) }
+        }
+    }
+
+    private var indexURL: URL { folder.appendingPathComponent("index.json") }
+    private func url(_ id: String) -> URL { folder.appendingPathComponent(id + ".png") }
+
+    private func saveIndex() {
+        if let data = try? JSONEncoder().encode(ids) { try? data.write(to: indexURL, options: .atomic) }
+    }
+
+    private func changed() {
+        NotificationCenter.default.post(name: Self.didChange, object: self)
+    }
+
+    /// The stamp in use: the one last chosen, or the first.
+    var selected: String? {
+        get {
+            let id = UserDefaults.standard.string(forKey: Self.selectedKey)
+            return id.flatMap { ids.contains($0) ? $0 : nil } ?? ids.first
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: Self.selectedKey)
+            changed()
+        }
+    }
+
+    /// How much ink the pad gives the rubber, 0...1.
+    var ink: Float {
+        get { UserDefaults.standard.object(forKey: Self.inkKey) as? Float ?? 0.7 }
+        set { UserDefaults.standard.set(newValue, forKey: Self.inkKey) }
+    }
+
+    /// The face as drawn (dark rubber on white).
+    func image(_ id: String) -> UIImage? {
+        guard let data = try? Data(contentsOf: url(id)) else { return nil }
+        return UIImage(data: data, scale: 2)
+    }
+
+    /// The face as a print records it.
+    func face(_ id: String) -> PlacedImage? {
+        if let f = faces[id] { return f }
+        guard let data = try? Data(contentsOf: url(id)), let image = UIImage(data: data)?.cgImage else { return nil }
+        let f = PlacedImage(data: [UInt8](data), width: image.width, height: image.height)
+        faces[id] = f
+        return f
+    }
+
+    /// A small picture of the face, for lists and the sidebar.
+    func thumbnail(_ id: String) -> UIImage? {
+        if let t = thumbnails[id] { return t }
+        guard let image = image(id) else { return nil }
+        let side: CGFloat = 96
+        let format = UIGraphicsImageRendererFormat.preferred()
+        format.opaque = true
+        let t = UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format).image { _ in
+            UIColor.white.setFill()
+            UIRectFill(CGRect(x: 0, y: 0, width: side, height: side))
+            image.draw(in: CGRect(x: 0, y: 0, width: side, height: side))
+        }
+        thumbnails[id] = t
+        return t
+    }
+
+    /// A new stamp from a drawn face; its id.
+    @discardableResult
+    func add(_ face: CGImage, after other: String? = nil) -> String? {
+        let id = UUID().uuidString
+        guard write(face, to: id) else { return nil }
+        if let o = other, let i = ids.firstIndex(of: o) { ids.insert(id, at: i + 1) } else { ids.append(id) }
+        saveIndex()
+        changed()
+        return id
+    }
+
+    func update(_ id: String, face: CGImage) {
+        guard ids.contains(id), write(face, to: id) else { return }
+        changed()
+    }
+
+    @discardableResult
+    func duplicate(_ id: String) -> String? {
+        guard let image = image(id)?.cgImage else { return nil }
+        return add(image, after: id)
+    }
+
+    func delete(_ id: String) {
+        ids.removeAll { $0 == id }
+        try? FileManager.default.removeItem(at: url(id))
+        thumbnails[id] = nil
+        faces[id] = nil
+        saveIndex()
+        changed()
+    }
+
+    private func write(_ face: CGImage, to id: String) -> Bool {
+        guard let data = UIImage(cgImage: face).pngData() else { return false }
+        do { try data.write(to: url(id), options: .atomic) } catch { return false }
+        thumbnails[id] = nil
+        faces[id] = nil
+        return true
+    }
+}
+
+// MARK: - The Stampbox
+
+/// Made and chosen stamps. `onUse` gets the stamp chosen (tapped in the
+/// list, or made with Use) as the window closes.
+final class StampboxViewController: UIViewController {
+    var onUse: ((String) -> Void)?
+
+    private let store = StampStore.shared
+    private let card = UIView()
+    private let listStack = UIStackView()
+    private let emptyLabel = UILabel()
+    private let pad = StampPad()
+    private let addButton = UIButton(type: .system)
+    private let useButton = UIButton(type: .system)
+    private let titleLabel = UILabel()
+    private var penButtons: [UIButton] = []
+    private var tipButtons: [UIButton] = []
+    /// The stamp being edited (nil: a new one).
+    private var editing: String?
+    private static let tips: [CGFloat] = [3, 6, 11, 20, 36]
+    private static let tipKey = "stampboxTip"
+
+    init() {
+        super.init(nibName: nil, bundle: nil)
+        modalPresentationStyle = .overFullScreen
+        modalTransitionStyle = .crossDissolve
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = UIColor(white: 0, alpha: 0.4)
+        overrideUserInterfaceStyle = .dark
+
+        card.backgroundColor = UIColor(white: 0.13, alpha: 1)
+        card.layer.cornerRadius = 18
+        card.layer.cornerCurve = .continuous
+        card.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(card)
+
+        // The stamps, down the left.
+        let listTitle = UILabel()
+        listTitle.text = "Stamps"
+        listTitle.font = .preferredFont(forTextStyle: .headline)
+        listStack.axis = .vertical
+        listStack.spacing = 10
+        listStack.alignment = .center
+        let scroll = UIScrollView()
+        scroll.alwaysBounceVertical = true
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        listStack.translatesAutoresizingMaskIntoConstraints = false
+        scroll.addSubview(listStack)
+        emptyLabel.text = "Draw a stamp, then press + or Use."
+        emptyLabel.font = .preferredFont(forTextStyle: .footnote)
+        emptyLabel.textColor = .secondaryLabel
+        emptyLabel.numberOfLines = 0
+        emptyLabel.textAlignment = .center
+        let left = UIStackView(arrangedSubviews: [listTitle, emptyLabel, scroll])
+        left.axis = .vertical
+        left.spacing = 10
+        left.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(left)
+        let rule = UIView()
+        rule.backgroundColor = UIColor(white: 1, alpha: 0.1)
+        rule.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(rule)
+
+        // The editor: the pens and tips over the square, + and Use under it.
+        titleLabel.font = .preferredFont(forTextStyle: .headline)
+        for (i, white) in [false, true].enumerated() {
+            let b = UIButton(type: .custom)
+            b.setImage(Self.penImage(white: white, on: false), for: .normal)
+            b.setImage(Self.penImage(white: white, on: true), for: .selected)
+            b.accessibilityLabel = white ? "White pen (cuts the rubber away)" : "Black pen (raised rubber)"
+            b.tag = i
+            b.addAction(UIAction { [weak self] _ in self?.choosePen(white: white) }, for: .touchUpInside)
+            penButtons.append(b)
+        }
+        for (i, tip) in Self.tips.enumerated() {
+            let b = UIButton(type: .custom)
+            b.setImage(Self.tipImage(tip, on: false), for: .normal)
+            b.setImage(Self.tipImage(tip, on: true), for: .selected)
+            b.accessibilityLabel = "Tip \(i + 1) of \(Self.tips.count)"
+            b.addAction(UIAction { [weak self] _ in self?.chooseTip(i) }, for: .touchUpInside)
+            tipButtons.append(b)
+        }
+        let undo = Self.iconButton("arrow.uturn.backward", label: "Undo")
+        undo.addAction(UIAction { [weak self] _ in self?.pad.undo() }, for: .touchUpInside)
+        let clear = Self.iconButton("trash", label: "Clear")
+        clear.addAction(UIAction { [weak self] _ in self?.pad.clear() }, for: .touchUpInside)
+        let close = Self.iconButton("xmark", label: "Close")
+        close.addAction(UIAction { [weak self] _ in self?.dismiss(animated: true) }, for: .touchUpInside)
+        let spacer = UIView()
+        let tools = UIStackView(arrangedSubviews: penButtons + [Self.gap(14)] + tipButtons + [spacer, undo, clear])
+        tools.axis = .horizontal
+        tools.spacing = 4
+        tools.alignment = .center
+        let header = UIStackView(arrangedSubviews: [titleLabel, UIView(), close])
+        header.axis = .horizontal
+        header.alignment = .center
+
+        pad.translatesAutoresizingMaskIntoConstraints = false
+        pad.layer.borderColor = UIColor(white: 1, alpha: 0.35).cgColor
+        pad.layer.borderWidth = 1
+
+        var addConfig = UIButton.Configuration.gray()
+        addConfig.image = UIImage(systemName: "plus")
+        addConfig.cornerStyle = .capsule
+        addButton.configuration = addConfig
+        addButton.accessibilityLabel = "Add stamp"
+        addButton.addAction(UIAction { [weak self] _ in self?.saveTapped(use: false) }, for: .touchUpInside)
+        var useConfig = UIButton.Configuration.filled()
+        useConfig.title = "Use"
+        useConfig.cornerStyle = .capsule
+        useButton.configuration = useConfig
+        useButton.accessibilityHint = "Saves the stamp, selects it and closes"
+        useButton.addAction(UIAction { [weak self] _ in self?.saveTapped(use: true) }, for: .touchUpInside)
+        let buttons = UIStackView(arrangedSubviews: [addButton, useButton])
+        buttons.axis = .horizontal
+        buttons.spacing = 12
+        buttons.distribution = .fillEqually
+
+        let right = UIStackView(arrangedSubviews: [header, tools, pad, buttons])
+        right.axis = .vertical
+        right.spacing = 12
+        right.alignment = .fill
+        right.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(right)
+
+        NSLayoutConstraint.activate([
+            card.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            card.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            left.topAnchor.constraint(equalTo: card.topAnchor, constant: 20),
+            left.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -20),
+            left.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 20),
+            left.widthAnchor.constraint(equalToConstant: 120),
+            listStack.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
+            listStack.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
+            listStack.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
+            listStack.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor),
+            listStack.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor),
+            rule.topAnchor.constraint(equalTo: card.topAnchor, constant: 16),
+            rule.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -16),
+            rule.widthAnchor.constraint(equalToConstant: 1),
+            rule.leadingAnchor.constraint(equalTo: left.trailingAnchor, constant: 16),
+            right.leadingAnchor.constraint(equalTo: rule.trailingAnchor, constant: 20),
+            right.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -20),
+            right.topAnchor.constraint(equalTo: card.topAnchor, constant: 16),
+            right.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -20),
+            pad.widthAnchor.constraint(equalToConstant: StampPad.side),
+            pad.heightAnchor.constraint(equalToConstant: StampPad.side),
+            buttons.heightAnchor.constraint(equalToConstant: 44),
+        ])
+        for b in penButtons + tipButtons {
+            b.widthAnchor.constraint(equalToConstant: 36).isActive = true
+            b.heightAnchor.constraint(equalToConstant: 36).isActive = true
+        }
+
+        let tip = UserDefaults.standard.object(forKey: Self.tipKey) as? Int ?? 1
+        chooseTip(min(max(tip, 0), Self.tips.count - 1))
+        choosePen(white: false)
+        startNew()
+        rebuildList()
+        NotificationCenter.default.addObserver(self, selector: #selector(storeChanged),
+                                               name: StampStore.didChange, object: nil)
+    }
+
+    @objc private func storeChanged() { rebuildList() }
+
+    private func startNew() {
+        editing = nil
+        pad.clear(keepingUndo: false)
+        titleLabel.text = "New Stamp"
+        addButton.configuration?.image = UIImage(systemName: "plus")
+        addButton.configuration?.title = nil
+        addButton.accessibilityLabel = "Add stamp"
+        rebuildList()
+    }
+
+    private func edit(_ id: String) {
+        guard let image = store.image(id)?.cgImage else { return }
+        editing = id
+        pad.load(image)
+        titleLabel.text = "Edit Stamp"
+        addButton.configuration?.image = UIImage(systemName: "checkmark")
+        addButton.configuration?.title = "Save"
+        addButton.accessibilityLabel = "Save stamp"
+        rebuildList()
+    }
+
+    /// + (or Save, editing): keeps the stamp, and the square is cleared for
+    /// the next. Use: keeps it, chooses it and closes.
+    private func saveTapped(use: Bool) {
+        guard let face = pad.face() else { return }
+        guard !pad.isBlank else {
+            if use, let id = editing { finish(with: id) }
+            return
+        }
+        var id = editing
+        if let e = editing {
+            store.update(e, face: face)
+        } else {
+            id = store.add(face)
+        }
+        if use, let id = id {
+            finish(with: id)
+        } else {
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            startNew()
+        }
+    }
+
+    private func finish(with id: String) {
+        store.selected = id
+        let use = onUse
+        dismiss(animated: true) { use?(id) }
+    }
+
+    private func rebuildList() {
+        for v in listStack.arrangedSubviews { v.removeFromSuperview() }
+        emptyLabel.isHidden = !store.ids.isEmpty
+        for id in store.ids {
+            let b = UIButton(type: .custom)
+            b.setImage(store.thumbnail(id), for: .normal)
+            b.imageView?.contentMode = .scaleAspectFit
+            b.layer.cornerRadius = 8
+            b.layer.cornerCurve = .continuous
+            b.clipsToBounds = true
+            let on = id == editing || (editing == nil && id == store.selected)
+            b.layer.borderWidth = on ? 3 : 1
+            b.layer.borderColor = (on ? UIColor.tintColor : UIColor(white: 1, alpha: 0.25)).cgColor
+            b.accessibilityLabel = "Stamp"
+            b.accessibilityHint = "Tap to use it. Hold to edit, duplicate or delete it."
+            b.translatesAutoresizingMaskIntoConstraints = false
+            b.widthAnchor.constraint(equalToConstant: 96).isActive = true
+            b.heightAnchor.constraint(equalToConstant: 96).isActive = true
+            // Tap: use it. Hold: its menu.
+            b.addAction(UIAction { [weak self] _ in self?.finish(with: id) }, for: .touchUpInside)
+            b.menu = UIMenu(children: [
+                UIAction(title: "Edit", image: UIImage(systemName: "pencil")) { [weak self] _ in self?.edit(id) },
+                UIAction(title: "Duplicate", image: UIImage(systemName: "plus.square.on.square")) { [weak self] _ in
+                    self?.store.duplicate(id)
+                },
+                UIAction(title: "Delete", image: UIImage(systemName: "trash"), attributes: .destructive) { [weak self] _ in
+                    guard let self = self else { return }
+                    self.store.delete(id)
+                    if self.editing == id { self.startNew() }
+                },
+            ])
+            listStack.addArrangedSubview(b)
+        }
+    }
+
+    private func choosePen(white: Bool) {
+        pad.white = white
+        for b in penButtons { b.isSelected = (b.tag == 1) == white }
+    }
+
+    private func chooseTip(_ i: Int) {
+        pad.tip = Self.tips[i]
+        UserDefaults.standard.set(i, forKey: Self.tipKey)
+        for (j, b) in tipButtons.enumerated() { b.isSelected = j == i }
+    }
+
+    private static func gap(_ w: CGFloat) -> UIView {
+        let v = UIView()
+        v.widthAnchor.constraint(equalToConstant: w).isActive = true
+        return v
+    }
+
+    private static func iconButton(_ symbol: String, label: String) -> UIButton {
+        var config = UIButton.Configuration.plain()
+        config.image = UIImage(systemName: symbol)
+        config.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 17, weight: .regular)
+        let b = UIButton(configuration: config)
+        b.accessibilityLabel = label
+        return b
+    }
+
+    /// A pen: a disc of its colour, ringed when chosen.
+    private static func penImage(white: Bool, on: Bool) -> UIImage {
+        UIGraphicsImageRenderer(size: CGSize(width: 30, height: 30)).image { _ in
+            let disc = UIBezierPath(ovalIn: CGRect(x: 6, y: 6, width: 18, height: 18))
+            (white ? UIColor.white : UIColor.black).setFill()
+            disc.fill()
+            UIColor(white: 0.6, alpha: 1).setStroke()
+            disc.lineWidth = 1
+            disc.stroke()
+            if on {
+                let ring = UIBezierPath(ovalIn: CGRect(x: 1.5, y: 1.5, width: 27, height: 27))
+                UIColor.tintColor.setStroke()
+                ring.lineWidth = 2
+                ring.stroke()
+            }
+        }.withRenderingMode(.alwaysOriginal)
+    }
+
+    /// A tip: a dot as wide as it draws (the widest drawn smaller), ringed
+    /// when chosen.
+    private static func tipImage(_ tip: CGFloat, on: Bool) -> UIImage {
+        UIGraphicsImageRenderer(size: CGSize(width: 30, height: 30)).image { _ in
+            let d = min(max(tip * 0.55, 3), 20)
+            UIColor(white: 0.9, alpha: 1).setFill()
+            UIBezierPath(ovalIn: CGRect(x: 15 - d / 2, y: 15 - d / 2, width: d, height: d)).fill()
+            if on {
+                let ring = UIBezierPath(roundedRect: CGRect(x: 1.5, y: 1.5, width: 27, height: 27), cornerRadius: 7)
+                UIColor.tintColor.setStroke()
+                ring.lineWidth = 2
+                ring.stroke()
+            }
+        }.withRenderingMode(.alwaysOriginal)
+    }
+}
+
+/// The Stampbox's drawing square: a white face, a black pen for the
+/// rubber and a white one to cut it away. Drawn at two pixels a point.
+final class StampPad: UIView {
+    static let side: CGFloat = 400
+    var white = false
+    var tip: CGFloat = 6
+
+    private let context: CGContext
+    private var undoStack: [CGImage] = []
+    private var last: [CGPoint] = []
+    private var touch: UITouch?
+    private let scale = CGFloat(StampStore.faceSide) / StampPad.side
+
+    override init(frame: CGRect) {
+        let n = StampStore.faceSide
+        context = CGContext(data: nil, width: n, height: n, bitsPerComponent: 8, bytesPerRow: n,
+                            space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)!
+        super.init(frame: frame)
+        backgroundColor = .white
+        isMultipleTouchEnabled = false
+        layer.magnificationFilter = .linear
+        // Top down, in points.
+        context.translateBy(x: 0, y: CGFloat(n))
+        context.scaleBy(x: scale, y: -scale)
+        context.setLineCap(.round)
+        context.setLineJoin(.round)
+        context.interpolationQuality = .high
+        clear(keepingUndo: false)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    /// Nothing drawn (all white).
+    var isBlank: Bool {
+        guard let data = context.data else { return true }
+        let n = StampStore.faceSide * StampStore.faceSide
+        let p = data.bindMemory(to: UInt8.self, capacity: n)
+        for i in 0..<n where p[i] < 250 { return false }
+        return true
+    }
+
+    func face() -> CGImage? { context.makeImage() }
+
+    func clear(keepingUndo: Bool = true) {
+        if keepingUndo { pushUndo() } else { undoStack.removeAll() }
+        context.setFillColor(gray: 1, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: Self.side, height: Self.side))
+        show()
+    }
+
+    func load(_ image: CGImage) {
+        undoStack.removeAll()
+        context.setFillColor(gray: 1, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: Self.side, height: Self.side))
+        // CGContext.draw puts an image's top at the rect's top only in an
+        // unflipped space: unflip for it.
+        context.saveGState()
+        context.translateBy(x: 0, y: Self.side)
+        context.scaleBy(x: 1, y: -1)
+        context.draw(image, in: CGRect(x: 0, y: 0, width: Self.side, height: Self.side))
+        context.restoreGState()
+        show()
+    }
+
+    func undo() {
+        guard let image = undoStack.popLast() else { return }
+        context.saveGState()
+        context.translateBy(x: 0, y: Self.side)
+        context.scaleBy(x: 1, y: -1)
+        context.draw(image, in: CGRect(x: 0, y: 0, width: Self.side, height: Self.side))
+        context.restoreGState()
+        show()
+    }
+
+    private func pushUndo() {
+        guard let image = context.makeImage() else { return }
+        undoStack.append(image)
+        if undoStack.count > 30 { undoStack.removeFirst() }
+    }
+
+    private func show() {
+        layer.contents = context.makeImage()
+    }
+
+    // Smoothed through the midpoints of the touch's samples.
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard touch == nil, let t = touches.first else { return }
+        touch = t
+        pushUndo()
+        let p = t.location(in: self)
+        last = [p]
+        context.setFillColor(gray: white ? 1 : 0, alpha: 1)
+        context.fillEllipse(in: CGRect(x: p.x - tip / 2, y: p.y - tip / 2, width: tip, height: tip))
+        show()
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let t = touch, touches.contains(t) else { return }
+        for c in event?.coalescedTouches(for: t) ?? [t] { add(c.location(in: self)) }
+        show()
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let t = touch, touches.contains(t) else { return }
+        add(t.location(in: self))
+        if let a = last.last { segment(from: last.count >= 2 ? mid(last[last.count - 2], a) : a, control: a, to: a) }
+        touch = nil
+        last = []
+        show()
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        touchesEnded(touches, with: event)
+    }
+
+    private func add(_ p: CGPoint) {
+        guard let a = last.last, hypot(p.x - a.x, p.y - a.y) >= 0.75 else { return }
+        if last.count >= 2 {
+            let b = last[last.count - 2]
+            segment(from: mid(b, a), control: a, to: mid(a, p))
+        } else {
+            segment(from: a, control: a, to: mid(a, p))
+        }
+        last.append(p)
+        if last.count > 3 { last.removeFirst() }
+    }
+
+    private func mid(_ a: CGPoint, _ b: CGPoint) -> CGPoint { CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2) }
+
+    private func segment(from a: CGPoint, control c: CGPoint, to b: CGPoint) {
+        context.setStrokeColor(gray: white ? 1 : 0, alpha: 1)
+        context.setLineWidth(tip)
+        context.move(to: a)
+        context.addQuadCurve(to: b, control: c)
+        context.strokePath()
+    }
+}
+
+// MARK: - The stamp over the canvas
+
+/// The stamp while its tool is selected: its face in the guides' blue,
+/// in a square frame with a knob above it. One finger (or the Pencil)
+/// drags it; two fingers on it move and turn it; the knob turns it; a tap
+/// on it prints it. A Pencil tap away from it brings it there. It never
+/// scales: it shows the size it prints at.
+final class StampOverlay: UIView, UIGestureRecognizerDelegate {
+    /// A tap on the stamp: print it here (its middle in view points, its
+    /// turn on screen).
+    var onPrint: ((CGPoint, CGFloat) -> Void)?
+    private(set) var isActive = false
+    /// The stamp's width on screen (view points), as it prints.
+    var side: CGFloat = 200 { didSet { if side != oldValue { layoutStamp() } } }
+    private var stampCenter: CGPoint?
+    private var angle: CGFloat = 0
+
+    private let body = UIView()
+    private let faceView = UIImageView()
+    private let frameLayer = CAShapeLayer()
+    private let knobLayer = CAShapeLayer()
+    private let angleLabel = UILabel()
+    private let drag = UIPanGestureRecognizer()
+    private let tap = UITapGestureRecognizer()
+    private let twoMove = UIPanGestureRecognizer()
+    private let twist = UIRotationGestureRecognizer()
+    private var dragOffset: CGPoint?
+    private var turning: (start: CGFloat, from: CGFloat)?
+    private var twoStart: (center: CGPoint, angle: CGFloat, centroid: CGPoint, rotation: CGFloat)?
+    private var twoDipped = false
+    private var steadier = PoseSteadier()
+    /// The tap's touch was the Pencil's.
+    private var tapByPencil = false
+    private static let knobGap: CGFloat = 30
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isHidden = true
+        isUserInteractionEnabled = false
+        body.isUserInteractionEnabled = false
+        addSubview(body)
+        faceView.contentMode = .scaleToFill
+        body.addSubview(faceView)
+        frameLayer.fillColor = RulerBand.fill.withAlphaComponent(0.12).cgColor
+        frameLayer.strokeColor = RulerBand.ink.cgColor
+        frameLayer.lineWidth = 1
+        frameLayer.lineDashPattern = [6, 4]
+        body.layer.addSublayer(frameLayer)
+        knobLayer.fillColor = UIColor.white.withAlphaComponent(0.9).cgColor
+        knobLayer.strokeColor = RulerBand.ink.cgColor
+        knobLayer.lineWidth = 1.5
+        body.layer.addSublayer(knobLayer)
+        angleLabel.font = .monospacedDigitSystemFont(ofSize: 17, weight: .semibold)
+        angleLabel.textColor = RulerBand.ink
+        angleLabel.backgroundColor = UIColor(white: 1, alpha: 0.85)
+        angleLabel.textAlignment = .center
+        angleLabel.layer.cornerRadius = 8
+        angleLabel.clipsToBounds = true
+        angleLabel.isHidden = true
+        addSubview(angleLabel)
+
+        let fingerAndPencil = [NSNumber(value: UITouch.TouchType.direct.rawValue),
+                               NSNumber(value: UITouch.TouchType.pencil.rawValue),
+                               NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
+        drag.maximumNumberOfTouches = 1
+        drag.allowedTouchTypes = fingerAndPencil
+        drag.addTarget(self, action: #selector(dragged(_:)))
+        tap.allowedTouchTypes = fingerAndPencil
+        tap.addTarget(self, action: #selector(tapped(_:)))
+        twoMove.minimumNumberOfTouches = 2
+        twoMove.maximumNumberOfTouches = 2
+        twoMove.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        twoMove.addTarget(self, action: #selector(twoFingers(_:)))
+        twist.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        twist.addTarget(self, action: #selector(twoFingers(_:)))
+        for g in [drag, tap, twoMove, twist] as [UIGestureRecognizer] {
+            g.delegate = self
+            addGestureRecognizer(g)
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(stampsChanged),
+                                               name: StampStore.didChange, object: nil)
+        stampsChanged()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    func setActive(_ on: Bool) {
+        isActive = on
+        isUserInteractionEnabled = on
+        isHidden = !on
+        if on { layoutStamp() }
+    }
+
+    /// The face, drawn again (another stamp chosen, or this one edited).
+    @objc private func stampsChanged() {
+        guard let id = StampStore.shared.selected, let image = StampStore.shared.image(id)?.cgImage else {
+            faceView.image = nil
+            return
+        }
+        faceView.image = Self.tinted(image)
+    }
+
+    /// The face in the guides' blue: the rubber tinted, the rest clear.
+    private static func tinted(_ face: CGImage) -> UIImage? {
+        let n = 400
+        var gray = [UInt8](repeating: 255, count: n * n)
+        let drew: Bool = gray.withUnsafeMutableBytes { b in
+            guard let c = CGContext(data: b.baseAddress, width: n, height: n, bitsPerComponent: 8, bytesPerRow: n,
+                                    space: CGColorSpaceCreateDeviceGray(),
+                                    bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+            c.interpolationQuality = .high
+            c.draw(face, in: CGRect(x: 0, y: 0, width: n, height: n))
+            return true
+        }
+        guard drew else { return nil }
+        var r: CGFloat = 0, g: CGFloat = 0, bl: CGFloat = 0, a: CGFloat = 0
+        RulerBand.ink.getRed(&r, green: &g, blue: &bl, alpha: &a)
+        var rgba = [UInt8](repeating: 0, count: n * n * 4)
+        for i in 0..<(n * n) {
+            let cover = Float(255 - gray[i]) / 255 * 0.62
+            rgba[i * 4] = UInt8(Float(r) * cover * 255)
+            rgba[i * 4 + 1] = UInt8(Float(g) * cover * 255)
+            rgba[i * 4 + 2] = UInt8(Float(bl) * cover * 255)
+            rgba[i * 4 + 3] = UInt8(cover * 255)
+        }
+        let made: CGImage? = rgba.withUnsafeMutableBytes { b in
+            CGContext(data: b.baseAddress, width: n, height: n, bitsPerComponent: 8, bytesPerRow: n * 4,
+                      space: CGColorSpaceCreateDeviceRGB(),
+                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)?.makeImage()
+        }
+        return made.map { UIImage(cgImage: $0) }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        layoutStamp()
+    }
+
+    private func layoutStamp() {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        let c = clamped(stampCenter ?? CGPoint(x: bounds.midX, y: bounds.midY))
+        stampCenter = c
+        let s = side
+        if body.bounds.size != CGSize(width: s, height: s) {
+            body.transform = .identity
+            body.bounds = CGRect(x: 0, y: 0, width: s, height: s)
+            faceView.frame = body.bounds
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            frameLayer.path = UIBezierPath(rect: body.bounds).cgPath
+            let knob = UIBezierPath(ovalIn: CGRect(x: s / 2 - 8, y: -Self.knobGap - 8, width: 16, height: 16))
+            knob.move(to: CGPoint(x: s / 2, y: -Self.knobGap + 8))
+            knob.addLine(to: CGPoint(x: s / 2, y: 0))
+            knobLayer.path = knob.cgPath
+            CATransaction.commit()
+        }
+        body.center = c
+        body.transform = CGAffineTransform(rotationAngle: angle)
+        angleLabel.sizeToFit()
+        angleLabel.bounds.size = CGSize(width: angleLabel.bounds.width + 16, height: angleLabel.bounds.height + 8)
+        angleLabel.center = CGPoint(x: c.x, y: c.y - s / 2 - Self.knobGap - 30)
+    }
+
+    private func clamped(_ p: CGPoint) -> CGPoint {
+        let r = bounds.insetBy(dx: 10, dy: 10)
+        guard r.width > 0, r.height > 0 else { return p }
+        return CGPoint(x: min(max(p.x, r.minX), r.maxX), y: min(max(p.y, r.minY), r.maxY))
+    }
+
+    /// A view point in the stamp's own square (0...side each way when on it).
+    private func local(_ p: CGPoint) -> CGPoint {
+        let c = stampCenter ?? .zero
+        let d = CGPoint(x: p.x - c.x, y: p.y - c.y)
+        return CGPoint(x: d.x * cos(angle) + d.y * sin(angle) + side / 2,
+                       y: -d.x * sin(angle) + d.y * cos(angle) + side / 2)
+    }
+
+    func isOnStamp(_ p: CGPoint, slop: CGFloat = 12) -> Bool {
+        guard isActive else { return false }
+        let q = local(p)
+        return q.x >= -slop && q.y >= -slop && q.x <= side + slop && q.y <= side + slop
+    }
+
+    private func isOnKnob(_ p: CGPoint) -> Bool {
+        let q = local(p)
+        return hypot(q.x - side / 2, q.y + Self.knobGap) <= 26
+    }
+
+    /// The stamp's own touches: on it, on its knob, or the Pencil
+    /// anywhere. The canvas's gestures leave these alone.
+    func claims(_ touch: UITouch) -> Bool {
+        guard isActive else { return false }
+        if touch.type == .pencil { return true }
+        let p = touch.location(in: self)
+        return isOnStamp(p, slop: 40) || isOnKnob(p)
+    }
+
+    func gestureRecognizer(_ g: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        guard claims(touch) else { return false }
+        if g === tap { tapByPencil = touch.type == .pencil }
+        return true
+    }
+
+    func gestureRecognizer(_ g: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        (g === twoMove && other === twist) || (g === twist && other === twoMove)
+    }
+
+    @objc private func tapped(_ g: UITapGestureRecognizer) {
+        let p = g.location(in: self)
+        if isOnStamp(p, slop: 0), let c = stampCenter {
+            onPrint?(c, angle)
+            // The print shows: the blue steps aside for a moment.
+            faceView.alpha = 0
+            frameLayer.opacity = 0.4
+            UIView.animate(withDuration: 0.35, delay: 0.9, options: [.allowUserInteraction]) {
+                self.faceView.alpha = 1
+            } completion: { _ in
+                self.frameLayer.opacity = 1
+            }
+        } else if tapByPencil {
+            // The Pencil away from the stamp: the stamp comes to it.
+            stampCenter = clamped(p)
+            layoutStamp()
+        }
+    }
+
+    @objc private func dragged(_ g: UIPanGestureRecognizer) {
+        let p = g.location(in: self)
+        switch g.state {
+        case .began:
+            faceView.alpha = 1
+            frameLayer.opacity = 1
+            if isOnKnob(p), let c = stampCenter {
+                turning = (angle, atan2(p.y - c.y, p.x - c.x))
+            } else if isOnStamp(p, slop: 40), let c = stampCenter {
+                dragOffset = CGPoint(x: c.x - p.x, y: c.y - p.y)
+            } else {
+                // The Pencil away from the stamp: it comes to the Pencil.
+                dragOffset = .zero
+            }
+        case .changed, .ended:
+            if let t = turning, let c = stampCenter {
+                var a = t.start + atan2(p.y - c.y, p.x - c.x) - t.from
+                a = Self.held(a)
+                angle = a
+                showAngle()
+            } else if let o = dragOffset {
+                stampCenter = clamped(CGPoint(x: p.x + o.x, y: p.y + o.y))
+            }
+            layoutStamp()
+            if g.state == .ended { endDrag() }
+        default:
+            endDrag()
+        }
+    }
+
+    private func endDrag() {
+        turning = nil
+        dragOffset = nil
+        angleLabel.isHidden = true
+    }
+
+    /// Holds at each 45° within 3°.
+    private static func held(_ a: CGFloat) -> CGFloat {
+        let step = CGFloat.pi / 4
+        let near = (a / step).rounded() * step
+        return abs(a - near) < 3 * .pi / 180 ? near : a
+    }
+
+    private func showAngle() {
+        var degrees = Int((angle * 180 / .pi).rounded()) % 360
+        if degrees < 0 { degrees += 360 }
+        angleLabel.text = "\(degrees)°"
+        angleLabel.isHidden = false
+    }
+
+    @objc private func twoFingers(_ g: UIGestureRecognizer) {
+        let active: (UIGestureRecognizer) -> Bool = { $0.state == .began || $0.state == .changed }
+        guard active(twoMove) || active(twist) else {
+            if twoStart != nil, let pose = steadier.settled() {
+                stampCenter = pose.center
+                angle = pose.angle
+                layoutStamp()
+            }
+            twoStart = nil
+            twoDipped = false
+            steadier.reset()
+            angleLabel.isHidden = true
+            return
+        }
+        let source: UIGestureRecognizer = active(twoMove) ? twoMove : twist
+        guard source.numberOfTouches >= 2, !active(twist) || twist.numberOfTouches >= 2 else {
+            twoDipped = true
+            return
+        }
+        let centroid = source.location(in: self)
+        if twoStart == nil || twoDipped, let c = stampCenter {
+            twoStart = (c, angle, centroid, twist.rotation)
+            twoDipped = false
+        }
+        guard let s = twoStart else { return }
+        let a = Self.held(s.angle + (twist.rotation - s.rotation))
+        let turn = a - s.angle
+        let d = CGPoint(x: s.center.x - s.centroid.x, y: s.center.y - s.centroid.y)
+        let rd = CGPoint(x: d.x * cos(turn) - d.y * sin(turn), y: d.x * sin(turn) + d.y * cos(turn))
+        angle = a
+        stampCenter = clamped(CGPoint(x: centroid.x + rd.x, y: centroid.y + rd.y))
+        steadier.record(center: stampCenter ?? centroid, angle: angle)
+        showAngle()
+        layoutStamp()
+    }
+}

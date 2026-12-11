@@ -26,14 +26,26 @@ final class ScrubControl: UIControl {
     var snap: ((Float) -> Float)?
     /// How far one VoiceOver swipe moves the value.
     var step: Float = 0.05
+    /// A double tap on it (a finger or the Pencil that did not slide); nil
+    /// for none.
+    var onDoubleTap: (() -> Void)?
+    /// A picture in place of the amount (the stamp's design), from
+    /// `value`; nil for the amount in words.
+    var picture: ((Float) -> UIImage?)? {
+        didSet { refresh() }
+    }
 
     var title: String {
         didSet { nameLabel.text = title; refresh() }
     }
     private let nameLabel = UILabel()
     private let amountLabel = UILabel()
+    private let pictureView = UIImageView()
     private var startValue: Float = 0
     private var startY: CGFloat = 0
+    /// How far the touch has strayed from where it came down (points).
+    private var strayed: CGFloat = 0
+    private var startPoint = CGPoint.zero
 
     init(title: String) {
         self.title = title
@@ -46,7 +58,16 @@ final class ScrubControl: UIControl {
         amountLabel.font = .monospacedDigitSystemFont(ofSize: 14, weight: .semibold)
         amountLabel.adjustsFontSizeToFitWidth = true
         amountLabel.minimumScaleFactor = 0.7
-        let stack = UIStackView(arrangedSubviews: [nameLabel, amountLabel])
+        pictureView.contentMode = .scaleAspectFit
+        pictureView.isHidden = true
+        pictureView.layer.cornerRadius = 4
+        pictureView.layer.cornerCurve = .continuous
+        pictureView.clipsToBounds = true
+        pictureView.backgroundColor = UIColor(white: 1, alpha: 0.92)
+        pictureView.translatesAutoresizingMaskIntoConstraints = false
+        pictureView.widthAnchor.constraint(equalToConstant: 34).isActive = true
+        pictureView.heightAnchor.constraint(equalToConstant: 34).isActive = true
+        let stack = UIStackView(arrangedSubviews: [nameLabel, amountLabel, pictureView])
         stack.axis = .vertical
         stack.alignment = .center
         stack.spacing = 0
@@ -71,6 +92,14 @@ final class ScrubControl: UIControl {
     private func refresh() {
         let amount = format(value)
         amountLabel.text = amount
+        if let picture = picture {
+            pictureView.image = picture(value)
+            pictureView.isHidden = false
+            amountLabel.isHidden = true
+        } else {
+            pictureView.isHidden = true
+            amountLabel.isHidden = false
+        }
         accessibilityLabel = title
         accessibilityValue = amount
     }
@@ -80,12 +109,16 @@ final class ScrubControl: UIControl {
     override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
         startValue = value
         startY = touch.location(in: self).y
+        startPoint = touch.location(in: self)
+        strayed = 0
         backgroundColor = UIColor.tintColor.withAlphaComponent(0.22)
         UISelectionFeedbackGenerator().selectionChanged()
         return true
     }
 
     override func continueTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+        let p = touch.location(in: self)
+        strayed = max(strayed, hypot(p.x - startPoint.x, p.y - startPoint.y))
         var next = startValue + Float((startY - touch.location(in: self).y) / travel)
         if let snap = snap {
             next = snap(min(max(next, 0), 1))
@@ -103,6 +136,14 @@ final class ScrubControl: UIControl {
     override func endTracking(_ touch: UITouch?, with event: UIEvent?) {
         backgroundColor = .clear
         sendActions(for: .editingDidEnd)
+        // The second tap of a double tap, with no slide in it.
+        if let t = touch, t.tapCount >= 2, strayed < 6, let tapped = onDoubleTap {
+            if value != startValue {
+                value = startValue
+                sendActions(for: .valueChanged)
+            }
+            tapped()
+        }
     }
 
     override func cancelTracking(with event: UIEvent?) {
@@ -126,6 +167,32 @@ final class ScrubControl: UIControl {
         sendActions(for: .valueChanged)
         sendActions(for: .editingDidEnd)
     }
+}
+
+/// The six sizes every brush comes in, small to large (S1, S2, M1, M2, L1,
+/// L2): marks 20 to 150 px across (screen pixels on an unzoomed canvas),
+/// each about half again the one before. A brush's radius is always one of
+/// them; presets and settings saved with other sizes take the nearest.
+enum BrushSize {
+    static let diameters: [Float] = [20, 30, 45, 67, 100, 150]
+    static let names = ["S1", "S2", "M1", "M2", "L1", "L2"]
+    static var count: Int { diameters.count }
+
+    /// The size nearest a radius (px), by ratio.
+    static func index(ofRadius r: Float) -> Int {
+        let d = max(r * 2, 0.01)
+        var best = 0
+        for i in diameters.indices where abs(log(diameters[i] / d)) < abs(log(diameters[best] / d)) { best = i }
+        return best
+    }
+
+    static func radius(ofIndex i: Int) -> Float { diameters[min(max(i, 0), diameters.count - 1)] / 2 }
+    static func snapped(_ r: Float) -> Float { radius(ofIndex: index(ofRadius: r)) }
+    static func name(ofRadius r: Float) -> String { names[index(ofRadius: r)] }
+
+    /// The Size control's 0...1 for a size, and back (one step a size).
+    static func value(ofRadius r: Float) -> Float { Float(index(ofRadius: r)) / Float(count - 1) }
+    static func index(ofValue v: Float) -> Int { Int((min(max(v, 0), 1) * Float(count - 1)).rounded()) }
 }
 
 /// Each tool's settings as last used, and the selected tool: kept across
@@ -229,7 +296,7 @@ extension ToolPreset {
     /// The settings in a few words, as the sliders name them.
     var summary: String {
         func pc(_ v: Float) -> String { "\(Int((v * 100).rounded()))%" }
-        let size = "\(Int((radius * 2).rounded())) px"
+        let size = BrushSize.name(ofRadius: radius)
         switch kind {
         case .pencil:
             return [size, PencilGrade.name(of: hardness ?? PencilGrade.defaultHardness),

@@ -472,13 +472,31 @@ final class Renderer: NSObject, MTKViewDelegate {
         case lift(Piece, completion: ((Bool) -> Void)?)
         case pieceImage(Piece, image: MTLTexture)
         case place(Piece, at: PiecePose, torn: Bool)
+        /// Put back where it was through `mask` (a cropped cut's outside).
+        case placeMasked(Piece, at: PiecePose, mask: MTLTexture)
         case pieceAbort(Piece)
         /// Into the tear texture it names (the piece's when it was queued:
         /// Undo can swap in a new one).
         case tear(Piece, MTLTexture, from: SIMD3<Float>, to: SIMD3<Float>, scale: Float)
         /// Cut marks as a picture, for a guide (k_pieceRaster).
         case pieceRaster(Piece, completion: (CGImage?) -> Void)
+        /// A stamp pressed onto the page (k_stamp), in canvas pixels.
+        case stamp(StampPress, face: MTLTexture)
     }
+
+    /// A stamp's print as the GPU takes it: StampPrint in canvas pixels.
+    private struct StampPress {
+        var center: SIMD2<Float>
+        var side: Float
+        var rotation: Float
+        var color: SIMD3<Float>
+        var ink: Float
+        var seed: Float
+        /// Canvas pixels to the reference pixel.
+        var refScale: Float
+    }
+    /// The last stamp face made into a texture, by its PNG.
+    private var stampFace: (data: [UInt8], texture: MTLTexture)?
     private var edits: [Edit] = [.surface(.flat), .clear]
     private var needsFullComposite = true
     private var needsPresent = true
@@ -608,7 +626,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         let names = ["k_paperInit", "k_canvasClear", "k_coarsePaper", "k_coarseClear", "k_pencil", "k_inkDeposit",
                      "k_inkFine", "k_inkCopy", "k_inkCoarse", "k_coarseCopy", "k_oilBrushLoad",
                      "k_oilBrush", "k_oilCanvas", "k_solvent", "k_dryAll", "k_composite", "k_shiftLayer",
-                     "k_liftPiece", "k_pieceFromImage", "k_placePiece", "k_tear", "k_pieceRaster"]
+                     "k_liftPiece", "k_pieceFromImage", "k_placePiece", "k_tear", "k_pieceRaster", "k_stamp"]
         for n in names {
             guard let f = lib.makeFunction(name: n) else {
                 throw NSError(domain: "Splat", code: 2,
@@ -1059,17 +1077,35 @@ final class Renderer: NSObject, MTKViewDelegate {
         /// Its colour change and repeats (the transform tools): shown while
         /// it floats and applied where it is placed.
         var style = PieceStyle()
+        /// Cropped by the frame's side handles: the piece pixels kept (x0,
+        /// y0, x1, y1, whole pixels), nil for all of it. Where it is placed
+        /// the rest is not: cut marks outside it stay where they were, an
+        /// image's edges are dropped. Built into `tear`.
+        var crop: SIMD4<Float>?
+        /// The box the cropped piece is recorded as (an image: the crop; a
+        /// lift: the box round its outline cut by the crop, a pixel more
+        /// each way, as makeLiftPiece makes it); nil uncropped. The frame,
+        /// and the copies' spacing, follow it.
+        var cropBox: SIMD4<Float>?
+        var box: SIMD4<Float> { cropBox ?? SIMD4<Float>(0, 0, size.x, size.y) }
+        /// The frame's width and height (piece pixels): the copies' tile.
+        var tileSize: SIMD2<Float> { SIMD2<Float>(box.z - box.x, box.w - box.y) }
+        /// The frame's middle from the piece's (piece pixels, on its axes).
+        var boxShift: SIMD2<Float> { SIMD2<Float>((box.x + box.z) * 0.5, (box.y + box.w) * 0.5) - size * 0.5 }
         /// The grid its copies' offsets were last worked out for, and them.
         private var warpGrid: PieceGrid?
+        private var warpSize: SIMD2<Float>?
         private var warpOffsets: [SIMD2<Float>]?
 
         /// Each copy's offset off its grid (piece pixels, row by row), nil
-        /// when none is off it. Worked out again only when the grid changes.
+        /// when none is off it. Worked out again only when the grid (or
+        /// the crop) changes.
         func copyWarp() -> [SIMD2<Float>]? {
             guard let g = style.grid, g.count > 1 else { return nil }
-            if warpGrid != g {
+            if warpGrid != g || warpSize != tileSize {
                 warpGrid = g
-                warpOffsets = g.warpOffsets(size: size)
+                warpSize = tileSize
+                warpOffsets = g.warpOffsets(size: tileSize)
             }
             return warpOffsets
         }
@@ -1083,7 +1119,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             var k = 0
             for j in g.rows {
                 for i in g.columns {
-                    out.append((i, j, g.latticePosition(column: i, row: j, size: size) + (warp?[k] ?? .zero)))
+                    out.append((i, j, g.latticePosition(column: i, row: j, size: tileSize) + (warp?[k] ?? .zero)))
                     k += 1
                 }
             }
@@ -1117,6 +1153,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         var pose: PiecePose
         var tears: Int
         var style: PieceStyle
+        var crop: SIMD4<Float>?
+        var cropBox: SIMD4<Float>?
     }
 
     private var piece: Piece?
@@ -1163,7 +1201,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// The guide's corners in view points, clockwise from its top left.
     func guideCorners(scale: CGFloat) -> [CGPoint]? {
         guard let g = guide else { return nil }
-        return Renderer.corners(of: g).map { viewPoint(fromCanvasPoint: $0, scale: scale) }
+        return Renderer.corners(of: g, framed: true).map { viewPoint(fromCanvasPoint: $0, scale: scale) }
     }
 
     /// Create Guide: the floating piece becomes the guide (a guide already
@@ -1417,7 +1455,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
 
     private func state(of p: Piece) -> PieceState {
-        PieceState(pose: p.pose, tears: p.tears.count, style: p.style)
+        PieceState(pose: p.pose, tears: p.tears.count, style: p.style, crop: p.crop, cropBox: p.cropBox)
     }
 
     /// Undo while a piece floats: it goes back to how it was before its
@@ -1433,7 +1471,14 @@ final class Renderer: NSObject, MTKViewDelegate {
             p.future.append((now, p.tears))
             p.pose = last.pose
             p.style = last.style
-            if last.tears < p.tears.count { retear(p, keeping: last.tears) }
+            if last.crop != p.crop {
+                p.crop = last.crop
+                p.cropBox = last.cropBox
+                p.tears = Array(p.tears.prefix(max(last.tears, 0)))
+                rebuildTear(p)
+            } else if last.tears < p.tears.count {
+                retear(p, keeping: last.tears)
+            }
             needsPresent = true
             return true
         }
@@ -1452,10 +1497,15 @@ final class Renderer: NSObject, MTKViewDelegate {
             if p.history.last != now { p.history.append(now) }
             p.pose = next.state.pose
             p.style = next.state.style
+            let cropChanged = next.state.crop != p.crop
+            p.crop = next.state.crop
+            p.cropBox = next.state.cropBox
             if next.state.tears > p.tears.count {
                 applyTears(Array(next.tears.prefix(next.state.tears)), to: p)
             } else if next.state.tears < p.tears.count {
                 retear(p, keeping: next.state.tears)
+            } else if cropChanged {
+                rebuildTear(p)
             }
             needsPresent = true
             return true
@@ -1468,17 +1518,159 @@ final class Renderer: NSObject, MTKViewDelegate {
         let kept = Array(p.tears.prefix(max(n, 0)))
         if kept.isEmpty {
             p.tears = []
-            p.tear = tearing != nil ? untornTexture(for: p) : nil
+            p.tear = tearing != nil || p.crop != nil ? untornTexture(for: p) : nil
         } else {
             applyTears(kept, to: p)
         }
+    }
+
+    /// The tear texture made again for the crop and every pull so far.
+    private func rebuildTear(_ p: Piece) {
+        if p.tears.isEmpty && p.crop == nil {
+            p.tear = tearing != nil ? untornTexture(for: p) : nil
+        } else if p.tears.isEmpty {
+            p.tear = untornTexture(for: p)
+        } else {
+            applyTears(p.tears, to: p)
+        }
+    }
+
+    // MARK: Cropping
+
+    /// The floating piece's crop (piece pixels: x0, y0, x1, y1), nil
+    /// when it is whole.
+    var pieceCrop: SIMD4<Float>? { piece?.crop }
+    /// The floating piece's whole size (piece pixels).
+    var pieceFullSize: SIMD2<Float>? { piece?.size }
+    /// The frame's middle from the piece's (piece pixels, on its axes):
+    /// what the frame turns and scales about.
+    var pieceBoxShift: SIMD2<Float> { piece?.boxShift ?? .zero }
+    /// The piece can be cropped (not the guide being moved).
+    var pieceCanCrop: Bool { piece.map { $0.ready && !$0.isGuide } ?? false }
+
+    /// Crops the floating piece to `rect` (piece pixels, rounded to whole
+    /// ones; nil or the whole piece: uncropped). False when that would
+    /// leave nothing (too small, or no part of a cut's outline).
+    @discardableResult
+    func setPieceCrop(_ rect: SIMD4<Float>?) -> Bool {
+        guard let p = piece, p.ready, !p.isGuide else { return false }
+        var crop: SIMD4<Float>?
+        var box: SIMD4<Float>?
+        if let r0 = rect {
+            let r = SIMD4<Float>(max(r0.x.rounded(), 0), max(r0.y.rounded(), 0),
+                                 min(r0.z.rounded(), p.size.x), min(r0.w.rounded(), p.size.y))
+            guard r.x.isFinite, r.y.isFinite, r.z - r.x >= 4, r.w - r.y >= 4 else { return false }
+            if r != SIMD4<Float>(0, 0, p.size.x, p.size.y) {
+                crop = r
+                switch p.source {
+                case .image:
+                    box = r
+                case .lift(let outline):
+                    guard let b = liftBox(p, outline: outline, crop: r) else { return false }
+                    box = b
+                }
+            }
+        }
+        guard crop != p.crop else { return true }
+        p.crop = crop
+        p.cropBox = box
+        rebuildTear(p)
+        needsPresent = true
+        return true
+    }
+
+    /// The crop on the canvas where the piece was lifted (canvas pixels).
+    private static func canvasRect(_ p: Piece, _ crop: SIMD4<Float>) -> SIMD4<Float> {
+        let o = p.tearOrigin
+        return SIMD4<Float>(crop.x + o.x, crop.y + o.y, crop.z + o.x, crop.w + o.y)
+    }
+
+    /// Where the middle of the piece's frame (its crop box) lands at `pose`.
+    private static func boxCenter(_ p: Piece, at pose: PiecePose) -> SIMD2<Float> {
+        let b = p.boxShift
+        let c = cos(pose.rotation) * pose.scale, s = sin(pose.rotation) * pose.scale
+        return pose.center + SIMD2<Float>(c * b.x - s * b.y, s * b.x + c * b.y)
+    }
+
+    /// The box a lift cut by `crop` is recorded as, in its piece pixels:
+    /// the cut outline's box, a pixel more each way, on the canvas (as
+    /// makeLiftPiece makes a lift's piece).
+    private func liftBox(_ p: Piece, outline: [SIMD2<Float>], crop: SIMD4<Float>) -> SIMD4<Float>? {
+        let cut = Renderer.clip(outline, to: Renderer.canvasRect(p, crop))
+        guard cut.count >= 3 else { return nil }
+        let lo = cut.reduce(SIMD2<Float>(repeating: .infinity)) { pointwiseMin($0, $1) }
+        let hi = cut.reduce(SIMD2<Float>(repeating: -.infinity)) { pointwiseMax($0, $1) }
+        let x0 = max(Int(lo.x.rounded(.down)) - 1, 0), y0 = max(Int(lo.y.rounded(.down)) - 1, 0)
+        let x1 = min(Int(hi.x.rounded(.up)) + 1, canvasWidth), y1 = min(Int(hi.y.rounded(.up)) + 1, canvasHeight)
+        guard x1 - x0 >= 2, y1 - y0 >= 2 else { return nil }
+        let o = p.origin
+        let b = SIMD4<Float>(Float(max(x0 - o.x, 0)), Float(max(y0 - o.y, 0)),
+                             min(Float(x1 - o.x), p.size.x), min(Float(y1 - o.y), p.size.y))
+        return b.z - b.x >= 2 && b.w - b.y >= 2 ? b : nil
+    }
+
+    /// A polygon cut to a rectangle (x0, y0, x1, y1): Sutherland–Hodgman.
+    static func clip(_ polygon: [SIMD2<Float>], to r: SIMD4<Float>) -> [SIMD2<Float>] {
+        var out = polygon
+        for (axis, bound, above) in [(0, r.x, true), (0, r.z, false), (1, r.y, true), (1, r.w, false)] {
+            let input = out
+            out = []
+            guard var s = input.last else { break }
+            func inside(_ q: SIMD2<Float>) -> Bool { above ? q[axis] >= bound : q[axis] <= bound }
+            func crossing(_ a: SIMD2<Float>, _ b: SIMD2<Float>) -> SIMD2<Float> {
+                let d = b[axis] - a[axis]
+                let t = abs(d) > 1e-9 ? (bound - a[axis]) / d : 0
+                return a + (b - a) * t
+            }
+            for e in input {
+                if inside(e) {
+                    if !inside(s) { out.append(crossing(s, e)) }
+                    out.append(e)
+                } else if inside(s) {
+                    out.append(crossing(s, e))
+                }
+                s = e
+            }
+        }
+        return out
+    }
+
+    /// The piece's pixels outside its crop: 1 outside, 0 inside (what a
+    /// cropped cut leaves where it was).
+    private func outsideCropTexture(for p: Piece) -> MTLTexture? {
+        guard let crop = p.crop else { return nil }
+        let w = Int(p.size.x), h = Int(p.size.y)
+        guard w > 0, h > 0 else { return nil }
+        var bytes = [UInt8](repeating: 255, count: w * h)
+        let x0 = max(Int(crop.x), 0), y0 = max(Int(crop.y), 0), x1 = min(Int(crop.z), w), y1 = min(Int(crop.w), h)
+        if x1 > x0 && y1 > y0 {
+            for y in y0..<y1 { for x in x0..<x1 { bytes[y * w + x] = 0 } }
+        }
+        return bytes.withUnsafeBytes { b in uploadedTexture(.r8Unorm, w, h, bytes: b.baseAddress!, bytesPerRow: w) }
+    }
+
+    /// An image cut to `crop` (its pixels), and the tears moved with it.
+    private static func croppedImage(_ image: PlacedImage, _ crop: SIMD4<Float>,
+                                     tears: [TearStroke]) -> (PlacedImage, [TearStroke])? {
+        guard let source = CGImageSourceCreateWithData(Data(image.data) as CFData, nil),
+              let full = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+        // In the image's own pixels, should it differ from its record.
+        let kx = Float(full.width) / Float(max(image.width, 1)), ky = Float(full.height) / Float(max(image.height, 1))
+        let rect = CGRect(x: CGFloat(crop.x * kx), y: CGFloat(crop.y * ky),
+                          width: CGFloat((crop.z - crop.x) * kx), height: CGFloat((crop.w - crop.y) * ky)).integral
+        guard let cut = full.cropping(to: rect),
+              let placed = placedImage(cut, maxSide: max(Int(crop.z - crop.x), Int(crop.w - crop.y))) else { return nil }
+        let moved = tears.map { t in
+            TearStroke(points: t.points.map { SIMD3<Float>($0.x - crop.x, $0.y - crop.y, $0.z) }, scale: t.scale)
+        }
+        return (placed, moved)
     }
 
     /// The floating piece's corners in view points, clockwise from its top
     /// left (as it was before turning).
     func pieceCorners(scale: CGFloat) -> [CGPoint]? {
         guard let p = piece, p.ready else { return nil }
-        return Renderer.corners(of: p).map { viewPoint(fromCanvasPoint: $0, scale: scale) }
+        return Renderer.corners(of: p, framed: true).map { viewPoint(fromCanvasPoint: $0, scale: scale) }
     }
 
     /// One of the floating piece's copies on screen (the piece is copy 0, 0).
@@ -1499,9 +1691,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         func onCanvas(_ q: SIMD2<Float>) -> CGPoint {
             viewPoint(fromCanvasPoint: pose.center + SIMD2(c * q.x - s * q.y, s * q.x + c * q.y), scale: scale)
         }
-        let h = p.size * 0.5
+        let h = p.tileSize * 0.5
         return p.copyPositions().map { k in
-            let q = k.at
+            let q = k.at + p.boxShift
             return PieceCopyOnScreen(column: k.column, row: k.row, centre: onCanvas(q),
                                      corners: [onCanvas(q + SIMD2(-h.x, -h.y)), onCanvas(q + SIMD2(h.x, -h.y)),
                                                onCanvas(q + SIMD2(h.x, h.y)), onCanvas(q + SIMD2(-h.x, h.y))])
@@ -1515,7 +1707,7 @@ final class Renderer: NSObject, MTKViewDelegate {
               let w = p.copyWarp() else { return .zero }
         let k = (row - g.rows.lowerBound) * g.columns.count + (column - g.columns.lowerBound)
         guard k < w.count else { return .zero }
-        return w[k] / pointwiseMax(p.size, SIMD2<Float>(repeating: 1))
+        return w[k] / pointwiseMax(p.tileSize, SIMD2<Float>(repeating: 1))
     }
 
     /// A move on screen (view points) as a move on the floating piece's
@@ -1528,7 +1720,19 @@ final class Renderer: NSObject, MTKViewDelegate {
         let k = 1 / max(pose.scale, 1e-4)
         let c = cos(pose.rotation), s = sin(pose.rotation)
         let local = SIMD2<Float>(c * v.x + s * v.y, -s * v.x + c * v.y) * k
-        return local / pointwiseMax(pc.size, SIMD2<Float>(repeating: 1))
+        return local / pointwiseMax(pc.tileSize, SIMD2<Float>(repeating: 1))
+    }
+
+    /// A move on screen (view points) as a move on the floating piece's
+    /// axes, in its pixels.
+    func pieceLocal(fromViewMove d: CGPoint, at p: CGPoint, scale: CGFloat) -> SIMD2<Float>? {
+        guard let pc = piece, pc.ready else { return nil }
+        let v = canvasPoint(fromViewPoint: CGPoint(x: p.x + d.x, y: p.y + d.y), scale: scale)
+            - canvasPoint(fromViewPoint: p, scale: scale)
+        let pose = pc.pose
+        let k = 1 / max(pose.scale, 1e-4)
+        let c = cos(pose.rotation), s = sin(pose.rotation)
+        return SIMD2<Float>(c * v.x + s * v.y, -s * v.x + c * v.y) * k
     }
 
     /// Places the floating piece where it sits, as one step Undo takes back.
@@ -1543,16 +1747,33 @@ final class Renderer: NSObject, MTKViewDelegate {
         tearing = nil
         let time = documentTime(CACurrentMediaTime())
         let k = document.scale
+        // Cropped, it is recorded as the piece it was cut down to, whose
+        // middle is the crop box's.
+        let center = Renderer.boxCenter(p, at: p.pose)
         switch p.source {
         case .lift(let outline):
-            document.recordLift(outline: outline.map { $0 / k },
-                                to: Placement(center: p.pose.center / k, scale: p.pose.scale, rotation: p.pose.rotation,
+            let kept = p.crop.map { Renderer.clip(outline, to: Renderer.canvasRect(p, $0)) } ?? outline
+            document.recordLift(outline: kept.map { $0 / k },
+                                to: Placement(center: center / k, scale: p.pose.scale, rotation: p.pose.rotation,
                                               style: p.style),
                                 mode: p.copied ? .copy : .move, tears: p.tears, time: time)
         case .image(let image):
-            document.recordImage(image, at: Placement(center: p.pose.center / k, scale: p.pose.scale / k,
-                                                      rotation: p.pose.rotation, style: p.style),
-                                 tears: p.tears, time: time)
+            var placed = image, tears = p.tears, at = center
+            if let crop = p.crop {
+                if let cut = Renderer.croppedImage(image, crop, tears: p.tears) {
+                    (placed, tears) = cut
+                } else {
+                    at = p.pose.center
+                }
+            }
+            document.recordImage(placed, at: Placement(center: at / k, scale: p.pose.scale / k,
+                                                       rotation: p.pose.rotation, style: p.style),
+                                 tears: tears, time: time)
+        }
+        // A cropped cut: what lies outside the crop goes back where it was,
+        // under what is placed.
+        if case .lift = p.source, !p.copied, let rest = outsideCropTexture(for: p) {
+            edits.append(.placeMasked(p, at: p.start, mask: rest))
         }
         edits.append(.place(p, at: p.pose, torn: true))
         needsPresent = true
@@ -1596,10 +1817,13 @@ final class Renderer: NSObject, MTKViewDelegate {
         piece = nil
         tearing = nil
         let k = document.scale
-        document.recordLift(outline: outline.map { $0 / k },
-                            to: Placement(center: p.start.center / k, scale: 1, rotation: 0),
+        let kept = p.crop.map { Renderer.clip(outline, to: Renderer.canvasRect(p, $0)) } ?? outline
+        document.recordLift(outline: kept.map { $0 / k },
+                            to: Placement(center: Renderer.boxCenter(p, at: p.start) / k, scale: 1, rotation: 0),
                             mode: .remove, time: documentTime(CACurrentMediaTime()))
-        // The lift already took the marks off the canvas; nothing is placed.
+        // The lift already took the marks off the canvas; nothing is placed
+        // (cropped, the marks outside the crop go back).
+        if let rest = outsideCropTexture(for: p) { edits.append(.placeMasked(p, at: p.start, mask: rest)) }
         needsPresent = true
         onPieceDone?()
     }
@@ -1696,7 +1920,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// Tears a piece along recorded pulls (a redraw), before it is placed:
     /// queued before the edits that place it.
     private func applyTears(_ tears: [TearStroke], to p: Piece) {
-        guard !tears.isEmpty, let tex = untornTexture(for: p) else { return }
+        guard !tears.isEmpty || p.crop != nil, let tex = untornTexture(for: p) else { return }
         p.tear = tex
         p.tears = tears
         for pull in tears {
@@ -1706,11 +1930,18 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
     }
 
-    /// A tear texture as large as the piece with nothing torn yet.
+    /// A tear texture as large as the piece with nothing torn yet (and
+    /// nothing outside its crop).
     private func untornTexture(for p: Piece) -> MTLTexture? {
         let w = Int(p.size.x), h = Int(p.size.y)
         guard w > 0, h > 0 else { return nil }
-        let ones = [UInt8](repeating: 255, count: w * h)
+        var ones = [UInt8](repeating: 255, count: w * h)
+        if let crop = p.crop {
+            let x0 = max(Int(crop.x), 0), y0 = max(Int(crop.y), 0), x1 = min(Int(crop.z), w), y1 = min(Int(crop.w), h)
+            for y in 0..<h {
+                for x in 0..<w where y < y0 || y >= y1 || x < x0 || x >= x1 { ones[y * w + x] = 0 }
+            }
+        }
         return ones.withUnsafeBytes { b in
             uploadedTexture(.r8Unorm, w, h, bytes: b.baseAddress!, bytesPerRow: w, writable: true)
         }
@@ -1778,14 +2009,21 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     /// The piece's corners in canvas pixels, clockwise from its top left,
     /// where it sits or at `pose`.
-    private static func corners(of p: Piece, at pose: PiecePose? = nil, grid: PieceGrid? = nil) -> [SIMD2<Float>] {
+    /// `framed`: the frame's (the crop's box) in place of the whole piece's.
+    private static func corners(of p: Piece, at pose: PiecePose? = nil, grid: PieceGrid? = nil,
+                                framed: Bool = false) -> [SIMD2<Float>] {
         let pose = pose ?? p.pose
         let c = cos(pose.rotation) * pose.scale, s = sin(pose.rotation) * pose.scale
         let h = p.size * 0.5
         var lo = -h, hi = h
+        if framed {
+            let b = p.box
+            lo = SIMD2<Float>(b.x, b.y) - h
+            hi = SIMD2<Float>(b.z, b.w) - h
+        }
         if let g = grid, g.count > 1 {
             // The box round every copy, on the piece's axes.
-            let at = g == p.style.grid ? p.copyPositions().map { $0.at } : g.copyPositions(size: p.size)
+            let at = g == p.style.grid ? p.copyPositions().map { $0.at } : g.copyPositions(size: p.tileSize)
             for q in at {
                 lo = pointwiseMin(lo, q - h)
                 hi = pointwiseMax(hi, q + h)
@@ -1825,7 +2063,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             P.hue = p.style.hue
             P.tint = p.style.tint
             if let g = p.style.grid, g.count > 1 {
-                let steps = g.steps(size: p.size)
+                let steps = g.steps(size: p.tileSize)
                 P.stepX = steps.x
                 P.stepY = steps.y
                 P.grid = SIMD4<Int32>(Int32(g.columns.lowerBound), Int32(g.rows.lowerBound),
@@ -2591,6 +2829,11 @@ final class Renderer: NSObject, MTKViewDelegate {
                     }
                 }
                 r.next += 1
+            case .stamp(let print, _):
+                if let face = stampFaceTexture(print.face) {
+                    enqueue(.stamp(press(print, scale: r.doc.scale), face: face))
+                }
+                r.next += 1
             }
         }
     }
@@ -2821,6 +3064,11 @@ final class Renderer: NSObject, MTKViewDelegate {
             case .place(let p, let pose, let torn):
                 metrics?.touchdowns.removeAll()
                 encodePlace(cb, compute: &compute, piece: p, at: pose, torn: torn)
+            case .placeMasked(let p, let pose, let mask):
+                encodePlace(cb, compute: &compute, piece: p, at: pose, torn: false, mask: mask)
+            case .stamp(let press, let face):
+                metrics?.touchdowns.removeAll()
+                encodeStamp(cb, compute: &compute, press, face: face)
             case .pieceAbort(let p):
                 encodePieceAbort(cb, compute: &compute, piece: p, now: now)
             case .dry:
@@ -4012,7 +4260,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// there); an image opens one (everything wet dries first, as for a
     /// lift).
     private func encodePlace(_ cb: MTLCommandBuffer, compute: inout MTLComputeCommandEncoder?, piece p: Piece,
-                             at pose: PiecePose, torn: Bool) {
+                             at pose: PiecePose, torn: Bool, mask: MTLTexture? = nil) {
         guard canvasWidth > 0 else { return }
         if p.isImage { openUndoLevel() }
         // Where it is placed (torn), with its colour and repeats; put back
@@ -4025,13 +4273,104 @@ final class Renderer: NSObject, MTKViewDelegate {
         let enc = compute!
         setUniforms(enc, uniforms())
         bindPiece(enc, p, at: pose, styled: torn)
-        enc.setTexture(torn ? p.tear ?? untorn : untorn, index: Int(TEX_PIECE_TEAR))
+        enc.setTexture(mask ?? (torn ? p.tear ?? untorn : untorn), index: Int(TEX_PIECE_TEAR))
         bindPieceCanvas(enc)
         upload(tiles, to: enc, index: Int(BUF_TILES))
         dispatchTiles(enc, "k_placePiece", count: tiles.count)
         if p.soluble { grid.forEachTile(rect) { solubleTiles.insert($0) } }
         // Its wet paint lands wet (and the sponge and Dry find it there).
         if p.oily { grid.forEachTile(rect) { oilTiles.insert($0) } }
+        grid.forEachTile(rect, margin: 1) { dirty.insert($0) }
+    }
+
+    // MARK: - Stamps
+
+    /// Presses a stamp onto the page (one step Undo takes back). Main thread.
+    func printStamp(_ print: StampPrint) {
+        guard replay == nil, canvasWidth > 0, let face = stampFaceTexture(print.face) else { return }
+        if strokes.isActive { strokeEnded(nil) }
+        document.recordStamp(print, time: documentTime(CACurrentMediaTime()))
+        enqueue(.stamp(press(print, scale: document.scale), face: face))
+        needsPresent = true
+    }
+
+    private func press(_ p: StampPrint, scale k: Float) -> StampPress {
+        StampPress(center: p.center * k, side: p.side * k, rotation: p.rotation, color: p.color,
+                   ink: p.ink, seed: p.seed, refScale: k)
+    }
+
+    /// A stamp's face as the GPU samples it: one channel, 1 where the
+    /// rubber stands (the dark of the picture).
+    private func stampFaceTexture(_ face: PlacedImage) -> MTLTexture? {
+        if let f = stampFace, f.data == face.data { return f.texture }
+        let w = face.width, h = face.height
+        guard w > 0, h > 0, let source = CGImageSourceCreateWithData(Data(face.data) as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+        var gray = [UInt8](repeating: 255, count: w * h)
+        let drawn: Bool = gray.withUnsafeMutableBytes { b in
+            guard let ctx = CGContext(data: b.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+                                      space: CGColorSpaceCreateDeviceGray(),
+                                      bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+            // See-through counts as paper.
+            ctx.setFillColor(gray: 1, alpha: 1)
+            ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+            ctx.interpolationQuality = .high
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        guard drawn else { return nil }
+        for i in gray.indices { gray[i] = 255 - gray[i] }
+        guard let t = gray.withUnsafeBytes({ b in
+            uploadedTexture(.r8Unorm, w, h, bytes: b.baseAddress!, bytesPerRow: w)
+        }) else { return nil }
+        stampFace = (face.data, t)
+        return t
+    }
+
+    /// The stamp: one undo level opens, the ink dries (wet paint stays
+    /// wet), and the rubber's ink goes into the stain where it touches the
+    /// paper (k_stamp).
+    private func encodeStamp(_ cb: MTLCommandBuffer, compute: inout MTLComputeCommandEncoder?, _ s: StampPress,
+                             face: MTLTexture) {
+        guard canvasWidth > 0, s.side > 0 else { return }
+        openUndoLevel()
+        // The turned square, and a little past it for ink squeezed out.
+        let reach = s.side * 0.5 * (abs(cos(s.rotation)) + abs(sin(s.rotation))) + 4 * s.refScale + 2
+        let rect = PixelRect(x0: max(0, Int((s.center.x - reach).rounded(.down))),
+                             y0: max(0, Int((s.center.y - reach).rounded(.down))),
+                             x1: min(canvasWidth, Int((s.center.x + reach).rounded(.up))),
+                             y1: min(canvasHeight, Int((s.center.y + reach).rounded(.up))))
+        encodeDryInk(cb, compute: &compute, saving: rect)
+        guard !rect.isEmpty else { return }
+        var tiles: [UInt32] = []
+        grid.forEachTile(rect) { tiles.append(grid.packed($0)) }
+        let enc = compute!
+        setUniforms(enc, uniforms())
+        // Canvas pixels to face pixels, turned back by the stamp's turn.
+        let k = s.side / Float(face.width)
+        let c = cos(s.rotation), sn = sin(s.rotation)
+        var S = SplatStampUniforms()
+        S.center = s.center
+        S.axisX = SIMD2<Float>(c, sn) / k
+        S.axisY = SIMD2<Float>(-sn, c) / k
+        S.size = SIMD2<Float>(Float(face.width), Float(face.height))
+        let density = SIMD3<Float>(-log(max(s.color.x, 0.003)), -log(max(s.color.y, 0.003)), -log(max(s.color.z, 0.003)))
+        let lum = 0.2126 * s.color.x + 0.7152 * s.color.y + 0.0722 * s.color.z
+        let t = min(max((lum - 0.06) / (0.80 - 0.06), 0), 1)
+        S.density = SIMD4<Float>(density.x, density.y, density.z, t * t * (3 - 2 * t))
+        // The hand leans a little, a different way each press.
+        let lean = s.seed * 37.7
+        S.tilt = SIMD2<Float>(cos(lean), sin(lean)) * (0.08 + 0.1 * (s.seed * 13.1).truncatingRemainder(dividingBy: 1))
+        S.ink = s.ink
+        S.seed = s.seed
+        S.refScale = s.refScale
+        S.faceScale = Float(face.width) / (s.side / s.refScale)
+        enc.setBytes(&S, length: MemoryLayout<SplatStampUniforms>.stride, index: Int(BUF_STAMP))
+        enc.setTexture(face, index: Int(TEX_STAMP_FACE))
+        enc.setTexture(paper, index: Int(TEX_PAPER))
+        enc.setTexture(stain, index: Int(TEX_STAIN))
+        upload(tiles, to: enc, index: Int(BUF_TILES))
+        dispatchTiles(enc, "k_stamp", count: tiles.count)
         grid.forEachTile(rect, margin: 1) { dirty.insert($0) }
     }
 
