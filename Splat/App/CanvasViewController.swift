@@ -109,11 +109,17 @@ final class CanvasViewController: UIViewController {
     /// The selected tool's settings are folded away (by tapping the tool
     /// again, or by using a preset); its presets still show.
     private var optionsCollapsed = false
-    /// The presets shown in the selected brush's tray: their places in
-    /// `presets`, top to bottom.
-    private var shownPresets: [Int] = []
-    /// + under the tools: saves the selected brush as a preset.
-    private var addPresetButton: UIButton?
+    /// Each brush's presets: their places in `presets`, top to bottom.
+    private var shownPresets: [ToolKind: [Int]] = [:]
+    /// Each brush's presets, in a tray of their own under its picture
+    /// (under its settings while it is selected), whichever tool is in use.
+    private var presetLists: [ToolKind: JiggleList] = [:]
+    private var presetTrays: [ToolKind: UIView] = [:]
+    private var presetStacks: [ToolKind: UIStackView] = [:]
+    /// The settings tray's own stack (its margins change as presets join it).
+    private let toolTrayStack = UIStackView()
+    /// + at the foot of a brush's settings: saves it as a preset.
+    private let addPresetButton = UIButton(type: .system)
     // The guide's tray, under the Ruler while a guide shows: its Type.
     private let guideTray = UIView()
     private let guideTypeButton = UIButton(type: .system)
@@ -168,7 +174,6 @@ final class CanvasViewController: UIViewController {
     private static let maxColorPresets = 16
     // Presets: saved tools, below the tools.
     private var presets: [ToolPreset] = []
-    private let presetList = JiggleList(axis: .vertical, inset: UIEdgeInsets(top: 4, left: 0, bottom: 4, right: 0))
     /// Catches a touch outside a list of presets being put in order.
     private var reorderCatcher: UIControl?
     private let errorLabel = UILabel()
@@ -306,15 +311,15 @@ final class CanvasViewController: UIViewController {
 
     private var prefs: [ToolKind: ToolPrefs] = [
         // Ink starts at 70% load, 50% water and size S2 (see BrushSize).
-        .ink: ToolPrefs(radius: BrushSize.radius(ofIndex: 1), load: 0.7, water: 0.5,
+        .ink: ToolPrefs(radius: BrushSize.radius(ofIndex: 1, .ink), load: 0.7, water: 0.5,
                         color: CanvasViewController.srgb(12, 12, 14)),
         // Graphite by default; any colour gives a coloured pencil.
-        .pencil: ToolPrefs(radius: BrushSize.radius(ofIndex: 0), load: 1.0, color: CanvasViewController.srgb(13, 14, 17)),
-        .oil: ToolPrefs(radius: BrushSize.radius(ofIndex: 3), load: 1.0, color: CanvasViewController.srgb(28, 52, 170)),
+        .pencil: ToolPrefs(radius: BrushSize.radius(ofIndex: 1, .pencil), load: 1.0, color: CanvasViewController.srgb(13, 14, 17)),
+        .oil: ToolPrefs(radius: BrushSize.radius(ofIndex: 3, .oil), load: 1.0, color: CanvasViewController.srgb(28, 52, 170)),
         // Load is how fast the sponge drinks (Absorb); it has no colour.
         // Its paint density is its softness: 1 a soft kitchen sponge, 0 a
         // hard sea sponge.
-        .sponge: ToolPrefs(radius: BrushSize.radius(ofIndex: 2), load: 0.8, paintDensity: 0.7,
+        .sponge: ToolPrefs(radius: BrushSize.radius(ofIndex: 2, .sponge), load: 0.8, paintDensity: 0.7,
                            color: CanvasViewController.srgb(255, 255, 255)),
     ]
 
@@ -1192,11 +1197,15 @@ final class CanvasViewController: UIViewController {
         // Hold any of them to put them in order (no delete badges); the
         // tray is put away meanwhile and can't be picked up.
         toolList.deletable = false
-        toolList.isMovable = { [weak self] v in v !== self?.toolTray && v !== self?.guideTray }
+        toolList.isMovable = { [weak self] v in
+            guard let self = self else { return false }
+            return v !== self.toolTray && v !== self.guideTray && !self.presetTrays.values.contains { $0 === v }
+        }
         toolList.willBeginEditing = { [weak self] in
             guard let self = self else { return }
             self.toolTray.removeFromSuperview()
             self.guideTray.removeFromSuperview()
+            for t in self.presetTrays.values { t.removeFromSuperview() }
             // Its tool's overlap goes with it.
             for b in self.sidebarButtons.values {
                 self.toolColumn.setCustomSpacing(UIStackView.spacingUseDefault, after: b)
@@ -1257,32 +1266,23 @@ final class CanvasViewController: UIViewController {
         toolOptions.axis = .vertical
         toolOptions.spacing = 2
         toolOptions.alignment = .center
-        // The selected brush's presets, under its settings: tap one to use
-        // it (the settings fold away), hold one to put them in order or
-        // delete them.
-        presetList.stack.spacing = 4
-        presetList.stack.alignment = .fill
-        // A preset's badge goes on its picture.
-        presetList.badgeAnchor = { $0.subviews.first ?? $0 }
-        presetList.onMove = { [weak self] from, to in
-            guard let self = self, from < self.shownPresets.count, to < self.shownPresets.count else { return }
-            let a = self.shownPresets[from], b = self.shownPresets[to]
-            self.presets.insert(self.presets.remove(at: a), at: b)
-            ToolPreset.save(self.presets)
-            self.rebuildPresets()
-        }
-        presetList.onDelete = { [weak self] i in
-            guard let self = self, i < self.shownPresets.count else { return }
-            self.presets.remove(at: self.shownPresets[i])
-            ToolPreset.save(self.presets)
-            self.rebuildPresets()
-            self.placeTray()
-        }
-        presetList.onEditingChanged = { [weak self] on in
-            guard let self = self else { return }
-            self.reorderChanged(self.presetList, editing: on)
-        }
-        let trayStack = UIStackView(arrangedSubviews: [toolOptions, presetList])
+        // + at the foot of a brush's settings saves it as a preset.
+        var addConfig = UIButton.Configuration.plain()
+        addConfig.image = UIImage(systemName: "plus")
+        addConfig.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 17, weight: .semibold)
+        addPresetButton.configuration = addConfig
+        addPresetButton.accessibilityLabel = "Save preset"
+        addPresetButton.accessibilityHint = "Saves the brush and its settings; its presets show under its picture."
+        addPresetButton.addAction(UIAction { [weak self] _ in self?.savePreset() }, for: .touchUpInside)
+        addPresetButton.translatesAutoresizingMaskIntoConstraints = false
+        addPresetButton.heightAnchor.constraint(equalToConstant: 34).isActive = true
+        addPresetButton.widthAnchor.constraint(equalToConstant: Self.toolButtonWidth - 4).isActive = true
+        toolOptions.addArrangedSubview(addPresetButton)
+        // Each brush's presets, under its picture: tap one to use it (the
+        // settings fold away), hold one to put them in order or delete them.
+        for kind in Self.toolOrder { buildPresetTray(kind) }
+        let trayStack = toolTrayStack
+        trayStack.addArrangedSubview(toolOptions)
         trayStack.axis = .vertical
         trayStack.spacing = 2
         // The top tucks under the tool's picture (see placeTray).
@@ -1294,7 +1294,6 @@ final class CanvasViewController: UIViewController {
         toolTray.layer.cornerRadius = Self.toolCorner
         toolTray.layer.cornerCurve = .continuous
         toolTray.overrideUserInterfaceStyle = .dark
-        // The presets' pictures run off its left edge, cut by it.
         toolTray.clipsToBounds = true
         toolTray.addSubview(trayStack)
         NSLayoutConstraint.activate([
@@ -1306,22 +1305,12 @@ final class CanvasViewController: UIViewController {
         ])
         buildGuideTray()
 
-        // + saves the selected brush and its settings as a preset (shown in
-        // its tray); the handle to its right slides the sidebar. Under them,
-        // Move, Zoom and the brushes used last.
+        // Under the tools: the handle that slides the sidebar, then Move,
+        // Zoom and the brushes used last.
         let presetsPanel = makeSidebarPanel()
-        var addConfig = UIButton.Configuration.plain()
-        addConfig.image = UIImage(systemName: "plus")
-        addConfig.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 17, weight: .semibold)
-        let add = UIButton(configuration: addConfig)
-        add.accessibilityLabel = "Save preset"
-        add.accessibilityHint = "Saves the brush and its settings; its presets show under its settings."
-        add.addAction(UIAction { [weak self] _ in self?.savePreset() }, for: .touchUpInside)
-        add.translatesAutoresizingMaskIntoConstraints = false
-        addPresetButton = add
-        // To its right, a grey handle: drag it to slide the whole sidebar up
-        // or down (tools can go out of sight under the top bar; the handle
-        // always shows). A double tap centres the sidebar again.
+        // A grey handle, in the middle: drag it to slide the whole sidebar
+        // up or down (tools can go out of sight under the top bar; the
+        // handle always shows). A double tap centres the sidebar again.
         let grip = UIImageView(image: UIImage(systemName: "line.3.horizontal",
                                               withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .medium)))
         grip.tintColor = UIColor(white: 0.5, alpha: 1)
@@ -1335,11 +1324,8 @@ final class CanvasViewController: UIViewController {
         recentre.numberOfTapsRequired = 2
         sidebarHandle.addGestureRecognizer(recentre)
         sidebarHandle.translatesAutoresizingMaskIntoConstraints = false
-        // + stays centred under the tools; the handle sits in the gap
-        // between it and the page.
         let addRow = UIView()
         addRow.translatesAutoresizingMaskIntoConstraints = false
-        addRow.addSubview(add)
         addRow.addSubview(sidebarHandle)
         // Under Move and Zoom: the brushes used last.
         recentBrushButton.setImage(UIImage(systemName: "clock.arrow.circlepath",
@@ -1350,12 +1336,9 @@ final class CanvasViewController: UIViewController {
         recentBrushButton.addTarget(self, action: #selector(recentBrushesTapped), for: .touchUpInside)
         recentBrushButton.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
-            add.topAnchor.constraint(equalTo: addRow.topAnchor),
-            add.bottomAnchor.constraint(equalTo: addRow.bottomAnchor),
-            add.heightAnchor.constraint(equalToConstant: 36),
-            add.widthAnchor.constraint(equalToConstant: 36),
-            sidebarHandle.leadingAnchor.constraint(equalTo: add.trailingAnchor, constant: 2),
-            sidebarHandle.widthAnchor.constraint(equalToConstant: 22),
+            addRow.heightAnchor.constraint(equalToConstant: 28),
+            sidebarHandle.centerXAnchor.constraint(equalTo: addRow.centerXAnchor),
+            sidebarHandle.widthAnchor.constraint(equalToConstant: 44),
             sidebarHandle.topAnchor.constraint(equalTo: addRow.topAnchor),
             sidebarHandle.bottomAnchor.constraint(equalTo: addRow.bottomAnchor),
             grip.centerXAnchor.constraint(equalTo: sidebarHandle.centerXAnchor),
@@ -1432,7 +1415,6 @@ final class CanvasViewController: UIViewController {
             }(),
             turnLabel.topAnchor.constraint(greaterThanOrEqualTo: panel.bottomAnchor, constant: 2),
             turnLabel.centerXAnchor.constraint(equalTo: toolList.centerXAnchor),
-            add.centerXAnchor.constraint(equalTo: toolList.centerXAnchor),
 
             toolList.topAnchor.constraint(equalTo: palette.contentView.topAnchor, constant: 8),
             toolList.bottomAnchor.constraint(equalTo: palette.contentView.bottomAnchor, constant: -8),
@@ -1608,7 +1590,7 @@ final class CanvasViewController: UIViewController {
     /// the screen catches it.
     private func reorderChanged(_ list: JiggleList, editing: Bool) {
         if editing {
-            for other in [presetList, colorPresetList, toolList] where other !== list { other.setEditing(false) }
+            for other in allReorderLists where other !== list { other.setEditing(false) }
             var top: UIView = list
             while let s = top.superview, s !== view { top = s }
             guard top.superview === view else { return }
@@ -1621,15 +1603,17 @@ final class CanvasViewController: UIViewController {
             reorderCatcher = catcher
             catcher.frame = view.bounds
             view.insertSubview(catcher, belowSubview: top)
-        } else if !presetList.isEditing && !colorPresetList.isEditing && !toolList.isEditing {
+        } else if !allReorderLists.contains(where: { $0.isEditing }) {
             reorderCatcher?.removeFromSuperview()
         }
     }
 
     private func endReorder() {
-        presetList.setEditing(false)
-        colorPresetList.setEditing(false)
-        toolList.setEditing(false)
+        for list in allReorderLists { list.setEditing(false) }
+    }
+
+    private var allReorderLists: [JiggleList] {
+        [colorPresetList, toolList] + Self.toolOrder.compactMap { presetLists[$0] }
     }
 
     /// One section of the left sidebar (no tray: its icons sit on the gutter).
@@ -1666,7 +1650,11 @@ final class CanvasViewController: UIViewController {
             let n = StampStore.shared.ids.count
             return n == 0 ? "None" : "\(self.stampIndex(forValue: v) + 1) of \(n)"
         }
-        stampScrub.accessibilityHint = "Slide up or down to choose a stamp."
+        // The picture alone, a little larger; a tap opens the Stampbox.
+        stampScrub.showsTitle = false
+        stampScrub.pictureSide = 44
+        stampScrub.onTap = { [weak self] in self?.openStampbox() }
+        stampScrub.accessibilityHint = "Slide up or down to choose a stamp. Tap to make and edit stamps."
         stampScrub.addTarget(self, action: #selector(stampScrubChanged), for: .valueChanged)
         inkScrub.value = StampStore.shared.ink
         inkScrub.accessibilityLabel = "Stamp ink"
@@ -1719,10 +1707,15 @@ final class CanvasViewController: UIViewController {
 
     /// The stamp's button: the first tap takes the stamp up (with no stamps
     /// yet, the Stampbox opens to make one); a tap while it is in hand
-    /// opens the Stampbox.
+    /// folds its settings away or brings them back. A tap on the stamp's
+    /// picture in its settings opens the Stampbox.
     private func stampButtonTapped() {
-        if stampMode || StampStore.shared.ids.isEmpty {
+        if StampStore.shared.ids.isEmpty {
             openStampbox()
+        } else if stampMode {
+            // As a brush: its settings fold away and come back.
+            optionsCollapsed.toggle()
+            placeTray()
         } else {
             selectStamp()
         }
@@ -1928,7 +1921,7 @@ final class CanvasViewController: UIViewController {
         let kind = preset.kind
         guard var p = prefs[kind] else { return }
         // One of the six sizes (an older preset takes the nearest).
-        p.radius = BrushSize.snapped(preset.radius)
+        p.radius = BrushSize.snapped(preset.radius, kind)
         p.load = preset.load
         p.water = preset.water
         p.presence = preset.presence
@@ -1958,45 +1951,96 @@ final class CanvasViewController: UIViewController {
         savedToolSettings = settings
     }
 
-    /// The selected brush's presets, in its tray under its settings: each
-    /// is the brush's picture as it would look with those settings (the
-    /// size whose tip is as wide as its mark, the tip in its colour), its
-    /// tip at the tray's right and the rest cut by the tray's left edge.
+    /// A brush's tray of presets, under its picture (see placeTray).
+    private func buildPresetTray(_ kind: ToolKind) {
+        let list = JiggleList(axis: .vertical, inset: UIEdgeInsets(top: 4, left: 0, bottom: 4, right: 0))
+        list.stack.spacing = 4
+        list.stack.alignment = .fill
+        // A preset's badge goes on its picture.
+        list.badgeAnchor = { $0.subviews.first ?? $0 }
+        list.onMove = { [weak self] from, to in
+            guard let self = self, let shown = self.shownPresets[kind], from < shown.count, to < shown.count else { return }
+            self.presets.insert(self.presets.remove(at: shown[from]), at: shown[to])
+            ToolPreset.save(self.presets)
+            self.rebuildPresets()
+        }
+        list.onDelete = { [weak self] i in
+            guard let self = self, let shown = self.shownPresets[kind], i < shown.count else { return }
+            self.presets.remove(at: shown[i])
+            ToolPreset.save(self.presets)
+            self.rebuildPresets()
+            self.placeTray()
+        }
+        list.onEditingChanged = { [weak self, weak list] on in
+            guard let self = self, let list = list else { return }
+            self.reorderChanged(list, editing: on)
+        }
+        let stack = UIStackView(arrangedSubviews: [list])
+        stack.axis = .vertical
+        stack.layoutMargins = UIEdgeInsets(top: 2 + Self.trayTuck, left: 0, bottom: 4, right: 0)
+        stack.isLayoutMarginsRelativeArrangement = true
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        let tray = UIView()
+        tray.backgroundColor = BarView.fill
+        tray.layer.cornerRadius = Self.toolCorner
+        tray.layer.cornerCurve = .continuous
+        tray.overrideUserInterfaceStyle = .dark
+        // The presets' pictures run off its left edge, cut by it.
+        tray.clipsToBounds = true
+        tray.addSubview(stack)
+        NSLayoutConstraint.activate([
+            tray.widthAnchor.constraint(equalToConstant: Self.toolButtonWidth),
+            stack.topAnchor.constraint(equalTo: tray.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: tray.bottomAnchor),
+            stack.leadingAnchor.constraint(equalTo: tray.leadingAnchor, constant: 2),
+            stack.trailingAnchor.constraint(equalTo: tray.trailingAnchor, constant: -2),
+        ])
+        presetLists[kind] = list
+        presetTrays[kind] = tray
+        presetStacks[kind] = stack
+    }
+
+    /// Each brush's presets, in its tray under its picture: each is the
+    /// brush's picture as it would look with those settings (the size
+    /// whose tip is as wide as its mark, the tip in its colour), its tip
+    /// at the tray's right and the rest cut by the tray's left edge.
     private func rebuildPresets() {
         let width = Self.toolButtonWidth - 4
-        shownPresets = presets.indices.filter { presets[$0].kind == currentTool }
-        let rows: [UIView] = shownPresets.map { i in
-            let preset = presets[i]
-            var config = UIButton.Configuration.plain()
-            let kind = preset.kind
-            let pick = ToolArt.pick(kind, width: markWidth(radius: preset.radius), reach: width)
-            let c = preset.color + [0, 0, 0]
-            config.image = ToolArt.strip(ToolArt.name(kind, index: pick.index), width: width, tipInset: 3,
-                                         color: kind == .sponge ? nil : SIMD3<Float>(c[0], c[1], c[2]),
-                                         flipped: false, scale: pick.scale)?
-                .withRenderingMode(.alwaysOriginal)
-            config.contentInsets = .zero
-            config.background.backgroundColor = .clear
-            let height = min(config.image?.size.height ?? 30, 44)
-            let b = UIButton(configuration: config)
-            b.clipsToBounds = true
-            b.accessibilityLabel = "\(Self.toolNames[preset.kind] ?? "Tool") preset, size \(BrushSize.name(ofRadius: preset.radius))"
-            b.accessibilityHint = "Hold to put the presets in order or delete them."
-            b.addAction(UIAction { [weak self] _ in self?.applyPreset(preset) }, for: .touchUpInside)
-            let row = UIView()
-            b.translatesAutoresizingMaskIntoConstraints = false
-            row.addSubview(b)
-            NSLayoutConstraint.activate([
-                b.topAnchor.constraint(equalTo: row.topAnchor),
-                b.bottomAnchor.constraint(equalTo: row.bottomAnchor),
-                b.trailingAnchor.constraint(equalTo: row.trailingAnchor),
-                b.leadingAnchor.constraint(equalTo: row.leadingAnchor),
-                b.heightAnchor.constraint(equalToConstant: height),
-            ])
-            return row
+        for kind in Self.toolOrder {
+            let shown = presets.indices.filter { presets[$0].kind == kind }
+            shownPresets[kind] = shown
+            let rows: [UIView] = shown.map { i in
+                let preset = presets[i]
+                var config = UIButton.Configuration.plain()
+                let pick = ToolArt.pick(kind, width: markWidth(radius: preset.radius), reach: width)
+                let c = preset.color + [0, 0, 0]
+                config.image = ToolArt.strip(ToolArt.name(kind, index: pick.index), width: width, tipInset: 3,
+                                             color: kind == .sponge ? nil : SIMD3<Float>(c[0], c[1], c[2]),
+                                             flipped: false, scale: pick.scale)?
+                    .withRenderingMode(.alwaysOriginal)
+                config.contentInsets = .zero
+                config.background.backgroundColor = .clear
+                let height = min(config.image?.size.height ?? 30, 44)
+                let b = UIButton(configuration: config)
+                b.clipsToBounds = true
+                b.accessibilityLabel = "\(Self.toolNames[kind] ?? "Tool") preset, size \(BrushSize.name(ofRadius: preset.radius, kind))"
+                b.accessibilityHint = "Hold to put the presets in order or delete them."
+                b.addAction(UIAction { [weak self] _ in self?.applyPreset(preset) }, for: .touchUpInside)
+                let row = UIView()
+                b.translatesAutoresizingMaskIntoConstraints = false
+                row.addSubview(b)
+                NSLayoutConstraint.activate([
+                    b.topAnchor.constraint(equalTo: row.topAnchor),
+                    b.bottomAnchor.constraint(equalTo: row.bottomAnchor),
+                    b.trailingAnchor.constraint(equalTo: row.trailingAnchor),
+                    b.leadingAnchor.constraint(equalTo: row.leadingAnchor),
+                    b.heightAnchor.constraint(equalToConstant: height),
+                ])
+                return row
+            }
+            presetLists[kind]?.setItems(rows)
         }
-        presetList.setItems(rows)
-        // Centred anew for the tray's height (see layoutSidebar).
+        // Centred anew for the trays' heights (see layoutSidebar).
         view.setNeedsLayout()
     }
 
@@ -2188,7 +2232,7 @@ final class CanvasViewController: UIViewController {
         placeTray()
         updateToolPalette()
         guard let p = prefs[kind] else { return }
-        sizeScrub.value = BrushSize.value(ofRadius: p.radius)
+        sizeScrub.value = BrushSize.value(ofRadius: p.radius, kind)
         loadScrub.title = kind == .oil ? "Paint" : kind == .sponge ? "Absorb" : "Load"
         loadScrub.value = p.load
         waterScrub.value = p.water
@@ -2219,6 +2263,7 @@ final class CanvasViewController: UIViewController {
         dryButton.isHidden = kind != .ink
         stampScrub.isHidden = brush
         inkScrub.isHidden = brush
+        addPresetButton.isHidden = !brush
         // The sponge has no colour; the colour stays in place, dimmed.
         let colourless = kind == .sponge
         for c in [colorWell, colorStrip, saturationScrub] as [UIControl] {
@@ -2256,19 +2301,23 @@ final class CanvasViewController: UIViewController {
         selectTool(kind)
     }
 
-    /// The selected tool's tray sits joined to its picture, unless Move or
-    /// Cut is in use or the tools are being put in order: its settings
-    /// (folded away when `optionsCollapsed`), then a brush's presets. With
-    /// its settings folded and no presets there is no tray. The guide's
-    /// tray (its Type) sits under the Ruler while a guide shows. (The trays
-    /// come out first: they may sit above their buttons.)
+    /// The selected tool's settings sit in a tray joined to its picture
+    /// (unless they are folded away, Move or Cut is in use, or the tools
+    /// are being put in order). Each brush's presets sit in a tray of their
+    /// own under its picture, whatever tool is in use; the selected
+    /// brush's join the foot of its settings. The guide's tray (its Type)
+    /// sits under the Ruler while a guide shows. (The trays come out first:
+    /// they may sit above their buttons.)
     private func placeTray() {
         view.setNeedsLayout()
         toolTray.removeFromSuperview()
         guideTray.removeFromSuperview()
+        for t in presetTrays.values { t.removeFromSuperview() }
         for b in sidebarButtons.values { toolColumn.setCustomSpacing(UIStackView.spacingUseDefault, after: b) }
-        addPresetButton?.isEnabled = brushActive
-        addPresetButton?.alpha = brushActive ? 1 : 0.35
+        let allCorners: CACornerMask = [.layerMinXMinYCorner, .layerMaxXMinYCorner, .layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+        toolTray.layer.maskedCorners = allCorners
+        toolTrayStack.layoutMargins.bottom = 6
+        addPresetButton.isEnabled = brushActive
         guard !toolList.isEditing else { return }
         if rulerOverlay.isShown, let at = toolColumn.arrangedSubviews.firstIndex(of: rulerButton) {
             toolColumn.insertArrangedSubview(guideTray, at: at + 1)
@@ -2277,21 +2326,39 @@ final class CanvasViewController: UIViewController {
         }
         let owner: UIButton?
         if stampMode {
-            owner = stampButton
-        } else if brushActive {
+            owner = optionsCollapsed ? nil : stampButton
+        } else if brushActive && !optionsCollapsed {
             owner = paletteButtons[currentTool]
         } else {
             owner = nil
         }
-        let presetsShown = brushActive && !shownPresets.isEmpty
-        toolOptions.isHidden = optionsCollapsed
-        presetList.isHidden = !presetsShown
-        guard let b = owner, !optionsCollapsed || presetsShown,
-              let at = toolColumn.arrangedSubviews.firstIndex(of: b) else { return }
-        toolColumn.insertArrangedSubview(toolTray, at: at + 1)
-        // Its top behind the tool's picture.
-        toolColumn.setCustomSpacing(-Self.trayTuck, after: b)
-        toolColumn.sendSubviewToBack(toolTray)
+        if let b = owner, let at = toolColumn.arrangedSubviews.firstIndex(of: b) {
+            toolColumn.insertArrangedSubview(toolTray, at: at + 1)
+            // Its top behind the tool's picture.
+            toolColumn.setCustomSpacing(-Self.trayTuck, after: b)
+            toolColumn.setCustomSpacing(UIStackView.spacingUseDefault, after: toolTray)
+            toolColumn.sendSubviewToBack(toolTray)
+        }
+        for kind in Self.toolOrder {
+            guard let tray = presetTrays[kind], let stack = presetStacks[kind], let b = paletteButtons[kind],
+                  !(shownPresets[kind] ?? []).isEmpty else { continue }
+            if owner === b, let at = toolColumn.arrangedSubviews.firstIndex(of: toolTray) {
+                // At the foot of the settings, as one tray.
+                toolColumn.insertArrangedSubview(tray, at: at + 1)
+                toolColumn.setCustomSpacing(0, after: toolTray)
+                toolTray.layer.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+                tray.layer.maskedCorners = [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+                toolTrayStack.layoutMargins.bottom = 0
+                stack.layoutMargins.top = 2
+            } else if let at = toolColumn.arrangedSubviews.firstIndex(of: b) {
+                // Its top behind the tool's picture.
+                toolColumn.insertArrangedSubview(tray, at: at + 1)
+                toolColumn.setCustomSpacing(-Self.trayTuck, after: b)
+                tray.layer.maskedCorners = allCorners
+                stack.layoutMargins.top = 2 + Self.trayTuck
+                toolColumn.sendSubviewToBack(tray)
+            }
+        }
     }
 
     /// A piece still floating is placed before the tool changes.
@@ -2668,7 +2735,7 @@ final class CanvasViewController: UIViewController {
 
     @objc private func sizeChanged() {
         guard var p = prefs[currentTool] else { return }
-        p.radius = BrushSize.radius(ofIndex: BrushSize.index(ofValue: sizeScrub.value))
+        p.radius = BrushSize.radius(ofIndex: BrushSize.index(ofValue: sizeScrub.value), currentTool)
         prefs[currentTool] = p
         pushTool()
     }

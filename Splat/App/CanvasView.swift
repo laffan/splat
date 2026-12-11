@@ -356,6 +356,11 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
     /// Hue or Tint was pressed: its panel shows until pressed again.
     private var chosenPanel: Panel?
     private let panel = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterial))
+    /// The panel's width: the Hue, Tint and Tear pages', and the copies'
+    /// (their row of controls is wider).
+    private var panelWidth: NSLayoutConstraint?
+    private static let pagePanelWidth: CGFloat = 470
+    private static let gridPanelWidth: CGFloat = 640
     private var panelPages: [Panel: UIView] = [:]
     private let sizeSlider = UISlider()
     private let scaleSlider = UISlider()
@@ -787,6 +792,12 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
                                                        }])
         copiesRow.alignment = .center
         copiesRow.spacing = 10
+        // The row's controls keep their whole width in the copies' wider
+        // panel (see showPanel); the spacer gives way. Below the panel's
+        // width, so the row, hidden, never widens the other pages.
+        for v in copiesRow.arrangedSubviews where type(of: v) != UIView.self {
+            v.setContentCompressionResistancePriority(UILayoutPriority(998), for: .horizontal)
+        }
         panelPages[.grid] = Self.column([copiesRow])
 
         // Each slider's change can be undone: the piece is noted as a drag starts.
@@ -804,8 +815,14 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
                 page.bottomAnchor.constraint(equalTo: panel.contentView.bottomAnchor, constant: -10),
             ])
         }
+        // As wide as the page showing wants (see showPanel); wider still if
+        // its controls need it.
+        let width = panel.widthAnchor.constraint(equalToConstant: Self.pagePanelWidth)
+        width.priority = UILayoutPriority(999)
+        panelWidth = width
         NSLayoutConstraint.activate([
-            panel.widthAnchor.constraint(equalToConstant: 470),
+            width,
+            panel.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, constant: -24),
             panel.bottomAnchor.constraint(equalTo: tray.topAnchor, constant: -10),
             panel.centerXAnchor.constraint(equalTo: tray.centerXAnchor),
         ])
@@ -871,7 +888,11 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         c.title = title
         c.cornerStyle = .capsule
         c.buttonSize = .small
-        return UIButton(configuration: c, primaryAction: UIAction { _ in action() })
+        // One line, never wrapped.
+        c.titleLineBreakMode = .byClipping
+        let b = UIButton(configuration: c, primaryAction: UIAction { _ in action() })
+        b.titleLabel?.numberOfLines = 1
+        return b
     }
 
     private static func rainbow(width: CGFloat) -> UIImage {
@@ -908,6 +929,7 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
             kind = .grid
         }
         panelKind = kind
+        panelWidth?.constant = kind == .grid ? Self.gridPanelWidth : Self.pagePanelWidth
         for (k, page) in panelPages { page.isHidden = k != kind }
         panel.isHidden = kind == nil
         showStyle()

@@ -231,9 +231,19 @@ final class StampboxViewController: UIViewController {
             tipButtons.append(b)
         }
         for shape in StampPad.Shape.allCases {
-            let b = UIButton(type: .custom)
-            b.setImage(Self.shapeImage(shape, on: false), for: .normal)
-            b.setImage(Self.shapeImage(shape, on: true), for: .selected)
+            // A symbol, on a tinted square when chosen.
+            var config = UIButton.Configuration.plain()
+            config.image = UIImage(systemName: shape.symbol)
+            config.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 16, weight: .medium)
+            config.contentInsets = .zero
+            config.baseForegroundColor = UIColor(white: 0.92, alpha: 1)
+            let b = UIButton(configuration: config)
+            b.configurationUpdateHandler = { button in
+                var c = button.configuration
+                c?.background.backgroundColor = button.isSelected ? UIColor.tintColor.withAlphaComponent(0.45) : .clear
+                c?.background.cornerRadius = 7
+                button.configuration = c
+            }
             b.accessibilityLabel = shape.name
             b.tag = shape.rawValue
             b.addAction(UIAction { [weak self] _ in self?.chooseShape(shape) }, for: .touchUpInside)
@@ -452,25 +462,6 @@ final class StampboxViewController: UIViewController {
             disc.stroke()
             if on {
                 let ring = UIBezierPath(ovalIn: CGRect(x: 1.5, y: 1.5, width: 27, height: 27))
-                UIColor.tintColor.setStroke()
-                ring.lineWidth = 2
-                ring.stroke()
-            }
-        }.withRenderingMode(.alwaysOriginal)
-    }
-
-    /// A shape: its symbol, ringed when chosen.
-    private static func shapeImage(_ shape: StampPad.Shape, on: Bool) -> UIImage {
-        UIGraphicsImageRenderer(size: CGSize(width: 30, height: 30)).image { _ in
-            let config = UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)
-            if let symbol = UIImage(systemName: shape.symbol, withConfiguration: config)?
-                .withTintColor(UIColor(white: 0.9, alpha: 1), renderingMode: .alwaysOriginal) {
-                let size = symbol.size
-                symbol.draw(in: CGRect(x: 15 - size.width / 2, y: 15 - size.height / 2,
-                                       width: size.width, height: size.height))
-            }
-            if on {
-                let ring = UIBezierPath(roundedRect: CGRect(x: 1.5, y: 1.5, width: 27, height: 27), cornerRadius: 7)
                 UIColor.tintColor.setStroke()
                 ring.lineWidth = 2
                 ring.stroke()

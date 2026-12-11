@@ -34,6 +34,22 @@ final class ScrubControl: UIControl {
     var picture: ((Float) -> UIImage?)? {
         didSet { refresh() }
     }
+    /// A tap on it (no slide, the value unchanged); nil for none. With a
+    /// double tap as well, the first tap of a double tap counts too.
+    var onTap: (() -> Void)?
+    /// The name over the amount; off for a picture alone (the stamp).
+    var showsTitle = true {
+        didSet { nameLabel.isHidden = !showsTitle }
+    }
+    /// The picture's width and height.
+    var pictureSide: CGFloat = 34 {
+        didSet {
+            pictureWidth?.constant = pictureSide
+            pictureHeight?.constant = pictureSide
+        }
+    }
+    private var pictureWidth: NSLayoutConstraint?
+    private var pictureHeight: NSLayoutConstraint?
 
     var title: String {
         didSet { nameLabel.text = title; refresh() }
@@ -65,8 +81,10 @@ final class ScrubControl: UIControl {
         pictureView.clipsToBounds = true
         pictureView.backgroundColor = UIColor(white: 1, alpha: 0.92)
         pictureView.translatesAutoresizingMaskIntoConstraints = false
-        pictureView.widthAnchor.constraint(equalToConstant: 34).isActive = true
-        pictureView.heightAnchor.constraint(equalToConstant: 34).isActive = true
+        pictureWidth = pictureView.widthAnchor.constraint(equalToConstant: pictureSide)
+        pictureHeight = pictureView.heightAnchor.constraint(equalToConstant: pictureSide)
+        pictureWidth?.isActive = true
+        pictureHeight?.isActive = true
         let stack = UIStackView(arrangedSubviews: [nameLabel, amountLabel, pictureView])
         stack.axis = .vertical
         stack.alignment = .center
@@ -143,7 +161,16 @@ final class ScrubControl: UIControl {
                 sendActions(for: .valueChanged)
             }
             tapped()
+        } else if let t = touch, strayed < 6, value == startValue,
+                  t.tapCount == 1 || onDoubleTap == nil, let tapped = onTap {
+            tapped()
         }
+    }
+
+    override func accessibilityActivate() -> Bool {
+        guard let tapped = onTap else { return false }
+        tapped()
+        return true
     }
 
     override func cancelTracking(with event: UIEvent?) {
@@ -169,29 +196,37 @@ final class ScrubControl: UIControl {
     }
 }
 
-/// The six sizes every brush comes in, small to large (S1, S2, M1, M2, L1,
-/// L2): marks 20 to 150 px across (screen pixels on an unzoomed canvas),
-/// each about half again the one before. A brush's radius is always one of
-/// them; presets and settings saved with other sizes take the nearest.
+/// The six sizes every tool comes in, small to large (S1, S2, M1, M2, L1,
+/// L2): marks 20 to 150 px across for the brushes and 4 to 25 for the
+/// pencil (screen pixels on an unzoomed canvas), each about half again the
+/// one before. A tool's radius is always one of its six; presets and
+/// settings saved with other sizes take the nearest.
 enum BrushSize {
-    static let diameters: [Float] = [20, 30, 45, 67, 100, 150]
+    /// Each size's width (px across) for a tool: the brushes 20 to 150,
+    /// the pencil 4 to 25, each step about half again the last.
+    static func diameters(_ kind: ToolKind) -> [Float] {
+        kind == .pencil ? [4, 6, 8, 12, 17, 25] : [20, 30, 45, 67, 100, 150]
+    }
     static let names = ["S1", "S2", "M1", "M2", "L1", "L2"]
-    static var count: Int { diameters.count }
+    static var count: Int { names.count }
 
     /// The size nearest a radius (px), by ratio.
-    static func index(ofRadius r: Float) -> Int {
-        let d = max(r * 2, 0.01)
+    static func index(ofRadius r: Float, _ kind: ToolKind) -> Int {
+        let d = max(r * 2, 0.01), list = diameters(kind)
         var best = 0
-        for i in diameters.indices where abs(log(diameters[i] / d)) < abs(log(diameters[best] / d)) { best = i }
+        for i in list.indices where abs(log(list[i] / d)) < abs(log(list[best] / d)) { best = i }
         return best
     }
 
-    static func radius(ofIndex i: Int) -> Float { diameters[min(max(i, 0), diameters.count - 1)] / 2 }
-    static func snapped(_ r: Float) -> Float { radius(ofIndex: index(ofRadius: r)) }
-    static func name(ofRadius r: Float) -> String { names[index(ofRadius: r)] }
+    static func radius(ofIndex i: Int, _ kind: ToolKind) -> Float {
+        let list = diameters(kind)
+        return list[min(max(i, 0), list.count - 1)] / 2
+    }
+    static func snapped(_ r: Float, _ kind: ToolKind) -> Float { radius(ofIndex: index(ofRadius: r, kind), kind) }
+    static func name(ofRadius r: Float, _ kind: ToolKind) -> String { names[index(ofRadius: r, kind)] }
 
     /// The Size control's 0...1 for a size, and back (one step a size).
-    static func value(ofRadius r: Float) -> Float { Float(index(ofRadius: r)) / Float(count - 1) }
+    static func value(ofRadius r: Float, _ kind: ToolKind) -> Float { Float(index(ofRadius: r, kind)) / Float(count - 1) }
     static func index(ofValue v: Float) -> Int { Int((min(max(v, 0), 1) * Float(count - 1)).rounded()) }
 }
 
@@ -296,7 +331,7 @@ extension ToolPreset {
     /// The settings in a few words, as the sliders name them.
     var summary: String {
         func pc(_ v: Float) -> String { "\(Int((v * 100).rounded()))%" }
-        let size = BrushSize.name(ofRadius: radius)
+        let size = BrushSize.name(ofRadius: radius, kind)
         switch kind {
         case .pencil:
             return [size, PencilGrade.name(of: hardness ?? PencilGrade.defaultHardness),
