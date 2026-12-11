@@ -160,7 +160,7 @@ final class StampboxViewController: UIViewController {
     private var penButtons: [UIButton] = []
     private var tipButtons: [UIButton] = []
     /// The stamp being edited (nil: a new one).
-    private var editing: String?
+    private var editingID: String?
     private static let tips: [CGFloat] = [3, 6, 11, 20, 36]
     private static let tipKey = "stampboxTip"
 
@@ -313,7 +313,7 @@ final class StampboxViewController: UIViewController {
     @objc private func storeChanged() { rebuildList() }
 
     private func startNew() {
-        editing = nil
+        editingID = nil
         pad.clear(keepingUndo: false)
         titleLabel.text = "New Stamp"
         addButton.configuration?.image = UIImage(systemName: "plus")
@@ -324,7 +324,7 @@ final class StampboxViewController: UIViewController {
 
     private func edit(_ id: String) {
         guard let image = store.image(id)?.cgImage else { return }
-        editing = id
+        editingID = id
         pad.load(image)
         titleLabel.text = "Edit Stamp"
         addButton.configuration?.image = UIImage(systemName: "checkmark")
@@ -338,11 +338,11 @@ final class StampboxViewController: UIViewController {
     private func saveTapped(use: Bool) {
         guard let face = pad.face() else { return }
         guard !pad.isBlank else {
-            if use, let id = editing { finish(with: id) }
+            if use, let id = editingID { finish(with: id) }
             return
         }
-        var id = editing
-        if let e = editing {
+        var id = editingID
+        if let e = editingID {
             store.update(e, face: face)
         } else {
             id = store.add(face)
@@ -371,7 +371,7 @@ final class StampboxViewController: UIViewController {
             b.layer.cornerRadius = 8
             b.layer.cornerCurve = .continuous
             b.clipsToBounds = true
-            let on = id == editing || (editing == nil && id == store.selected)
+            let on = id == editingID || (editingID == nil && id == store.selected)
             b.layer.borderWidth = on ? 3 : 1
             b.layer.borderColor = (on ? UIColor.tintColor : UIColor(white: 1, alpha: 0.25)).cgColor
             b.accessibilityLabel = "Stamp"
@@ -389,7 +389,7 @@ final class StampboxViewController: UIViewController {
                 UIAction(title: "Delete", image: UIImage(systemName: "trash"), attributes: .destructive) { [weak self] _ in
                     guard let self = self else { return }
                     self.store.delete(id)
-                    if self.editing == id { self.startNew() }
+                    if self.editingID == id { self.startNew() }
                 },
             ])
             listStack.addArrangedSubview(b)
