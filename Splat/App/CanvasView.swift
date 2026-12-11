@@ -286,11 +286,11 @@ final class CanvasView: MTKView {
 }
 
 /// The frame around a piece being placed (marks cut out with the scissors,
-/// or a pasted image), over the canvas view. Drag inside it to move it,
-/// drag a corner to scale it, drag the knob above it to turn it, or pinch
-/// and twist with two fingers. The bar in the middle of each side crops:
-/// drag it in to cut that side away (back out, no further than the piece
-/// went, to bring it back); cut marks outside the crop stay where they
+/// or a pasted image), over the canvas view. Drag inside it, or anywhere
+/// outside it off its handles, to move it; drag a corner to scale it, drag
+/// the knob above it to turn it, or pinch and twist with two fingers. The
+/// bar in the middle of each side crops: drag it in to cut that side away,
+/// or out past the piece for room round it (the copies spread); cut marks outside the crop stay where they
 /// were when the piece is placed. Off each corner, past the scale handle,
 /// stands a repeat handle: drag it out to lay copies of the piece in a
 /// grid that way (back in to take them away). Each copy has a blue dot in
@@ -1460,7 +1460,10 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
             // Where the touch went down, not where the drag was recognised.
             let t = g.translation(in: self)
             grabStart = CGPoint(x: p.x - t.x, y: p.y - t.y)
-            grab = grabKind(at: grabStart)
+            // Anywhere off the handles moves it, outside it too (a small
+            // piece is hard to take hold of between its handles). A tap
+            // outside still places it (see tapped).
+            grab = grabKind(at: grabStart) ?? .move
             startPose = r.piecePose
             startGrid = r.pieceStyle?.grid
             startCrop = r.pieceFrame
