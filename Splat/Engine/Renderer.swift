@@ -3349,6 +3349,19 @@ final class Renderer: NSObject, MTKViewDelegate {
                             threadsPerThreadgroup: MTLSize(width: w, height: h, depth: 1))
     }
 
+    /// As dispatchTiles, for a kernel that may allow fewer threads than a
+    /// tile has pixels: each tile takes groups of a few full rows (the
+    /// kernel offsets its rows by the group's y).
+    private func dispatchTileRows(_ enc: MTLComputeCommandEncoder, _ name: String, count: Int) {
+        guard count > 0, let p = kernels[name] else { return }
+        let side = Int(SPLAT_TILE_SIZE)
+        var rows = side
+        while rows > 1 && side * rows > p.maxTotalThreadsPerThreadgroup { rows /= 2 }
+        enc.setComputePipelineState(p)
+        enc.dispatchThreadgroups(MTLSize(width: count, height: side / rows, depth: 1),
+                                 threadsPerThreadgroup: MTLSize(width: side, height: rows, depth: 1))
+    }
+
     private func dispatchTiles(_ enc: MTLComputeCommandEncoder, _ name: String, count: Int) {
         guard count > 0, let p = kernels[name] else { return }
         enc.setComputePipelineState(p)
@@ -4332,7 +4345,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// paper (k_stamp).
     private func encodeStamp(_ cb: MTLCommandBuffer, compute: inout MTLComputeCommandEncoder?, _ s: StampPress,
                              face: MTLTexture) {
-        guard canvasWidth > 0, s.side > 0 else { return }
+        guard canvasWidth > 0, s.side > 0, s.side.isFinite, s.rotation.isFinite,
+              s.center.x.isFinite, s.center.y.isFinite else { return }
         openUndoLevel()
         // The turned square, and a little past it for ink squeezed out.
         let reach = s.side * 0.5 * (abs(cos(s.rotation)) + abs(sin(s.rotation))) + 4 * s.refScale + 2
@@ -4370,7 +4384,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         enc.setTexture(paper, index: Int(TEX_PAPER))
         enc.setTexture(stain, index: Int(TEX_STAIN))
         upload(tiles, to: enc, index: Int(BUF_TILES))
-        dispatchTiles(enc, "k_stamp", count: tiles.count)
+        dispatchTileRows(enc, "k_stamp", count: tiles.count)
         grid.forEachTile(rect, margin: 1) { dirty.insert($0) }
     }
 

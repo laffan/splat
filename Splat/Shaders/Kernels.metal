@@ -1222,9 +1222,13 @@ kernel void k_stamp(constant SplatUniforms& U                  [[buffer(BUF_UNIF
                     texture2d<float, access::read> paper        [[texture(TEX_PAPER)]],
                     texture2d<float, access::read_write> stain  [[texture(TEX_STAIN)]],
                     uint2 tg [[threadgroup_position_in_grid]],
-                    uint2 tid [[thread_position_in_threadgroup]])
+                    uint2 tid [[thread_position_in_threadgroup]],
+                    uint2 group [[threads_per_threadgroup]])
 {
+    // A tile may take more than one group (a few rows each): the kernel can
+    // allow fewer than a tile's 256 threads (see Renderer.dispatchTileRows).
     int2 p = tilePixel(tiles[tg.x], tid);
+    p.y += int(tg.y * group.y);
     if (!insideCanvas(p, U)) return;
     constexpr sampler s(filter::linear, address::clamp_to_zero);
     float2 cp = splat::toF2(p) + 0.5f;

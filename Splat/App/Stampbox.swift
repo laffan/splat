@@ -159,6 +159,7 @@ final class StampboxViewController: UIViewController {
     private let titleLabel = UILabel()
     private var penButtons: [UIButton] = []
     private var tipButtons: [UIButton] = []
+    private var shapeButtons: [UIButton] = []
     /// The stamp being edited (nil: a new one).
     private var editingID: String?
     private static let tips: [CGFloat] = [3, 6, 11, 20, 36]
@@ -229,17 +230,29 @@ final class StampboxViewController: UIViewController {
             b.addAction(UIAction { [weak self] _ in self?.chooseTip(i) }, for: .touchUpInside)
             tipButtons.append(b)
         }
+        for shape in StampPad.Shape.allCases {
+            let b = UIButton(type: .custom)
+            b.setImage(Self.shapeImage(shape, on: false), for: .normal)
+            b.setImage(Self.shapeImage(shape, on: true), for: .selected)
+            b.accessibilityLabel = shape.name
+            b.tag = shape.rawValue
+            b.addAction(UIAction { [weak self] _ in self?.chooseShape(shape) }, for: .touchUpInside)
+            shapeButtons.append(b)
+        }
         let undo = Self.iconButton("arrow.uturn.backward", label: "Undo")
         undo.addAction(UIAction { [weak self] _ in self?.pad.undo() }, for: .touchUpInside)
         let clear = Self.iconButton("trash", label: "Clear")
         clear.addAction(UIAction { [weak self] _ in self?.pad.clear() }, for: .touchUpInside)
         let close = Self.iconButton("xmark", label: "Close")
         close.addAction(UIAction { [weak self] _ in self?.dismiss(animated: true) }, for: .touchUpInside)
-        let spacer = UIView()
-        let tools = UIStackView(arrangedSubviews: penButtons + [Self.gap(14)] + tipButtons + [spacer, undo, clear])
+        let tools = UIStackView(arrangedSubviews: penButtons + [Self.gap(14)] + tipButtons + [UIView()])
         tools.axis = .horizontal
         tools.spacing = 4
         tools.alignment = .center
+        let shapes = UIStackView(arrangedSubviews: shapeButtons + [UIView(), undo, clear])
+        shapes.axis = .horizontal
+        shapes.spacing = 4
+        shapes.alignment = .center
         let header = UIStackView(arrangedSubviews: [titleLabel, UIView(), close])
         header.axis = .horizontal
         header.alignment = .center
@@ -265,7 +278,7 @@ final class StampboxViewController: UIViewController {
         buttons.spacing = 12
         buttons.distribution = .fillEqually
 
-        let right = UIStackView(arrangedSubviews: [header, tools, pad, buttons])
+        let right = UIStackView(arrangedSubviews: [header, tools, shapes, pad, buttons])
         right.axis = .vertical
         right.spacing = 12
         right.alignment = .fill
@@ -296,7 +309,7 @@ final class StampboxViewController: UIViewController {
             pad.heightAnchor.constraint(equalToConstant: StampPad.side),
             buttons.heightAnchor.constraint(equalToConstant: 44),
         ])
-        for b in penButtons + tipButtons {
+        for b in penButtons + tipButtons + shapeButtons {
             b.widthAnchor.constraint(equalToConstant: 36).isActive = true
             b.heightAnchor.constraint(equalToConstant: 36).isActive = true
         }
@@ -304,6 +317,7 @@ final class StampboxViewController: UIViewController {
         let tip = UserDefaults.standard.object(forKey: Self.tipKey) as? Int ?? 1
         chooseTip(min(max(tip, 0), Self.tips.count - 1))
         choosePen(white: false)
+        chooseShape(.free)
         startNew()
         rebuildList()
         NotificationCenter.default.addObserver(self, selector: #selector(storeChanged),
@@ -407,6 +421,11 @@ final class StampboxViewController: UIViewController {
         for (j, b) in tipButtons.enumerated() { b.isSelected = j == i }
     }
 
+    private func chooseShape(_ shape: StampPad.Shape) {
+        pad.shape = shape
+        for b in shapeButtons { b.isSelected = b.tag == shape.rawValue }
+    }
+
     private static func gap(_ w: CGFloat) -> UIView {
         let v = UIView()
         v.widthAnchor.constraint(equalToConstant: w).isActive = true
@@ -440,6 +459,25 @@ final class StampboxViewController: UIViewController {
         }.withRenderingMode(.alwaysOriginal)
     }
 
+    /// A shape: its symbol, ringed when chosen.
+    private static func shapeImage(_ shape: StampPad.Shape, on: Bool) -> UIImage {
+        UIGraphicsImageRenderer(size: CGSize(width: 30, height: 30)).image { _ in
+            let config = UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)
+            if let symbol = UIImage(systemName: shape.symbol, withConfiguration: config)?
+                .withTintColor(UIColor(white: 0.9, alpha: 1), renderingMode: .alwaysOriginal) {
+                let size = symbol.size
+                symbol.draw(in: CGRect(x: 15 - size.width / 2, y: 15 - size.height / 2,
+                                       width: size.width, height: size.height))
+            }
+            if on {
+                let ring = UIBezierPath(roundedRect: CGRect(x: 1.5, y: 1.5, width: 27, height: 27), cornerRadius: 7)
+                UIColor.tintColor.setStroke()
+                ring.lineWidth = 2
+                ring.stroke()
+            }
+        }.withRenderingMode(.alwaysOriginal)
+    }
+
     /// A tip: a dot as wide as it draws (the widest drawn smaller), ringed
     /// when chosen.
     private static func tipImage(_ tip: CGFloat, on: Bool) -> UIImage {
@@ -458,11 +496,42 @@ final class StampboxViewController: UIViewController {
 }
 
 /// The Stampbox's drawing square: a white face, a black pen for the
-/// rubber and a white one to cut it away. Drawn at two pixels a point.
+/// rubber and a white one to cut it away, drawn freehand or as a line,
+/// square, circle or triangle (dragged out, at the tip's width). Drawn at
+/// two pixels a point.
 final class StampPad: UIView {
     static let side: CGFloat = 400
     var white = false
     var tip: CGFloat = 6
+    var shape = Shape.free
+
+    enum Shape: Int, CaseIterable {
+        case free, line, square, circle, triangle
+
+        var name: String {
+            switch self {
+            case .free: return "Freehand"
+            case .line: return "Line"
+            case .square: return "Square"
+            case .circle: return "Circle"
+            case .triangle: return "Triangle"
+            }
+        }
+
+        var symbol: String {
+            switch self {
+            case .free: return "scribble"
+            case .line: return "line.diagonal"
+            case .square: return "square"
+            case .circle: return "circle"
+            case .triangle: return "triangle"
+            }
+        }
+    }
+
+    /// A shape being dragged out: where it started, and the face before it.
+    private var shapeStart: CGPoint?
+    private var shapeBase: CGImage?
 
     private let context: CGContext
     private var undoStack: [CGImage] = []
@@ -511,6 +580,18 @@ final class StampPad: UIView {
         undoStack.removeAll()
         context.setFillColor(gray: 1, alpha: 1)
         context.fill(CGRect(x: 0, y: 0, width: Self.side, height: Self.side))
+        paint(image)
+        show()
+    }
+
+    func undo() {
+        guard let image = undoStack.popLast() else { return }
+        paint(image)
+        show()
+    }
+
+    /// The whole face from an image of it.
+    private func paint(_ image: CGImage) {
         // CGContext.draw puts an image's top at the rect's top only in an
         // unflipped space: unflip for it.
         context.saveGState()
@@ -518,17 +599,6 @@ final class StampPad: UIView {
         context.scaleBy(x: 1, y: -1)
         context.draw(image, in: CGRect(x: 0, y: 0, width: Self.side, height: Self.side))
         context.restoreGState()
-        show()
-    }
-
-    func undo() {
-        guard let image = undoStack.popLast() else { return }
-        context.saveGState()
-        context.translateBy(x: 0, y: Self.side)
-        context.scaleBy(x: 1, y: -1)
-        context.draw(image, in: CGRect(x: 0, y: 0, width: Self.side, height: Self.side))
-        context.restoreGState()
-        show()
     }
 
     private func pushUndo() {
@@ -547,6 +617,11 @@ final class StampPad: UIView {
         touch = t
         pushUndo()
         let p = t.location(in: self)
+        if shape != .free {
+            shapeStart = p
+            shapeBase = undoStack.last
+            return
+        }
         last = [p]
         context.setFillColor(gray: white ? 1 : 0, alpha: 1)
         context.fillEllipse(in: CGRect(x: p.x - tip / 2, y: p.y - tip / 2, width: tip, height: tip))
@@ -555,12 +630,29 @@ final class StampPad: UIView {
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let t = touch, touches.contains(t) else { return }
+        if let a = shapeStart {
+            drawShape(from: a, to: t.location(in: self))
+            show()
+            return
+        }
         for c in event?.coalescedTouches(for: t) ?? [t] { add(c.location(in: self)) }
         show()
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let t = touch, touches.contains(t) else { return }
+        if let a = shapeStart {
+            let p = t.location(in: self)
+            if hypot(p.x - a.x, p.y - a.y) >= 2 {
+                drawShape(from: a, to: p)
+            } else {
+                // A tap draws no shape: nothing to undo either.
+                if let base = shapeBase { paint(base) }
+                _ = undoStack.popLast()
+            }
+            endShape()
+            return
+        }
         add(t.location(in: self))
         if let a = last.last { segment(from: last.count >= 2 ? mid(last[last.count - 2], a) : a, control: a, to: a) }
         touch = nil
@@ -569,7 +661,78 @@ final class StampPad: UIView {
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let t = touch, touches.contains(t) else { return }
+        if shapeStart != nil {
+            if let base = shapeBase { paint(base) }
+            _ = undoStack.popLast()
+            endShape()
+            return
+        }
         touchesEnded(touches, with: event)
+    }
+
+    private func endShape() {
+        shapeStart = nil
+        shapeBase = nil
+        touch = nil
+        show()
+    }
+
+    /// The face as it was when the drag began, and the shape on it.
+    private func drawShape(from a: CGPoint, to b: CGPoint) {
+        if let base = shapeBase { paint(base) }
+        context.setStrokeColor(gray: white ? 1 : 0, alpha: 1)
+        context.setLineWidth(tip)
+        context.addPath(Self.path(shape, from: a, to: b))
+        context.strokePath()
+    }
+
+    /// A shape dragged from a to b, in points. A line holds at each 15°;
+    /// the others fill the box dragged out, which turns square (a triangle
+    /// equilateral) when it is nearly so.
+    static func path(_ shape: Shape, from a: CGPoint, to b: CGPoint) -> CGPath {
+        let path = CGMutablePath()
+        var dx = b.x - a.x, dy = b.y - a.y
+        switch shape {
+        case .free:
+            break
+        case .line:
+            let length = hypot(dx, dy)
+            let angle = atan2(dy, dx)
+            let step = CGFloat.pi / 12
+            let held = (angle / step).rounded() * step
+            if abs(angle - held) < 3 * .pi / 180 {
+                dx = cos(held) * length
+                dy = sin(held) * length
+            }
+            path.move(to: a)
+            path.addLine(to: CGPoint(x: a.x + dx, y: a.y + dy))
+        case .square, .circle, .triangle:
+            // Height over width when even: 1, or an equilateral triangle's.
+            let even: CGFloat = shape == .triangle ? sqrt(3) / 2 : 1
+            let w = abs(dx), h = abs(dy)
+            if w > 0, h > 0, abs(h / (w * even) - 1) < 0.12 {
+                let side = (w + h / even) / 2
+                dx = (dx < 0 ? -1 : 1) * side
+                dy = (dy < 0 ? -1 : 1) * side * even
+            }
+            let box = CGRect(x: min(a.x, a.x + dx), y: min(a.y, a.y + dy), width: abs(dx), height: abs(dy))
+            switch shape {
+            case .square:
+                path.addRect(box)
+            case .circle:
+                path.addEllipse(in: box)
+            default:
+                // The point toward where the drag began (up, dragged down).
+                let apexY = dy >= 0 ? box.minY : box.maxY
+                let baseY = dy >= 0 ? box.maxY : box.minY
+                path.move(to: CGPoint(x: box.midX, y: apexY))
+                path.addLine(to: CGPoint(x: box.maxX, y: baseY))
+                path.addLine(to: CGPoint(x: box.minX, y: baseY))
+                path.closeSubpath()
+            }
+        }
+        return path
     }
 
     private func add(_ p: CGPoint) {
@@ -599,7 +762,7 @@ final class StampPad: UIView {
 
 /// The stamp while its tool is selected: its face in the guides' blue,
 /// in a square frame with a knob above it. One finger (or the Pencil)
-/// drags it; two fingers on it move and turn it; the knob turns it; a tap
+/// drags it; two fingers (the first on it) move and turn it; the knob turns it; a tap
 /// on it prints it. A Pencil tap away from it brings it there. It never
 /// scales: it shows the size it prints at.
 final class StampOverlay: UIView, UIGestureRecognizerDelegate {
@@ -628,6 +791,9 @@ final class StampOverlay: UIView, UIGestureRecognizerDelegate {
     private var steadier = PoseSteadier()
     /// The tap's touch was the Pencil's.
     private var tapByPencil = false
+    /// Touches the stamp has claimed and that are still down: while a
+    /// finger is on it, a second finger anywhere joins it (to turn it).
+    private var held: [UITouch] = []
     private static let knobGap: CGFloat = 30
 
     override init(frame: CGRect) {
@@ -784,13 +950,18 @@ final class StampOverlay: UIView, UIGestureRecognizerDelegate {
         return hypot(q.x - side / 2, q.y + Self.knobGap) <= 26
     }
 
-    /// The stamp's own touches: on it, on its knob, or the Pencil
-    /// anywhere. The canvas's gestures leave these alone.
+    /// The stamp's own touches: on it, on its knob, the Pencil anywhere,
+    /// or a finger anywhere while another finger holds the stamp. The
+    /// canvas's gestures leave these alone.
     func claims(_ touch: UITouch) -> Bool {
         guard isActive else { return false }
-        if touch.type == .pencil { return true }
+        held.removeAll { $0.phase == .ended || $0.phase == .cancelled }
+        if held.contains(where: { $0 === touch }) { return true }
         let p = touch.location(in: self)
-        return isOnStamp(p, slop: 40) || isOnKnob(p)
+        let mine = touch.type == .pencil || isOnStamp(p, slop: 40) || isOnKnob(p)
+            || (touch.type == .direct && held.contains { $0.type == .direct })
+        if mine { held.append(touch) }
+        return mine
     }
 
     func gestureRecognizer(_ g: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
@@ -799,9 +970,12 @@ final class StampOverlay: UIView, UIGestureRecognizerDelegate {
         return true
     }
 
+    /// The two-finger move and turn go together, and either can take over
+    /// from a one-finger drag when a second finger comes down.
     func gestureRecognizer(_ g: UIGestureRecognizer,
                            shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
-        (g === twoMove && other === twist) || (g === twist && other === twoMove)
+        let mine: [UIGestureRecognizer] = [drag, twoMove, twist]
+        return mine.contains { $0 === g } && mine.contains { $0 === other }
     }
 
     @objc private func tapped(_ g: UITapGestureRecognizer) {
@@ -824,6 +998,8 @@ final class StampOverlay: UIView, UIGestureRecognizerDelegate {
     }
 
     @objc private func dragged(_ g: UIPanGestureRecognizer) {
+        // Two fingers have it.
+        if twoStart != nil { return }
         let p = g.location(in: self)
         switch g.state {
         case .began:
@@ -891,6 +1067,12 @@ final class StampOverlay: UIView, UIGestureRecognizerDelegate {
         guard source.numberOfTouches >= 2, !active(twist) || twist.numberOfTouches >= 2 else {
             twoDipped = true
             return
+        }
+        if drag.state == .began || drag.state == .changed {
+            // A second finger: the one-finger drag gives way.
+            drag.isEnabled = false
+            drag.isEnabled = true
+            endDrag()
         }
         let centroid = source.location(in: self)
         if twoStart == nil || twoDipped, let c = stampCenter {
