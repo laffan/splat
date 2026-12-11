@@ -101,6 +101,7 @@
 #define TEX_PIECE_IMAGE 27  // k_pieceFromImage: the image, sRGB, premultiplied alpha
 #define TEX_PIECE_TEAR  28  // k_placePiece, k_tear: r = how much of the piece is left after tearing (1: all)
 #define TEX_PIECE_OIL   29  // wet paint, still workable: rgb = colour x volume, a = volume
+#define TEX_STAMP       30  // k_stamp: r = the stamp's face (1 where it is raised, antialiased)
 // k_composite in a layered scrap (SPLAT_COMPOSITE_LAYERS): the other layers,
 // flattened, sRGB with premultiplied alpha. They share their slots with
 // two piece textures, which k_composite never binds.
@@ -116,6 +117,7 @@
 #define BUF_COUNT       6   // k_liftPiece: atomic count of lifted pixels that hold marks
 #define BUF_TEAR        7   // SplatTearUniforms
 #define BUF_PIECE_WARP  8   // SplatPieceWarp
+#define BUF_STAMP       9   // SplatStampUniforms
 
 // Per-tile feedback from the ink passes.
 #define SPLAT_TILE_WET      1   // surface water remains
@@ -368,6 +370,23 @@ typedef struct {
     float scale;      // size of the edge's wander and fibres (1: as usual)
     simd_int4 rect;
 } SplatTearUniforms;          // 64 bytes
+
+// ---------------------------------------------------------------------------
+// A rubber stamp pressed on the page (k_stamp, see splat::stampInk).
+// Canvas pixel p (continuous) -> stamp pixel
+// (dot(axisX, p - center), dot(axisY, p - center)) + size / 2.
+// ---------------------------------------------------------------------------
+typedef struct {
+    simd_float2 center;      // canvas pixels where the stamp's middle lands
+    simd_float2 axisX;
+    simd_float2 axisY;
+    simd_float2 size;        // stamp pixels
+    simd_float4 color;       // the ink, linear rgb (a unused)
+    float pressure;          // how hard it was pressed, 0...1
+    float grain;             // canvas pixels per reference pixel of paper (the ink's own grain)
+    float seed;              // 0...1, this print: how the pad inked it and how it rocked
+    float faceSeed;          // 0...1, the stamp itself: its rubber's ragged cut and worn pits
+} SplatStampUniforms;        // 64 bytes
 
 // ---------------------------------------------------------------------------
 // Default tuning. Used by Swift and by the harness; never by Metal code.

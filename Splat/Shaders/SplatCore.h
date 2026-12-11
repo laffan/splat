@@ -2866,6 +2866,106 @@ SPL_INLINE float roundedBoxDistance(float2 p, float4 box, float r)
     return length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f) - r;
 }
 
+// ---------------------------------------------------------------------------
+// Rubber stamps
+// ---------------------------------------------------------------------------
+//
+// A print is never the clean shape that was cut. What makes one look real:
+//   * the cut edge wanders a little off the drawn line, and the ink
+//     squeezed under the face roughens it a little more on each print;
+//   * the pad inks the rubber unevenly (soft blotches), and the ink pushed
+//     to the face's edges prints a darker rim inside each edge, leaving
+//     large solid areas paler in the middle;
+//   * the hand presses harder on one side, and neither the rubber nor its
+//     mount is quite flat;
+//   * the face only reaches as far down into the paper's tooth as it is
+//     pressed: hollows deeper than that stay white, which is the grit;
+//   * worn rubber has small pits and nicks that miss in every print, and
+//     each print has its own few specks where dust or air kept the ink off;
+//   * the ink itself lays down with a fine grain.
+// The rubber's own marks (its cut, its pits) follow faceSeed, so the same
+// stamp shows them in every print; the rest follows the print's seed.
+
+// Stamp pixels in from an edge over which the ink pools (the rim).
+SPL_CONSTANT float STAMP_RIM = 5.0f;
+
+SPL_INLINE uint stampSeed(float s) { return uint(s * 16777216.0f); }
+
+// Where on the drawn face stamp pixel q prints from: its cut and this
+// print's squeeze move the edge a pixel or so either way.
+SPL_INLINE float2 stampFacePoint(float2 q, SplatStampUniforms S)
+{
+    uint face = stampSeed(S.faceSeed);
+    uint print = stampSeed(S.seed);
+    float2 cut = f2(gnoise(q / 3.2f, face + 11U), gnoise(q / 3.2f, face + 12U)) * 1.5f
+               + f2(gnoise(q / 9.0f, face + 15U), gnoise(q / 9.0f, face + 16U)) * 1.2f;
+    float2 squeeze = f2(gnoise(q / 1.4f, print + 13U), gnoise(q / 1.4f, print + 14U)) * 0.6f;
+    return q + cut + squeeze;
+}
+
+// How much ink the stamp lays at canvas pixel cp (stamp pixel q): 1 is a
+// full coat of the ink's own colour. `m` is the face at
+// stampFacePoint(q) (bilinear), `ring` the face's mean over a circle
+// STAMP_RIM stamp pixels round that point (1 deep inside a solid area),
+// `paper` the paper there (TEX_PAPER: relief height, absorbency) and
+// `tooth` how deep its tooth is (SplatSurfaceParams.tooth).
+SPL_INLINE float stampInk(float2 q, float2 cp, float m, float ring, float4 paper, float tooth,
+                          SplatStampUniforms S)
+{
+    // The rubber's edge is hard: the drawn line's antialiasing sharpened.
+    float body = smoothstep(0.25f, 0.75f, m);
+    if (body <= 0.0f) return 0.0f;
+    uint face = stampSeed(S.faceSeed);
+    uint print = stampSeed(S.seed);
+    float2 uv = q / max(S.size, f2(1.0f, 1.0f));
+    float side = max(S.size.x, S.size.y);
+
+    // How hard it bears here: the press, rocked toward one side, over a
+    // couple of soft humps, and the rubber's own slight unevenness.
+    float a = h01(hashU(print + 21U)) * 6.2831853f;
+    float tilt = dot(uv - f2(0.5f, 0.5f), f2(cos(a), sin(a))) * (0.15f + 0.35f * h01(hashU(print + 22U)));
+    float humps = gnoise(uv * 2.2f + f2(3.1f, 7.7f), print + 23U);
+    float press = saturate(S.pressure + tilt + 0.14f * humps + 0.06f * gnoise(q / (0.08f * side + 4.0f), face + 24U));
+
+    // Contact: the face meets the paper's high points first and, pressed
+    // harder, reaches further down into its tooth. Hollows deeper than it
+    // reaches stay white: the grit, strongest on a rough sheet.
+    float depth = (1.0f - paper.x) * (0.15f + 0.70f * tooth);
+    float reach = 0.10f + 0.62f * press;
+    float contact = 1.0f - smoothstep(reach - 0.08f, reach + 0.10f, depth);
+
+    // Ink on the rubber: the pad leaves it blotchy and a little streaky,
+    // and a hard press squeezes more of it out. Where the rubber holds
+    // little, the ink only catches on the high points of its own fine
+    // texture, so thin patches print as a speckle, not a paler tone.
+    float load = 0.95f + 0.38f * fbm(q / 16.0f, 3, print + 31U) + 0.14f * gnoise(f2(q.x / 26.0f, q.y / 3.0f), print + 33U);
+    load *= 0.55f + 0.55f * press;
+    float micro = 0.65f * gnoise(q / 1.2f, print + 34U) + 0.35f * gnoise(q / 2.6f, face + 35U);
+    float cover = smoothstep(0.42f, 0.70f, load + 0.30f * micro);
+
+    // Heavier in a rim just inside each edge (squeezed out from the
+    // middle of solid areas).
+    float rim = saturate((1.0f - ring) * 1.8f);
+    float coat = 0.80f + 0.30f * rim;
+
+    // Worn rubber: small pits, gathered where the face is most worn,
+    // that miss in every print.
+    float2 cell = worley(q / 6.0f, face + 41U);
+    float worn = smoothstep(0.05f, 0.35f, gnoise(q / 30.0f, face + 42U) + 0.1f);
+    float pits = 1.0f - (1.0f - smoothstep(0.10f, 0.20f, cell.x)) * worn;
+    // This print's specks: dust and air that kept the ink off.
+    float speck = 1.0f - smoothstep(0.40f, 0.50f, gnoise(q / 1.7f, print + 61U))
+                       * smoothstep(0.15f, 0.35f, gnoise(q / 25.0f, print + 62U));
+
+    // The ink's own grain on the paper, a few tenths of a millimetre.
+    float2 g = cp / max(S.grain, 0.25f);
+    float grain = 0.92f + 0.10f * gnoise(g / 1.3f, print + 71U) + 0.05f * gnoise(g / 0.6f, print + 72U);
+
+    // Thirstier paper takes a little more of the ink.
+    float thirst = 0.92f + 0.08f * saturate(paper.y);
+    return clamp(body * contact * cover * coat * pits * speck * grain * thirst, 0.0f, 1.3f);
+}
+
 } // namespace splat
 
 #endif // SPLAT_CORE_H

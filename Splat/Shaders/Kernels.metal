@@ -1568,3 +1568,44 @@ fragment float4 f_display(DisplayVertexOut in                     [[stage_in]],
     }
     return c;
 }
+
+// ---------------------------------------------------------------------------
+// A rubber stamp pressed on the page (see splat::stampInk): its ink joins
+// the dried ink (stain) on the tiles under it, as a coat of transparent
+// ink does. The face is the stamp's picture (TEX_STAMP, r = raised).
+// ---------------------------------------------------------------------------
+kernel void k_stamp(constant SplatUniforms& U                   [[buffer(BUF_UNIFORMS)]],
+                    constant SplatStampUniforms& S              [[buffer(BUF_STAMP)]],
+                    device const uint* tiles                    [[buffer(BUF_TILES)]],
+                    texture2d<float, access::sample> face       [[texture(TEX_STAMP)]],
+                    texture2d<float, access::read> paper        [[texture(TEX_PAPER)]],
+                    texture2d<float, access::read_write> stain  [[texture(TEX_STAIN)]],
+                    uint2 tg [[threadgroup_position_in_grid]],
+                    uint2 tid [[thread_position_in_threadgroup]])
+{
+    int2 p = tilePixel(tiles[tg.x], tid);
+    if (!insideCanvas(p, U)) return;
+    float2 cp = splat::toF2(p) + 0.5f;
+    float2 d = cp - S.center;
+    float2 q = splat::f2(dot(S.axisX, d), dot(S.axisY, d)) + S.size * 0.5f;
+    // The cut's wander reaches a few pixels past the drawn shape.
+    if (q.x < -4.0f || q.y < -4.0f || q.x > S.size.x + 4.0f || q.y > S.size.y + 4.0f) return;
+    constexpr sampler bilinear(filter::linear, address::clamp_to_zero);
+    float2 inv = 1.0f / S.size;
+    float2 fq = splat::stampFacePoint(q, S);
+    float m = face.sample(bilinear, fq * inv).x;
+    if (m <= 0.002f) return;
+    float ring = 0.0f;
+    for (int k = 0; k < 8; ++k) {
+        float a = float(k) * 0.78539816f;
+        ring += face.sample(bilinear, (fq + splat::STAMP_RIM * splat::f2(cos(a), sin(a))) * inv).x;
+    }
+    ring *= 0.125f;
+    uint2 c = splat::toU2(p);
+    float amount = splat::stampInk(q, cp, m, ring, paper.read(c), U.surface.tooth, S);
+    if (amount <= 0.0f) return;
+    float4 st = stain.read(c);
+    float3 density = splat::inkDensity(S.color.xyz);
+    float body = splat::inkScatter(S.color.xyz) * amount;
+    stain.write(splat::halfDither(splat::f4(st.xyz + density * amount, st.w + body), ditherSeed(p, U) + 7U), c);
+}

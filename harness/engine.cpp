@@ -1175,3 +1175,43 @@ void Engine::compositeClear(std::vector<uint8_t>& rgba) const
         px[3] = uint8_t(a);
     }
 }
+
+// k_stamp. The face is sampled as Metal's clamp_to_zero sampler does.
+void Engine::stamp(const Tex4& face, const SplatStampUniforms& S)
+{
+    auto faceAt = [&](float2 q) {
+        float2 t = q - 0.5f;
+        float2 f0 = floor(t);
+        float2 f = t - f0;
+        int x0 = int(f0.x), y0 = int(f0.y);
+        auto at = [&](int x, int y) {
+            return (x < 0 || y < 0 || x >= face.w || y >= face.h) ? 0.0f : face.read(x, y).x;
+        };
+        float a = at(x0, y0) + (at(x0 + 1, y0) - at(x0, y0)) * f.x;
+        float b = at(x0, y0 + 1) + (at(x0 + 1, y0 + 1) - at(x0, y0 + 1)) * f.x;
+        return a + (b - a) * f.y;
+    };
+    #pragma omp parallel for schedule(dynamic, 8)
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x) {
+            float2 cp = f2(float(x), float(y)) + 0.5f;
+            float2 d = cp - S.center;
+            float2 q = f2(splat::dot(S.axisX, d), splat::dot(S.axisY, d)) + S.size * 0.5f;
+            if (q.x < -4.0f || q.y < -4.0f || q.x > S.size.x + 4.0f || q.y > S.size.y + 4.0f) continue;
+            float2 fq = splat::stampFacePoint(q, S);
+            float m = faceAt(fq);
+            if (m <= 0.002f) continue;
+            float ring = 0.0f;
+            for (int k = 0; k < 8; ++k) {
+                float a = float(k) * 0.78539816f;
+                ring += faceAt(fq + splat::STAMP_RIM * f2(std::cos(a), std::sin(a)));
+            }
+            ring *= 0.125f;
+            float amount = splat::stampInk(q, cp, m, ring, paper.read(x, y), U.surface.tooth, S);
+            if (amount <= 0.0f) continue;
+            float4 st = stain.read(x, y);
+            float3 density = splat::inkDensity(S.color.xyz);
+            float body = splat::inkScatter(S.color.xyz) * amount;
+            stain.write(store16(f4(st.xyz + density * amount, st.w + body), x, y, 7), x, y);
+        }
+}
