@@ -1475,6 +1475,16 @@ final class SidebarScrollView: UIScrollView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
+    /// The content's least height, kept at the scroll view's own height
+    /// as a figure, never as a constraint to its frame (see
+    /// buildToolPalette).
+    var leastContentHeight: NSLayoutConstraint?
+
+    override func layoutSubviews() {
+        if let c = leastContentHeight, c.constant != bounds.height { c.constant = bounds.height }
+        super.layoutSubviews()
+    }
+
     override func touchesShouldCancel(in view: UIView) -> Bool {
         var v: UIView? = view
         while let x = v, x !== self {

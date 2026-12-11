@@ -1359,6 +1359,12 @@ final class CanvasViewController: UIViewController {
         let content = sidebarScroll.contentLayoutGuide, frame = sidebarScroll.frameLayoutGuide
         let fitted = content.heightAnchor.constraint(equalTo: sidebar.heightAnchor, constant: 30 + 12)
         fitted.priority = .defaultLow
+        // Not tied to the frame: with the content's height tied to the
+        // frame's, a short sidebar's pull toward its own height reached
+        // the frame and through it the top bar, whose height is held only
+        // weakly, and stretched the bar down the screen.
+        let least = content.heightAnchor.constraint(greaterThanOrEqualToConstant: 0)
+        sidebarScroll.leastContentHeight = least
         let g = view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
             sidebarScroll.topAnchor.constraint(equalTo: panel.bottomAnchor),
@@ -1367,9 +1373,10 @@ final class CanvasViewController: UIViewController {
             // Room for a tool picked up to grow a little.
             sidebarScroll.widthAnchor.constraint(equalToConstant: Self.sidebarWidth + 12),
             content.widthAnchor.constraint(equalTo: frame.widthAnchor),
-            // At least the screen's height, so a short sidebar sits in its
-            // middle; taller when the sidebar is, so it scrolls.
-            content.heightAnchor.constraint(greaterThanOrEqualTo: frame.heightAnchor),
+            // At least the scroll view's height (a figure the scroll view
+            // keeps up to date), so a short sidebar sits in its middle;
+            // taller when the sidebar is, so it scrolls.
+            least,
             fitted,
             sidebar.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             sidebar.centerYAnchor.constraint(equalTo: content.centerYAnchor, constant: 9),
