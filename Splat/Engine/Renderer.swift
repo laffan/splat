@@ -472,6 +472,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         case lift(Piece, completion: ((Bool) -> Void)?)
         case pieceImage(Piece, image: MTLTexture)
         case place(Piece, at: PiecePose, torn: Bool)
+        /// Cropped cut marks' part outside the crop, put back where they
+        /// were lifted from (as they were).
+        case placeOutside(Piece)
         case pieceAbort(Piece)
         /// Into the tear texture it names (the piece's when it was queued:
         /// Undo can swap in a new one).
@@ -1401,6 +1404,16 @@ final class Renderer: NSObject, MTKViewDelegate {
             g.pins = g.pins.map { PieceGrid.Pin(column: $0.column, row: $0.row, offset: kept($0.offset)) }
             s.grid = g.count > 1 && g.count <= PieceGrid.maxCopies ? g : (g.count > 1 ? p.style.grid : nil)
         }
+        if var k = s.crop {
+            // At least a few pixels each way; all of it is no crop.
+            let m = SIMD2<Float>(8, 8) / pointwiseMax(p.size, SIMD2<Float>(repeating: 8))
+            if !(k.x.isFinite && k.y.isFinite && k.z.isFinite && k.w.isFinite) { k = SIMD4<Float>(0, 0, 1, 1) }
+            k.x = min(max(k.x, 0), 1 - m.x)
+            k.y = min(max(k.y, 0), 1 - m.y)
+            k.z = min(max(k.z, k.x + m.x), 1)
+            k.w = min(max(k.w, k.y + m.y), 1)
+            s.crop = k.x <= 1e-4 && k.y <= 1e-4 && k.z >= 1 - 1e-4 && k.w >= 1 - 1e-4 ? nil : k
+        }
         p.style = s
         needsPresent = true
     }
@@ -1478,8 +1491,12 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// left (as it was before turning).
     func pieceCorners(scale: CGFloat) -> [CGPoint]? {
         guard let p = piece, p.ready else { return nil }
-        return Renderer.corners(of: p).map { viewPoint(fromCanvasPoint: $0, scale: scale) }
+        return Renderer.corners(of: p, cropped: true).map { viewPoint(fromCanvasPoint: $0, scale: scale) }
     }
+
+    /// The floating piece's crop (fractions of its width and height: left,
+    /// top, right, bottom), all of it when it is not cropped.
+    var pieceCrop: SIMD4<Float> { piece?.style.crop ?? SIMD4<Float>(0, 0, 1, 1) }
 
     /// One of the floating piece's copies on screen (the piece is copy 0, 0).
     struct PieceCopyOnScreen {
@@ -1554,6 +1571,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                                                       rotation: p.pose.rotation, style: p.style),
                                  tears: p.tears, time: time)
         }
+        if !p.isImage, !p.copied, p.style.crop != nil { edits.append(.placeOutside(p)) }
         edits.append(.place(p, at: p.pose, torn: true))
         needsPresent = true
         onPieceDone?()
@@ -1582,8 +1600,15 @@ final class Renderer: NSObject, MTKViewDelegate {
                 completion(nil)
                 return
             }
+            var shown = picture
+            if let k = p.style.crop {
+                let w = CGFloat(picture.width), h = CGFloat(picture.height)
+                let r = CGRect(x: CGFloat(k.x) * w, y: CGFloat(k.y) * h,
+                               width: CGFloat(k.z - k.x) * w, height: CGFloat(k.w - k.y) * h).integral
+                shown = picture.cropping(to: r) ?? picture
+            }
             self.removePiece()
-            completion(picture)
+            completion(shown)
         }))
         needsPresent = true
     }
@@ -1597,9 +1622,12 @@ final class Renderer: NSObject, MTKViewDelegate {
         tearing = nil
         let k = document.scale
         document.recordLift(outline: outline.map { $0 / k },
-                            to: Placement(center: p.start.center / k, scale: 1, rotation: 0),
+                            to: Placement(center: p.start.center / k, scale: 1, rotation: 0,
+                                          style: PieceStyle(crop: p.style.crop)),
                             mode: .remove, time: documentTime(CACurrentMediaTime()))
-        // The lift already took the marks off the canvas; nothing is placed.
+        // The lift already took the marks off the canvas; only a crop's
+        // part left out goes back.
+        if p.style.crop != nil { edits.append(.placeOutside(p)) }
         needsPresent = true
         onPieceDone?()
     }
@@ -1777,12 +1805,17 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
 
     /// The piece's corners in canvas pixels, clockwise from its top left,
-    /// where it sits or at `pose`.
-    private static func corners(of p: Piece, at pose: PiecePose? = nil, grid: PieceGrid? = nil) -> [SIMD2<Float>] {
+    /// where it sits or at `pose` (only its crop when `cropped`).
+    private static func corners(of p: Piece, at pose: PiecePose? = nil, grid: PieceGrid? = nil,
+                                cropped: Bool = false) -> [SIMD2<Float>] {
         let pose = pose ?? p.pose
         let c = cos(pose.rotation) * pose.scale, s = sin(pose.rotation) * pose.scale
         let h = p.size * 0.5
         var lo = -h, hi = h
+        if cropped, let k = p.style.crop, (grid?.count ?? 1) <= 1 {
+            lo = -h + SIMD2<Float>(k.x, k.y) * p.size
+            hi = -h + SIMD2<Float>(k.z, k.w) * p.size
+        }
         if let g = grid, g.count > 1 {
             // The box round every copy, on the piece's axes.
             let at = g == p.style.grid ? p.copyPositions().map { $0.at } : g.copyPositions(size: p.size)
@@ -1798,7 +1831,7 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     /// The canvas pixels the piece placed at `pose` can touch.
     private func placedRect(_ p: Piece, at pose: PiecePose, styled: Bool = false) -> PixelRect {
-        let pts = Renderer.corners(of: p, at: pose, grid: styled ? p.style.grid : nil)
+        let pts = Renderer.corners(of: p, at: pose, grid: styled ? p.style.grid : nil, cropped: styled)
         let lo = pts.reduce(SIMD2<Float>(repeating: .infinity)) { pointwiseMin($0, $1) }
         let hi = pts.reduce(SIMD2<Float>(repeating: -.infinity)) { pointwiseMax($0, $1) }
         guard lo.x.isFinite, hi.x.isFinite, lo.y.isFinite, hi.y.isFinite else {
@@ -1809,7 +1842,9 @@ final class Renderer: NSObject, MTKViewDelegate {
                          y1: min(Int(hi.y.rounded(.up)) + 2, canvasHeight))
     }
 
-    private func pieceUniforms(_ p: Piece, at pose: PiecePose? = nil, styled: Bool = false) -> SplatPieceUniforms {
+    /// `outside`: only what its crop leaves out (see Edit.placeOutside).
+    private func pieceUniforms(_ p: Piece, at pose: PiecePose? = nil, styled: Bool = false,
+                               outside: Bool = false) -> SplatPieceUniforms {
         let pose = pose ?? p.pose
         var P = SplatPieceUniforms()
         let scale = max(pose.scale, 1e-4)
@@ -1821,6 +1856,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         P.origin = SIMD2<Int32>(Int32(p.origin.x), Int32(p.origin.y))
         P.taps = Int32(min(4, max(1, Int((1 / scale - 0.01).rounded(.up)))))
         P.image = p.isImage ? 1 : 0
+        if styled || outside, let k = p.style.crop {
+            P.crop = SIMD4<Float>(k.x * p.size.x, k.y * p.size.y, k.z * p.size.x, k.w * p.size.y)
+            P.cropOutside = outside ? 1 : 0
+        }
         if styled {
             P.hue = p.style.hue
             P.tint = p.style.tint
@@ -2582,12 +2621,14 @@ final class Renderer: NSObject, MTKViewDelegate {
                     enqueue(.lift(p, completion: nil))
                     switch mode {
                     case .move:
+                        if to.style.crop != nil { enqueue(.placeOutside(p)) }
                         enqueue(.place(p, at: pose, torn: true))
                     case .copy:
+                        p.copied = true
                         enqueue(.place(p, at: p.start, torn: false))
                         enqueue(.place(p, at: pose, torn: true))
                     case .remove:
-                        break
+                        if to.style.crop != nil { enqueue(.placeOutside(p)) }
                     }
                 }
                 r.next += 1
@@ -2821,6 +2862,8 @@ final class Renderer: NSObject, MTKViewDelegate {
             case .place(let p, let pose, let torn):
                 metrics?.touchdowns.removeAll()
                 encodePlace(cb, compute: &compute, piece: p, at: pose, torn: torn)
+            case .placeOutside(let p):
+                encodePlace(cb, compute: &compute, piece: p, at: p.start, torn: false, outside: true)
             case .pieceAbort(let p):
                 encodePieceAbort(cb, compute: &compute, piece: p, now: now)
             case .dry:
@@ -2962,6 +3005,17 @@ final class Renderer: NSObject, MTKViewDelegate {
                     du.pieceStepY = P.stepY
                     du.pieceWarp = P.warp
                     du.pieceGrid = P.grid
+                    du.pieceCrop = P.crop
+                    // Cropped cut marks: the part left out shows where it
+                    // was lifted from (it goes back there when placed).
+                    let p = f.0
+                    if p.style.crop != nil, !p.copied, !p.isImage, !p.isGuide {
+                        let H = pieceUniforms(p, at: p.start)
+                        du.pieceHome = 1
+                        du.pieceHomeCenter = H.center
+                        du.pieceHomeAxisX = H.axisX
+                        du.pieceHomeAxisY = H.axisY
+                    }
                 }
                 re.setRenderPipelineState(pipe)
                 re.setFragmentBytes(&du, length: MemoryLayout<SplatDisplayUniforms>.stride, index: 0)
@@ -3935,8 +3989,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
 
     private func bindPiece(_ enc: MTLComputeCommandEncoder, _ p: Piece, at pose: PiecePose? = nil,
-                           styled: Bool = false) {
-        var P = pieceUniforms(p, at: pose, styled: styled)
+                           styled: Bool = false, outside: Bool = false) {
+        var P = pieceUniforms(p, at: pose, styled: styled, outside: outside)
         enc.setBytes(&P, length: MemoryLayout<SplatPieceUniforms>.stride, index: Int(BUF_PIECE))
         let warp = pieceWarp(p, styled: styled)
         warp.withUnsafeBytes { b in
@@ -4011,8 +4065,10 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// level its lifting opened (Copy's put-back and the copy both go
     /// there); an image opens one (everything wet dries first, as for a
     /// lift).
+    /// `outside`: only the part its crop leaves out, as it was (see
+    /// Edit.placeOutside).
     private func encodePlace(_ cb: MTLCommandBuffer, compute: inout MTLComputeCommandEncoder?, piece p: Piece,
-                             at pose: PiecePose, torn: Bool) {
+                             at pose: PiecePose, torn: Bool, outside: Bool = false) {
         guard canvasWidth > 0 else { return }
         if p.isImage { openUndoLevel() }
         // Where it is placed (torn), with its colour and repeats; put back
@@ -4024,7 +4080,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         grid.forEachTile(rect) { tiles.append(grid.packed($0)) }
         let enc = compute!
         setUniforms(enc, uniforms())
-        bindPiece(enc, p, at: pose, styled: torn)
+        bindPiece(enc, p, at: pose, styled: torn, outside: outside && !torn)
         enc.setTexture(torn ? p.tear ?? untorn : untorn, index: Int(TEX_PIECE_TEAR))
         bindPieceCanvas(enc)
         upload(tiles, to: enc, index: Int(BUF_TILES))

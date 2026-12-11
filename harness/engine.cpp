@@ -1097,12 +1097,18 @@ void Engine::placePiece(const PieceTex& piece, bool wetPaint)
                             float2 d = cp + off - P.center;
                             float2 q = f2(splat::dot(P.axisX, d), splat::dot(P.axisY, d)) + P.size * 0.5f - shift;
                             float2 uv = q / P.size;
-                            acc.base += sampleZero(piece.base, uv);
+                            // What the crop leaves (as pieceCropLeft in Kernels.metal).
+                            float left = 1.0f;
+                            if (P.crop.z > P.crop.x) {
+                                bool in = q.x >= P.crop.x && q.x < P.crop.z && q.y >= P.crop.y && q.y < P.crop.w;
+                                left = (in != (P.cropOutside > 0.5f)) ? 1.0f : 0.0f;
+                            }
+                            acc.base += sampleZero(piece.base, uv) * left;
                             if (P.image == 0) {
-                                acc.surf += sampleZero(piece.surf, uv);
-                                acc.stain += sampleZero(piece.stain, uv);
-                                acc.lead += sampleZero(piece.lead, uv);
-                                acc.oil += sampleZero(piece.oil, uv);
+                                acc.surf += sampleZero(piece.surf, uv) * left;
+                                acc.stain += sampleZero(piece.stain, uv) * left;
+                                acc.lead += sampleZero(piece.lead, uv) * left;
+                                acc.oil += sampleZero(piece.oil, uv) * left;
                             }
                         }
                     float k = 1.0f / float(n * n);

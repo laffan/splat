@@ -26,6 +26,8 @@ final class ScrubControl: UIControl {
     var snap: ((Float) -> Float)?
     /// How far one VoiceOver swipe moves the value.
     var step: Float = 0.05
+    /// A double tap (with no slide), if it does something.
+    var onDoubleTap: (() -> Void)?
 
     var title: String {
         didSet { nameLabel.text = title; refresh() }
@@ -34,6 +36,7 @@ final class ScrubControl: UIControl {
     private let amountLabel = UILabel()
     private var startValue: Float = 0
     private var startY: CGFloat = 0
+    private var slid = false
 
     init(title: String) {
         self.title = title
@@ -80,12 +83,14 @@ final class ScrubControl: UIControl {
     override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
         startValue = value
         startY = touch.location(in: self).y
+        slid = false
         backgroundColor = UIColor.tintColor.withAlphaComponent(0.22)
         UISelectionFeedbackGenerator().selectionChanged()
         return true
     }
 
     override func continueTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+        if abs(startY - touch.location(in: self).y) > 6 { slid = true }
         var next = startValue + Float((startY - touch.location(in: self).y) / travel)
         if let snap = snap {
             next = snap(min(max(next, 0), 1))
@@ -102,6 +107,14 @@ final class ScrubControl: UIControl {
     // the finger lifts.
     override func endTracking(_ touch: UITouch?, with event: UIEvent?) {
         backgroundColor = .clear
+        if let t = touch, t.tapCount == 2, !slid, let doubleTap = onDoubleTap {
+            // The tap's own wobble doesn't count.
+            if value != startValue {
+                value = startValue
+                sendActions(for: .valueChanged)
+            }
+            doubleTap()
+        }
         sendActions(for: .editingDidEnd)
     }
 
@@ -1439,5 +1452,87 @@ final class RecentBrushesViewController: UIViewController {
             summary.topAnchor.constraint(equalTo: art.bottomAnchor, constant: 6),
         ])
         return button
+    }
+}
+
+/// The left sidebar's scroll: when the sidebar is taller than the screen it
+/// scrolls from a drag anywhere on it (on a button too), except on a
+/// setting being slid up or down. Touches beside its panels go through to
+/// the canvas.
+final class SidebarScrollView: UIScrollView {
+    /// The views that take touches (the panels); elsewhere touches pass.
+    var touchTargets: [UIView] = []
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        delaysContentTouches = false
+        canCancelContentTouches = true
+        showsVerticalScrollIndicator = false
+        showsHorizontalScrollIndicator = false
+        alwaysBounceVertical = false
+        contentInsetAdjustmentBehavior = .never
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override func touchesShouldCancel(in view: UIView) -> Bool {
+        var v: UIView? = view
+        while let x = v, x !== self {
+            if x is ScrubControl { return false }
+            v = x.superview
+        }
+        return true
+    }
+
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        guard super.point(inside: point, with: event) else { return false }
+        return touchTargets.contains { t in
+            t.window != nil && !t.isHidden && t.point(inside: convert(point, to: t), with: event)
+        }
+    }
+}
+
+/// The brushes' six sizes, the same for every brush: small, medium and
+/// large, two of each (S1, S2, M1, M2, L1, L2), from a mark 20 pixels
+/// across to one 150 across (on an unzoomed canvas), each about half as
+/// wide again as the one before. A brush's radius is half its width.
+enum BrushSizes {
+    static let names = ["S1", "S2", "M1", "M2", "L1", "L2"]
+    static let widths: [Float] = [20, 30, 45, 67, 100, 150]
+
+    static func radius(at i: Int) -> Float {
+        widths[min(max(i, 0), widths.count - 1)] / 2
+    }
+
+    /// The size nearest a radius (nearest by ratio, as sizes go).
+    static func index(forRadius r: Float) -> Int {
+        let w = max(r * 2, 0.001)
+        var best = 0
+        for i in widths.indices where abs(log(widths[i] / w)) < abs(log(widths[best] / w)) { best = i }
+        return best
+    }
+
+    static func snapped(_ r: Float) -> Float { radius(at: index(forRadius: r)) }
+
+    static func name(forRadius r: Float) -> String { names[index(forRadius: r)] }
+
+    /// A size setting's value (0...1) for a radius, and back.
+    static func sliderValue(forRadius r: Float) -> Float {
+        Float(index(forRadius: r)) / Float(widths.count - 1)
+    }
+
+    static func radius(forSlider v: Float) -> Float {
+        radius(at: Int((min(max(v, 0), 1) * Float(widths.count - 1)).rounded()))
+    }
+
+    /// Sets a size setting to step through the six sizes (24 points of
+    /// slide each), shown by name.
+    static func configure(_ scrub: ScrubControl) {
+        let steps = Float(widths.count - 1)
+        scrub.snap = { ($0 * steps).rounded() / steps }
+        scrub.step = 1 / steps
+        scrub.travel = CGFloat(steps) * 24
+        scrub.format = { v in BrushSizes.names[Int((min(max(v, 0), 1) * steps).rounded())] }
+        scrub.accessibilityHint = "Slide up for a larger size, down for a smaller one: S1 and S2, M1 and M2, L1 and L2."
     }
 }

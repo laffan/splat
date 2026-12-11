@@ -299,7 +299,18 @@ typedef struct {
     simd_float2 pieceStepY;
     float pieceGridPad0;
     float pieceGridPad1;
-} SplatDisplayUniforms;      // 256 bytes
+    // The floating piece cut down to its pixels pieceCrop.x...z across and
+    // pieceCrop.y...w down (off when z <= x; see SplatPieceUniforms.crop).
+    // Cut marks' part outside it shows where they were lifted from
+    // (pieceHome 1): canvas pixel -> piece pixel there as above, by
+    // pieceHomeCenter and pieceHomeAxisX/Y.
+    simd_float4 pieceCrop;
+    simd_float2 pieceHomeCenter;
+    simd_float2 pieceHomeAxisX;
+    simd_float2 pieceHomeAxisY;
+    float pieceHome;
+    float pieceHomePad;
+} SplatDisplayUniforms;      // 304 bytes
 
 // ---------------------------------------------------------------------------
 // A piece being lifted or placed (k_liftPiece, k_pieceFromImage,
@@ -327,9 +338,14 @@ typedef struct {
     float warp;
     simd_int4 grid;
     simd_float2 stepY;
-    float piecePad0;
+    // Cropped (its side handles): only its pixels crop.x...crop.z across
+    // and crop.y...crop.w down are laid or shown, or, with cropOutside 1,
+    // only the rest (cut marks' part outside a crop, put back where they
+    // were lifted from). Off when crop.z <= crop.x.
+    float cropOutside;
     float piecePad1;
-} SplatPieceUniforms;        // 112 bytes
+    simd_float4 crop;
+} SplatPieceUniforms;        // 128 bytes
 
 // Each copy's offset from its place on the grid (piece pixels), row by
 // row from the grid's first column and row (BUF_PIECE_WARP, and buffer 1

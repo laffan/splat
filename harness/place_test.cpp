@@ -626,6 +626,45 @@ void wetPaintStaysWet(const std::string& dir)
     }
 }
 
+// Cropped by the side handles: only the part inside the crop is placed,
+// and cut marks' part outside it goes back where it was.
+void cropped(const std::string& dir)
+{
+    Engine e;
+    e.init(320, 140, SPLAT_SURFACE_FLAT, 264.0f / 25.4f);
+    drawMarks(e);
+    std::vector<uint8_t> before, after;
+    e.composite(before);
+    save(e, dir, "transform_cropped_before");
+    Engine::PieceTex piece;
+    Tex4 mask = boxMask(140, 130);
+    e.liftPiece(mask, 2, 5, piece);
+    // The left half: piece pixels 0...70 across.
+    piece.P.crop = splat::f4(0.0f, 0.0f, 70.0f, 130.0f);
+    Engine::PieceTex home = piece;
+    home.P.cropOutside = 1.0f;
+    Engine::pieceMapping(home, splat::f2(2 + 70.0f, 5 + 65.0f), 1, 0);
+    e.placePiece(home);
+    Engine::pieceMapping(piece, splat::f2(2 + 70.0f + 170, 5 + 65.0f), 1, 0);
+    e.placePiece(piece);
+    e.composite(after);
+    save(e, dir, "transform_cropped");
+    double paper = darkness(before, e.W, 150, 10, 18, 120);
+    double leftBefore = darkness(before, e.W, 6, 10, 62, 120), rightBefore = darkness(before, e.W, 76, 10, 62, 120);
+    double leftHome = darkness(after, e.W, 6, 10, 62, 120);
+    double rightMoved = darkness(after, e.W, 246, 10, 62, 120);
+    Diff moved = diff(before, e.W, 6, 10, after, e.W, 176, 10, 62, 120);
+    Diff kept = diff(before, e.W, 76, 10, after, e.W, 76, 10, 62, 120);
+    std::printf("cropped: marks left %.1f right %.1f (paper %.1f); after, left at home %.1f, right moved %.1f; "
+                "moved half mean %.3f, kept half mean %.3f\n",
+                leftBefore, rightBefore, paper, leftHome, rightMoved, moved.mean, kept.mean);
+    check(leftBefore > paper + 5 && rightBefore > paper + 5, "(the test's marks reach both halves)");
+    check(std::abs(leftHome - paper) < 1.0, "the cropped part leaves its place bare");
+    check(std::abs(rightMoved - paper) < 1.0, "nothing outside the crop is placed");
+    check(moved.mean < 4.0, "the part inside the crop is placed as it was");
+    check(kept.mean < 4.0, "the part outside the crop goes back where it was");
+}
+
 }  // namespace
 
 int main(int argc, char** argv)
@@ -639,6 +678,7 @@ int main(int argc, char** argv)
     emptyOutline();
     colourAndRepeat(dir);
     wetPaintStaysWet(dir);
+    cropped(dir);
     if (failures) std::printf("%d failed\n", failures);
     return failures ? 1 : 0;
 }

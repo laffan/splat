@@ -1411,7 +1411,6 @@ final class CoverDecoratorViewController: UIViewController, UIPencilInteractionD
     private let colorStrip = HueLightnessStrip()
     private let saturationScrub = ScrubControl(title: "Sat")
 
-    private static let sizeRange: ClosedRange<Float> = 3...400
     /// The cover laid out with this long edge is the face's document's
     /// size (its reference pixels); the canvas is `canvasScale` times that.
     private static let longEdge: CGFloat = 1000
@@ -1500,9 +1499,9 @@ final class CoverDecoratorViewController: UIViewController, UIPencilInteractionD
         view.addSubview(bar)
 
         // The oil brush's settings, down the left.
-        let range = Self.sizeRange
-        sizeScrub.format = { v in String(format: "%.0f px", Self.radius(forSlider: v, range: range) * 2) }
-        sizeScrub.value = Self.slider(forRadius: oil.radius, range: range)
+        BrushSizes.configure(sizeScrub)
+        oil.radius = BrushSizes.snapped(oil.radius)
+        sizeScrub.value = BrushSizes.sliderValue(forRadius: oil.radius)
         paintScrub.value = oil.load
         densityScrub.value = oil.density
         for (scrub, action) in [(sizeScrub, #selector(sizeChanged)), (paintScrub, #selector(paintChanged)),
@@ -1690,7 +1689,7 @@ final class CoverDecoratorViewController: UIViewController, UIPencilInteractionD
     }
 
     @objc private func sizeChanged() {
-        oil.radius = Self.radius(forSlider: sizeScrub.value, range: Self.sizeRange)
+        oil.radius = BrushSizes.radius(forSlider: sizeScrub.value)
         pushTool()
     }
 
@@ -1731,16 +1730,6 @@ final class CoverDecoratorViewController: UIViewController, UIPencilInteractionD
     private func updateSolvent() {
         solventButton.backgroundColor = solvent ? UIColor.tintColor.withAlphaComponent(0.3) : .clear
         solventButton.accessibilityTraits = solvent ? [.button, .selected] : .button
-    }
-
-    private static func slider(forRadius r: Float, range: ClosedRange<Float>) -> Float {
-        let lo = range.lowerBound, hi = range.upperBound
-        return Float(log(Double(max(r, lo) / lo)) / log(Double(hi / lo)))
-    }
-
-    private static func radius(forSlider v: Float, range: ClosedRange<Float>) -> Float {
-        let lo = range.lowerBound, hi = range.upperBound
-        return lo * Float(pow(Double(hi / lo), Double(v)))
     }
 
     /// UIColor -> linear sRGB, clamped to the sRGB gamut.

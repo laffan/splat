@@ -131,14 +131,20 @@ public struct PieceStyle: Equatable {
     public var tint: SIMD4<Float>
     /// Copies laid in a grid with the piece, nil: the piece alone.
     public var grid: PieceGrid?
+    /// Cropped by its side handles: only the part from x to z across and
+    /// y to w down (fractions of its width and height) is placed. Cut
+    /// marks' part outside it stays where it was. Nil: all of it.
+    public var crop: SIMD4<Float>?
 
-    public init(hue: Float = 0, tint: SIMD4<Float> = SIMD4<Float>(1, 1, 1, 0), grid: PieceGrid? = nil) {
+    public init(hue: Float = 0, tint: SIMD4<Float> = SIMD4<Float>(1, 1, 1, 0), grid: PieceGrid? = nil,
+                crop: SIMD4<Float>? = nil) {
         self.hue = hue
         self.tint = tint
         self.grid = grid
+        self.crop = crop
     }
 
-    public var isPlain: Bool { hue == 0 && tint.w == 0 && grid == nil }
+    public var isPlain: Bool { hue == 0 && tint.w == 0 && grid == nil && crop == nil }
 }
 
 /// A grid of copies of a piece, on the piece's own axes (turned with it):
@@ -852,9 +858,11 @@ extension StrokeDocument {
     // Distort; a style's grid flag 2, see write(_ style:)).
     // 11: a paper whose printed pattern is faded (its opacity below 100%):
     // the kind's bits above 32 as a byte after each surface kind.
+    // 13: pieces cropped by their side handles (a style's flag 0x80, see
+    // write(_ style:)).
     // A document with no tears is still written as version 5, so the
     // versions before tearing still open it.
-    private static let fileVersion: UInt32 = 12
+    private static let fileVersion: UInt32 = 13
 
     public enum FileError: Error { case notADocument, newerVersion, damaged }
 
@@ -903,7 +911,13 @@ extension StrokeDocument {
             if case .stroke(let s) = e { return s.tool.hardness != nil }
             return false
         }
-        let version: UInt32 = graded ? 12 : faded ? 11 : shaped ? 10 : wet || overlapping ? 9 : styled ? 8 : torn ? 7 : 5
+        let cropped = events.contains { e in
+            switch e {
+            case .image(_, let at, _, _), .lift(_, let at, _, _, _): return at.style.crop != nil
+            default: return false
+            }
+        }
+        let version: UInt32 = cropped ? 13 : graded ? 12 : faded ? 11 : shaped ? 10 : wet || overlapping ? 9 : styled ? 8 : torn ? 7 : 5
         func writeSurface(_ k: Int) {
             w.i32(Int32(truncatingIfNeeded: k))
             if version >= 11 { w.u8(UInt8(truncatingIfNeeded: (k >> 32) & 0xFF)) }
@@ -1099,12 +1113,14 @@ extension StrokeDocument {
     /// (its first and last column and row, 4 i32, and its gap, 2 f32), 2
     /// when a reshaped grid follows (the same, then its skew, 4 f32, its
     /// mode, a u8, and its pins: a u32 count, then each pin's column and
-    /// row, 2 i32, and offset, 2 f32).
+    /// row, 2 i32, and offset, 2 f32). The u8 has 0x80 added when the
+    /// piece is cropped: its crop, 4 f32, comes last.
     fileprivate static func write(_ style: PieceStyle, to w: inout ByteWriter) {
         w.f32(style.hue)
         for i in 0..<4 { w.f32(style.tint[i]) }
+        let cropFlag: UInt8 = style.crop == nil ? 0 : 0x80
         if let g = style.grid {
-            w.u8(g.isShaped ? 2 : 1)
+            w.u8((g.isShaped ? 2 : 1) | cropFlag)
             for v in [g.columns.lowerBound, g.columns.upperBound, g.rows.lowerBound, g.rows.upperBound] {
                 w.i32(Int32(v))
             }
@@ -1119,7 +1135,10 @@ extension StrokeDocument {
                 }
             }
         } else {
-            w.u8(0)
+            w.u8(cropFlag)
+        }
+        if let c = style.crop {
+            for i in 0..<4 { w.f32(c[i]) }
         }
     }
 
@@ -1129,7 +1148,8 @@ extension StrokeDocument {
         for i in 0..<4 { style.tint[i] = try r.f32() }
         guard style.hue.isFinite, style.tint.x.isFinite, style.tint.y.isFinite, style.tint.z.isFinite,
               style.tint.w.isFinite else { throw FileError.damaged }
-        let kind = try r.u8()
+        let flags = try r.u8()
+        let kind = flags & 0x7F
         if kind != 0 {
             guard kind <= 2 else { throw FileError.damaged }
             let c0 = Int(try r.i32()), c1 = Int(try r.i32()), r0 = Int(try r.i32()), r1 = Int(try r.i32())
@@ -1155,6 +1175,12 @@ extension StrokeDocument {
                 }
             }
             style.grid = g
+        }
+        if flags & 0x80 != 0 {
+            let c = SIMD4<Float>(try r.f32(), try r.f32(), try r.f32(), try r.f32())
+            guard c.x.isFinite, c.y.isFinite, c.z.isFinite, c.w.isFinite,
+                  c.x >= 0, c.y >= 0, c.z <= 1, c.w <= 1, c.z > c.x, c.w > c.y else { throw FileError.damaged }
+            style.crop = c
         }
         return style
     }

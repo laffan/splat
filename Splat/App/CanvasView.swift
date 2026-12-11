@@ -8,7 +8,7 @@
 // PieceOverlay, below, is the frame and handles around a cut-out or pasted
 // piece while it is moved, turned and scaled into place. GuideOverlay is
 // the menu button that rides a guide's corner, and its menu. RulerOverlay
-// is the ruler.
+// is the guides: the ruler, a circle or square stencil, a curve.
 
 import MetalKit
 import UIKit
@@ -396,7 +396,16 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
     private var dots: [(column: Int, row: Int, at: CGPoint)] = []
     private var knob: CGPoint?
     private var repeatHandles: [CGPoint] = []
-    private enum Grab { case move, scale, turn, repeats(corner: Int), copy(column: Int, row: Int) }
+    /// The crop handles, at the middle of each side (top, right, bottom,
+    /// left), in view points; none while tearing, with copies, or for the
+    /// guide being moved.
+    private var cropHandles: [CGPoint] = []
+    private var startCrop = SIMD4<Float>(0, 0, 1, 1)
+    private enum Grab {
+        case move, scale, turn, repeats(corner: Int), copy(column: Int, row: Int)
+        /// A side's crop handle: 0 top, 1 right, 2 bottom, 3 left.
+        case crop(side: Int)
+    }
     private var grab: Grab?
     private var grabStart = CGPoint.zero
     private var startPose: Renderer.PiecePose?
@@ -1126,6 +1135,7 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
     /// Redraws the frame where the piece now sits.
     func refresh() {
         corners = renderer?.pieceCorners(scale: viewScale) ?? []
+        cropHandles = []
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
@@ -1180,6 +1190,17 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         let handles = CGMutablePath()
         for p in corners { handles.addEllipse(in: CGRect(x: p.x - 6, y: p.y - 6, width: 12, height: 12)) }
         handles.addEllipse(in: CGRect(x: k.x - 7, y: k.y - 7, width: 14, height: 14))
+        // The crop handles: a short bar at the middle of each side, along it.
+        if !editingGuide, copies.count <= 1 {
+            for i in 0..<4 {
+                let a = corners[i], b = corners[(i + 1) % 4]
+                let m = CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)
+                cropHandles.append(m)
+                var t = CGAffineTransform(translationX: m.x, y: m.y).rotated(by: atan2(b.y - a.y, b.x - a.x))
+                handles.addPath(CGPath(roundedRect: CGRect(x: -11, y: -3.5, width: 22, height: 7),
+                                       cornerWidth: 3.5, cornerHeight: 3.5, transform: &t))
+            }
+        }
         handleLayer.path = handles
         // The repeat handles: off the copies' outer corners, away from the
         // middle (the guide being moved has none, nor copies).
@@ -1377,6 +1398,12 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
     private func grabKind(at p: CGPoint) -> Grab? {
         if let k = knob, hypot(p.x - k.x, p.y - k.y) <= Self.grabRadius { return .turn }
         if corners.contains(where: { hypot(p.x - $0.x, p.y - $0.y) <= Self.grabRadius }) { return .scale }
+        if let i = cropHandles.indices.min(by: { a, b in
+            hypot(p.x - cropHandles[a].x, p.y - cropHandles[a].y) <
+                hypot(p.x - cropHandles[b].x, p.y - cropHandles[b].y)
+        }), hypot(p.x - cropHandles[i].x, p.y - cropHandles[i].y) <= 22 {
+            return .crop(side: i)
+        }
         if let i = repeatHandles.indices.min(by: { a, b in
             hypot(p.x - repeatHandles[a].x, p.y - repeatHandles[a].y) <
                 hypot(p.x - repeatHandles[b].x, p.y - repeatHandles[b].y)
@@ -1403,6 +1430,7 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
             startPose = r.piecePose
             startGrid = r.pieceStyle?.grid
             if case .copy(let i, let j)? = grab { startOffset = r.pieceCopyOffset(column: i, row: j) }
+            startCrop = r.pieceCrop
             if grab != nil { r.notePieceEdit() }
         case .changed:
             guard let kind = grab, let start = startPose else { return }
@@ -1422,6 +1450,9 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
                 return
             case .copy(let i, let j):
                 dragCopy(column: i, row: j, by: CGPoint(x: p.x - grabStart.x, y: p.y - grabStart.y))
+                return
+            case .crop(let side):
+                dragCrop(side: side, by: CGPoint(x: p.x - grabStart.x, y: p.y - grabStart.y))
                 return
             }
             r.setPiecePose(pose)
@@ -1460,6 +1491,24 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
             }
         }
         style.grid = g
+        r.setPieceStyle(style)
+        refresh()
+    }
+
+    /// A side's crop handle dragged by `d` (view points): that side of the
+    /// piece moves in or back out (never past its own edge), and only
+    /// what lies inside is placed.
+    private func dragCrop(side: Int, by d: CGPoint) {
+        guard let r = renderer, var style = r.pieceStyle,
+              let share = r.pieceShare(fromViewMove: d, at: grabStart, scale: viewScale) else { return }
+        var k = startCrop
+        switch side {
+        case 0: k.y = startCrop.y + share.y
+        case 1: k.z = startCrop.z + share.x
+        case 2: k.w = startCrop.w + share.y
+        default: k.x = startCrop.x + share.x
+        }
+        style.crop = k
         r.setPieceStyle(style)
         refresh()
     }
@@ -1831,35 +1880,111 @@ final class HueStrip: UIControl {
     }
 }
 
-/// The ruler: a long, light blue strip drawn over the canvas in screen
-/// space, marked in real inches (sixteenths) out both ways from 0, which
-/// starts at the middle of the screen. While it shows, two fingers move
-/// and turn it (in place of pan and turn; it holds at each 45°), one finger
-/// along it slides the markings, and a double tap on it brings 0 back to
-/// the middle of the screen. Pencil strokes that start near either edge
-/// (or on the ruler) run along that edge. It takes no touches itself:
-/// its gestures sit on the canvas view (`install`).
+/// The guides' kinds: the sidebar's Ruler shows one of them at a time,
+/// picked by the Type menu in the tray under it.
+enum GuideKind: String, CaseIterable {
+    case ruler, circle, square, curve
+
+    var name: String {
+        switch self {
+        case .ruler: return "Ruler"
+        case .circle: return "Circle"
+        case .square: return "Square"
+        case .curve: return "Curve"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .ruler: return "ruler"
+        case .circle: return "circle"
+        case .square: return "square"
+        case .curve: return "point.topleft.down.to.point.bottomright.curvepath"
+        }
+    }
+}
+
+/// Where a guide sits: its middle and turn (view points, radians), its
+/// size (a circle's radius, half a square's side) and a curve's four
+/// points (start, its control point, the end's control point, end).
+struct GuidePose {
+    var center: CGPoint
+    var angle: CGFloat
+    var size: CGFloat
+    var points: [CGPoint]
+}
+
+/// The guides, drawn over the canvas in screen space in the same pale blue:
+///
+/// - The ruler: a long strip marked in real inches (sixteenths) out both
+///   ways from 0, which starts at the middle of the screen. One finger
+///   along it slides the markings; a double tap on it brings 0 back to the
+///   middle of the screen. Pencil strokes that start near either edge (or
+///   on the ruler) run along that edge.
+/// - A circle or a square: a stencil, a hole in a blue frame. A stroke that
+///   starts on the frame runs around the hole's edge; one that starts in
+///   the hole stays inside it, as if masked. One finger on the frame moves
+///   it; its round handle resizes it.
+/// - A curve: a Bézier line with its two ends and two control points, each
+///   dragged with one finger (one finger elsewhere on the curve moves it).
+///   Strokes that start on or near it run along it.
+///
+/// While one shows, two fingers move and turn it anywhere on the screen (in
+/// place of pan and turn; the ruler and square hold at each 45°) and pinch
+/// to resize a circle, square or curve. Letting go keeps it exactly where
+/// the two fingers left it. It takes no touches itself: its gestures sit on
+/// the canvas view (`install`).
 final class RulerOverlay: UIView {
-    /// The ruler is shown or hidden (the sidebar's Ruler).
+    /// The guide is shown or hidden (the sidebar's Ruler).
     var onShownChanged: ((Bool) -> Void)?
     private(set) var isShown = false
+    /// Which guide shows; each keeps where it was left.
+    var kind: GuideKind = RulerOverlay.savedKind {
+        didSet {
+            guard kind != oldValue else { return }
+            UserDefaults.standard.set(kind.rawValue, forKey: Self.kindKey)
+            kindChanged()
+        }
+    }
+    /// How far the brush's mark reaches from its middle, in view points: a
+    /// stroke drawn in a circle or square keeps this far inside its edge.
+    var brushReach: () -> CGFloat = { 0 }
     /// Across the ruler, in points (about three quarters of an inch).
     static let thickness: CGFloat = 96
     /// A stroke starting this far outside an edge still runs along it.
     static let snapReach: CGFloat = 28
+    /// Across a circle's or square's frame (the blue round the hole).
+    static let frameWidth: CGFloat = 64
+    /// Across a curve's pale band.
+    static let curveBand: CGFloat = 28
+    /// A handle is grabbed this far from its middle.
+    static let grabRadius: CGFloat = 30
+    private static let kindKey = "GuideKind"
+    private static var savedKind: GuideKind {
+        GuideKind(rawValue: UserDefaults.standard.string(forKey: kindKey) ?? "") ?? .ruler
+    }
 
     private let band = RulerBand()
+    private let shapeView = GuideShapeView()
+    private let curveView = GuideCurveView()
     private let angleLabel = UILabel()
-    /// Where the ruler's middle line sits and which way it runs (view
-    /// points, radians); nil until first laid out.
-    private var rulerCenter: CGPoint?
-    private var angle: CGFloat = 0
+    /// Each kind's place, once it has been laid out.
+    private var poses: [GuideKind: GuidePose] = [:]
     private var gestures: [UIGestureRecognizer] = []
     private let move = UIPanGestureRecognizer()
     private let twist = UIRotationGestureRecognizer()
+    private let pinch = UIPinchGestureRecognizer()
     private let slide = UIPanGestureRecognizer()
     private let recentre = UITapGestureRecognizer()
-    private var twoFingerStart: (center: CGPoint, angle: CGFloat, centroid: CGPoint)?
+    private let handle = UIPanGestureRecognizer()
+    private var twoFingerStart: (pose: GuidePose, centroid: CGPoint)?
+    /// The two-finger gestures that have begun since the fingers came down,
+    /// and whether one of them has since let go (a finger lifted).
+    private var begun: Set<ObjectIdentifier> = []
+    private var frozen = false
+    /// A handle being dragged: which (-1 for the whole guide), the touch's
+    /// start and the guide as it was.
+    private var handleGrab: (index: Int, start: CGPoint, pose: GuidePose)?
     private var slideStart: CGFloat = 0
     private lazy var gate = RulerGestureGate(ruler: self)
     /// Off while a piece floats in its frame (its overlay takes touches).
@@ -1871,7 +1996,12 @@ final class RulerOverlay: UIView {
         isUserInteractionEnabled = false
         isHidden = true
         band.pointsPerInch = Self.pointsPerInch
+        shapeView.pointsPerInch = Self.pointsPerInch
         addSubview(band)
+        addSubview(shapeView)
+        curveView.frame = bounds
+        curveView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        addSubview(curveView)
         angleLabel.font = .monospacedDigitSystemFont(ofSize: 17, weight: .semibold)
         angleLabel.textColor = RulerBand.ink
         angleLabel.backgroundColor = UIColor(white: 1, alpha: 0.85)
@@ -1880,24 +2010,28 @@ final class RulerOverlay: UIView {
         angleLabel.clipsToBounds = true
         angleLabel.isHidden = true
         addSubview(angleLabel)
+        showKind()
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is not used")
     }
 
-    /// Puts the ruler's gestures on `view` (the canvas view); `undoTap`
+    /// Puts the guide's gestures on `view` (the canvas view); `undoTap`
     /// (the two-finger tap) waits for the two-finger move to fail.
     func install(on view: UIView, undoTap: UIGestureRecognizer?) {
         move.minimumNumberOfTouches = 2
         move.maximumNumberOfTouches = 2
         move.addTarget(self, action: #selector(twoFingers(_:)))
         twist.addTarget(self, action: #selector(twoFingers(_:)))
+        pinch.addTarget(self, action: #selector(twoFingers(_:)))
         slide.maximumNumberOfTouches = 1
         slide.addTarget(self, action: #selector(slid(_:)))
         recentre.numberOfTapsRequired = 2
         recentre.addTarget(self, action: #selector(recentred))
-        gestures = [move, twist, slide, recentre]
+        handle.maximumNumberOfTouches = 1
+        handle.addTarget(self, action: #selector(handleDragged(_:)))
+        gestures = [move, twist, pinch, slide, recentre, handle]
         for g in gestures {
             g.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
             g.delegate = gate
@@ -1912,7 +2046,7 @@ final class RulerOverlay: UIView {
         isShown = shown
         isHidden = !shown
         updateGestures()
-        if shown { layoutRuler() }
+        if shown { layoutGuide() }
         onShownChanged?(shown)
     }
 
@@ -1920,31 +2054,87 @@ final class RulerOverlay: UIView {
         for g in gestures { g.isEnabled = isShown && gesturesAllowed }
     }
 
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        layoutRuler()
+    private func kindChanged() {
+        twoFingerStart = nil
+        handleGrab = nil
+        angleLabel.isHidden = true
+        showKind()
+        layoutGuide()
     }
 
-    private var axis: CGPoint { CGPoint(x: cos(angle), y: sin(angle)) }
-    private var normal: CGPoint { CGPoint(x: -sin(angle), y: cos(angle)) }
+    private func showKind() {
+        band.isHidden = kind != .ruler
+        shapeView.isHidden = kind != .circle && kind != .square
+        curveView.isHidden = kind != .curve
+    }
 
-    private func layoutRuler() {
-        guard bounds.width > 0, bounds.height > 0 else { return }
-        let c = clamped(rulerCenter ?? CGPoint(x: bounds.midX, y: bounds.midY))
-        rulerCenter = c
-        // Long enough to cross the screen from anywhere on it, at any angle.
-        let length = ceil(2 * hypot(bounds.width, bounds.height))
-        let size = CGSize(width: length, height: Self.thickness)
-        if band.bounds.size != size {
-            band.transform = .identity
-            band.bounds = CGRect(origin: .zero, size: size)
-            band.setNeedsDisplay()
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        layoutGuide()
+    }
+
+    // MARK: Place
+
+    /// The shown kind's place (its first place: the middle of the screen).
+    private var pose: GuidePose {
+        get { poses[kind] ?? defaultPose(kind) }
+        set { poses[kind] = newValue }
+    }
+
+    private func defaultPose(_ k: GuideKind) -> GuidePose {
+        let c = CGPoint(x: bounds.midX, y: bounds.midY)
+        let inch = Self.pointsPerInch
+        switch k {
+        case .ruler:
+            return GuidePose(center: c, angle: 0, size: 0, points: [])
+        case .circle, .square:
+            return GuidePose(center: c, angle: 0, size: 1.25 * inch, points: [])
+        case .curve:
+            let w = 1.6 * inch, h = 0.9 * inch
+            return GuidePose(center: c, angle: 0, size: 0, points: [
+                CGPoint(x: c.x - w, y: c.y + h * 0.4), CGPoint(x: c.x - w * 0.4, y: c.y - h * 1.4),
+                CGPoint(x: c.x + w * 0.4, y: c.y + h * 1.4), CGPoint(x: c.x + w, y: c.y - h * 0.4),
+            ])
         }
-        band.center = c
-        band.transform = CGAffineTransform(rotationAngle: angle)
+    }
+
+    private var rulerAxis: CGPoint { CGPoint(x: cos(pose.angle), y: sin(pose.angle)) }
+    private var rulerNormal: CGPoint { CGPoint(x: -sin(pose.angle), y: cos(pose.angle)) }
+
+    private func layoutGuide() {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        var g = pose
+        g.center = clamped(g.center)
+        g.size = clampedSize(g.size)
+        pose = g
+        switch kind {
+        case .ruler:
+            // Long enough to cross the screen from anywhere on it, at any angle.
+            let length = ceil(2 * hypot(bounds.width, bounds.height))
+            let size = CGSize(width: length, height: Self.thickness)
+            if band.bounds.size != size {
+                band.transform = .identity
+                band.bounds = CGRect(origin: .zero, size: size)
+                band.setNeedsDisplay()
+            }
+            band.center = g.center
+            band.transform = CGAffineTransform(rotationAngle: g.angle)
+        case .circle, .square:
+            shapeView.round = kind == .circle
+            shapeView.size = g.size
+            let side = 2 * (g.size + Self.frameWidth) + 24
+            if shapeView.bounds.size.width != side {
+                shapeView.transform = .identity
+                shapeView.bounds = CGRect(x: 0, y: 0, width: side, height: side)
+            }
+            shapeView.center = g.center
+            shapeView.transform = CGAffineTransform(rotationAngle: g.angle)
+        case .curve:
+            curveView.points = g.points
+        }
         angleLabel.sizeToFit()
         angleLabel.bounds.size = CGSize(width: angleLabel.bounds.width + 16, height: angleLabel.bounds.height + 8)
-        angleLabel.center = c
+        angleLabel.center = kind == .curve ? Self.bezier(g.points, 0.5) : g.center
     }
 
     /// The middle stays on screen.
@@ -1954,25 +2144,55 @@ final class RulerOverlay: UIView {
         return CGPoint(x: min(max(p.x, r.minX), r.maxX), y: min(max(p.y, r.minY), r.maxY))
     }
 
-    /// Across the ruler from its middle line (view points; + toward `normal`).
+    /// A circle or square from a finger's width across to most of the screen.
+    private func clampedSize(_ s: CGFloat) -> CGFloat {
+        guard kind == .circle || kind == .square else { return s }
+        return min(max(s, 16), max(bounds.width, bounds.height))
+    }
+
+    /// A point in the guide's own unturned frame, about its middle.
+    private func local(_ p: CGPoint, _ g: GuidePose) -> CGPoint {
+        let d = CGPoint(x: p.x - g.center.x, y: p.y - g.center.y)
+        let c = cos(g.angle), s = sin(g.angle)
+        return CGPoint(x: d.x * c + d.y * s, y: -d.x * s + d.y * c)
+    }
+
+    private func world(_ l: CGPoint, _ g: GuidePose) -> CGPoint {
+        let c = cos(g.angle), s = sin(g.angle)
+        return CGPoint(x: g.center.x + l.x * c - l.y * s, y: g.center.y + l.x * s + l.y * c)
+    }
+
+    /// Across the ruler from its middle line (view points; + toward its normal).
     private func across(_ p: CGPoint) -> CGFloat {
-        guard let c = rulerCenter else { return .greatestFiniteMagnitude }
-        return (p.x - c.x) * normal.x + (p.y - c.y) * normal.y
+        let c = pose.center, n = rulerNormal
+        return (p.x - c.x) * n.x + (p.y - c.y) * n.y
     }
 
     func isOnRuler(_ p: CGPoint, slop: CGFloat = 8) -> Bool {
-        isShown && abs(across(p)) <= Self.thickness / 2 + slop
+        isShown && kind == .ruler && abs(across(p)) <= Self.thickness / 2 + slop
     }
 
-    /// For a stroke starting at `p`: the edge it runs along (each later
-    /// point is put on that edge, at its own place along the ruler), or
-    /// nil when it starts away from the ruler.
+    // MARK: Strokes
+
+    /// For a stroke starting at `p`: where each of its points goes (along
+    /// an edge, kept inside a circle or square, along the curve), or nil
+    /// when it starts away from the guide.
     func snap(startingAt p: CGPoint) -> ((CGPoint) -> CGPoint)? {
-        guard isShown, let c = rulerCenter else { return nil }
+        guard isShown, bounds.width > 0 else { return nil }
+        let g = pose
+        switch kind {
+        case .ruler: return rulerSnap(p, g)
+        case .circle: return circleSnap(p, g)
+        case .square: return squareSnap(p, g)
+        case .curve: return curveSnap(p, g)
+        }
+    }
+
+    private func rulerSnap(_ p: CGPoint, _ g: GuidePose) -> ((CGPoint) -> CGPoint)? {
         let y = across(p)
         guard abs(y) <= Self.thickness / 2 + Self.snapReach else { return nil }
         let e = y >= 0 ? Self.thickness / 2 : -Self.thickness / 2
-        let u = axis, n = normal
+        let u = rulerAxis, n = rulerNormal, c = g.center
         let o = CGPoint(x: c.x + n.x * e, y: c.y + n.y * e)
         return { q in
             let t = (q.x - o.x) * u.x + (q.y - o.y) * u.y
@@ -1980,49 +2200,274 @@ final class RulerOverlay: UIView {
         }
     }
 
+    /// How far inside its edge a stroke drawn in a circle or square keeps.
+    private func inset(_ size: CGFloat) -> CGFloat {
+        max(size - min(max(brushReach(), 0), size * 0.9), 1)
+    }
+
+    private func circleSnap(_ p: CGPoint, _ g: GuidePose) -> ((CGPoint) -> CGPoint)? {
+        let c = g.center, r = g.size
+        let d = hypot(p.x - c.x, p.y - c.y)
+        if d < r {
+            // In the hole: kept inside it.
+            let inner = inset(r)
+            return { q in
+                let v = CGPoint(x: q.x - c.x, y: q.y - c.y), l = hypot(v.x, v.y)
+                guard l > inner else { return q }
+                return CGPoint(x: c.x + v.x * inner / l, y: c.y + v.y * inner / l)
+            }
+        }
+        guard d <= r + Self.frameWidth + Self.snapReach else { return nil }
+        // On the frame: around the edge.
+        var last = CGPoint(x: (p.x - c.x) / max(d, 0.001), y: (p.y - c.y) / max(d, 0.001))
+        return { q in
+            let v = CGPoint(x: q.x - c.x, y: q.y - c.y), l = hypot(v.x, v.y)
+            if l > 0.001 { last = CGPoint(x: v.x / l, y: v.y / l) }
+            return CGPoint(x: c.x + last.x * r, y: c.y + last.y * r)
+        }
+    }
+
+    private func squareSnap(_ p: CGPoint, _ g: GuidePose) -> ((CGPoint) -> CGPoint)? {
+        let h = g.size
+        let lp = local(p, g)
+        let m = max(abs(lp.x), abs(lp.y))
+        if m < h {
+            let e = inset(h)
+            return { [weak self] q in
+                guard let self = self else { return q }
+                let l = self.local(q, g)
+                return self.world(CGPoint(x: min(max(l.x, -e), e), y: min(max(l.y, -e), e)), g)
+            }
+        }
+        guard m <= h + Self.frameWidth + Self.snapReach else { return nil }
+        return { [weak self] q in
+            guard let self = self else { return q }
+            var l = self.local(q, g)
+            if max(abs(l.x), abs(l.y)) < h {
+                // Inside: out to the nearer side.
+                if abs(l.x) >= abs(l.y) { l.x = l.x >= 0 ? h : -h } else { l.y = l.y >= 0 ? h : -h }
+            } else {
+                l = CGPoint(x: min(max(l.x, -h), h), y: min(max(l.y, -h), h))
+            }
+            return self.world(l, g)
+        }
+    }
+
+    private func curveSnap(_ p: CGPoint, _ g: GuidePose) -> ((CGPoint) -> CGPoint)? {
+        let pts = Self.samples(g.points)
+        guard pts.count > 1 else { return nil }
+        let first = Self.nearest(on: pts, to: p, in: 0..<(pts.count - 1))
+        guard first.distance <= Self.curveBand / 2 + Self.snapReach else { return nil }
+        // Along the curve from where the stroke is, so a curve that passes
+        // near itself doesn't make the stroke jump across.
+        var at = first.index
+        return { q in
+            let lo = max(0, at - 24), hi = min(pts.count - 1, at + 25)
+            let n = Self.nearest(on: pts, to: q, in: lo..<hi)
+            at = n.index
+            return n.point
+        }
+    }
+
+    /// The cubic Bézier through `p` (start, two controls, end) at `t`.
+    static func bezier(_ p: [CGPoint], _ t: CGFloat) -> CGPoint {
+        guard p.count == 4 else { return p.first ?? .zero }
+        let u = 1 - t
+        let a = u * u * u, b = 3 * u * u * t, c = 3 * u * t * t, d = t * t * t
+        return CGPoint(x: a * p[0].x + b * p[1].x + c * p[2].x + d * p[3].x,
+                       y: a * p[0].y + b * p[1].y + c * p[2].y + d * p[3].y)
+    }
+
+    static func samples(_ p: [CGPoint], count: Int = 240) -> [CGPoint] {
+        guard p.count == 4 else { return [] }
+        return (0...count).map { bezier(p, CGFloat($0) / CGFloat(count)) }
+    }
+
+    /// The point on the polyline's segments `range` nearest `q`.
+    private static func nearest(on pts: [CGPoint], to q: CGPoint,
+                                in range: Range<Int>) -> (point: CGPoint, index: Int, distance: CGFloat) {
+        var best = (point: pts[range.lowerBound], index: range.lowerBound, distance: CGFloat.greatestFiniteMagnitude)
+        for i in range {
+            let a = pts[i], b = pts[i + 1]
+            let ab = CGPoint(x: b.x - a.x, y: b.y - a.y)
+            let len2 = ab.x * ab.x + ab.y * ab.y
+            var t: CGFloat = 0
+            if len2 > 0 { t = min(max(((q.x - a.x) * ab.x + (q.y - a.y) * ab.y) / len2, 0), 1) }
+            let o = CGPoint(x: a.x + ab.x * t, y: a.y + ab.y * t)
+            let d = hypot(q.x - o.x, q.y - o.y)
+            if d < best.distance { best = (o, t > 0.5 ? i + 1 : i, d) }
+        }
+        return best
+    }
+
     // MARK: Gestures
 
     fileprivate func together(_ g: UIGestureRecognizer, _ other: UIGestureRecognizer) -> Bool {
-        (g === move && other === twist) || (g === twist && other === move)
+        let two: [UIGestureRecognizer] = [move, twist, pinch]
+        return two.contains(where: { $0 === g }) && two.contains(where: { $0 === other })
     }
 
-    /// Sliding and the double tap start only on the ruler.
+    /// Sliding and the double tap start only on the ruler; pinching only
+    /// for a guide with a size; a handle only on one of the guide's handles
+    /// (or its frame or line).
     fileprivate func shouldBegin(_ g: UIGestureRecognizer) -> Bool {
-        if g === slide || g === recentre, let v = g.view {
-            return isOnRuler(convert(g.location(in: v), from: v))
+        guard let v = g.view else { return true }
+        var at = convert(g.location(in: v), from: v)
+        if let pan = g as? UIPanGestureRecognizer {
+            let t = pan.translation(in: v)
+            at = CGPoint(x: at.x - t.x, y: at.y - t.y)
         }
+        if g === slide || g === recentre { return kind == .ruler && isOnRuler(at) }
+        if g === pinch { return kind != .ruler }
+        if g === handle { return kind != .ruler && handleIndex(at: at) != nil }
         return true
     }
 
+    /// The handle under `p`: a curve's point (0...3) or a circle's or
+    /// square's resize handle (0), or -1 for the guide itself (a circle's or
+    /// square's frame, the curve's line); nil elsewhere.
+    private func handleIndex(at p: CGPoint) -> Int? {
+        let g = pose
+        switch kind {
+        case .ruler:
+            return nil
+        case .circle, .square:
+            if hypot(p.x - knob(g).x, p.y - knob(g).y) <= Self.grabRadius { return 0 }
+            let l = local(p, g)
+            let d = kind == .circle ? hypot(l.x, l.y) : max(abs(l.x), abs(l.y))
+            return d >= g.size - 6 && d <= g.size + Self.frameWidth + 6 ? -1 : nil
+        case .curve:
+            var best: (Int, CGFloat)?
+            for (i, q) in g.points.enumerated() {
+                let d = hypot(p.x - q.x, p.y - q.y)
+                if d <= Self.grabRadius, d < (best?.1 ?? .greatestFiniteMagnitude) { best = (i, d) }
+            }
+            if let b = best { return b.0 }
+            let pts = Self.samples(g.points)
+            guard pts.count > 1 else { return nil }
+            return Self.nearest(on: pts, to: p, in: 0..<(pts.count - 1)).distance <= Self.curveBand / 2 + 6 ? -1 : nil
+        }
+    }
+
+    /// A circle's or square's resize handle: on its frame, down and right.
+    private func knob(_ g: GuidePose) -> CGPoint {
+        let m = g.size + Self.frameWidth / 2
+        let l = kind == .circle ? CGPoint(x: m * 0.7071, y: m * 0.7071) : CGPoint(x: m, y: m)
+        return world(l, g)
+    }
+
+    /// Two fingers move, turn and (but for the ruler) resize the guide.
+    /// When a finger lifts, the guide stays where the two left it: the
+    /// fingers' middle would otherwise jump to the one left down, and the
+    /// turn, ended, back to none.
     @objc private func twoFingers(_ g: UIGestureRecognizer) {
         guard let v = move.view else { return }
+        let all: [UIGestureRecognizer] = [move, twist, pinch]
         let active: (UIGestureRecognizer) -> Bool = { $0.state == .began || $0.state == .changed }
-        guard active(move) || active(twist) else {
+        guard all.contains(where: active) else {
             twoFingerStart = nil
+            begun.removeAll()
+            frozen = false
             angleLabel.isHidden = true
             return
         }
+        guard !frozen else { return }
+        for r in all {
+            let id = ObjectIdentifier(r)
+            if active(r) {
+                if r.numberOfTouches < 2 {
+                    frozen = true
+                    return
+                }
+                begun.insert(id)
+            } else if begun.contains(id) {
+                frozen = true
+                return
+            }
+        }
         let centroid = convert(g.location(in: v), from: v)
-        if twoFingerStart == nil, let c = rulerCenter {
-            twoFingerStart = (c, angle, centroid)
+        if twoFingerStart == nil {
+            twoFingerStart = (pose, centroid)
             twist.rotation = 0
+            pinch.scale = 1
         }
         guard let start = twoFingerStart else { return }
-        // Turned about the fingers, holding at each 45° within 3°.
-        var a = start.angle + twist.rotation
-        let step = CGFloat.pi / 4
-        let near = (a / step).rounded() * step
-        if abs(a - near) < 3 * .pi / 180 { a = near }
-        let turn = a - start.angle
-        let d = CGPoint(x: start.center.x - start.centroid.x, y: start.center.y - start.centroid.y)
-        let rd = CGPoint(x: d.x * cos(turn) - d.y * sin(turn), y: d.x * sin(turn) + d.y * cos(turn))
-        angle = a
-        rulerCenter = clamped(CGPoint(x: centroid.x + rd.x, y: centroid.y + rd.y))
-        var degrees = Int((a * 180 / .pi).rounded()) % 180
-        if degrees < 0 { degrees += 180 }
-        angleLabel.text = "\(degrees)°"
-        angleLabel.isHidden = false
-        layoutRuler()
+        var a = start.pose.angle + twist.rotation
+        if kind == .ruler || kind == .square {
+            // Holding at each 45° within 3°.
+            let step = CGFloat.pi / 4
+            let near = (a / step).rounded() * step
+            if abs(a - near) < 3 * .pi / 180 { a = near }
+        }
+        let turn = a - start.pose.angle
+        let scale = kind == .ruler ? 1 : max(pinch.scale, 0.05)
+        let c = cos(turn), s = sin(turn)
+        let carry: (CGPoint) -> CGPoint = { q in
+            let d = CGPoint(x: (q.x - start.centroid.x) * scale, y: (q.y - start.centroid.y) * scale)
+            return CGPoint(x: centroid.x + d.x * c - d.y * s, y: centroid.y + d.x * s + d.y * c)
+        }
+        var next = start.pose
+        next.angle = a
+        next.center = clamped(carry(start.pose.center))
+        next.size = clampedSize(start.pose.size * scale)
+        next.points = start.pose.points.map(carry)
+        pose = next
+        showLabel(turning: true)
+        layoutGuide()
+    }
+
+    /// The angle (ruler, square) and size (circle, square) while it changes.
+    private func showLabel(turning: Bool) {
+        let g = pose
+        var degrees = Int((g.angle * 180 / .pi).rounded()) % (kind == .square ? 90 : 180)
+        if degrees < 0 { degrees += kind == .square ? 90 : 180 }
+        let across = String(format: "%.2f in", 2 * g.size / Self.pointsPerInch)
+        switch kind {
+        case .ruler: angleLabel.text = "\(degrees)°"
+        case .circle: angleLabel.text = across
+        case .square: angleLabel.text = turning ? "\(degrees)° · \(across)" : across
+        case .curve: angleLabel.text = nil
+        }
+        angleLabel.isHidden = angleLabel.text == nil
+    }
+
+    /// One finger on a handle: a circle's or square's size, a curve's
+    /// point; on the frame or line, the whole guide.
+    @objc private func handleDragged(_ g: UIPanGestureRecognizer) {
+        guard let v = g.view else { return }
+        let t = g.translation(in: v)
+        switch g.state {
+        case .began:
+            let at = convert(g.location(in: v), from: v)
+            let start = CGPoint(x: at.x - t.x, y: at.y - t.y)
+            let g0 = pose
+            handleGrab = handleIndex(at: start).map { (index: $0, start: start, pose: g0) }
+        case .changed:
+            guard let grab = handleGrab else { return }
+            var next = grab.pose
+            if grab.index < 0 {
+                next.center = clamped(CGPoint(x: grab.pose.center.x + t.x, y: grab.pose.center.y + t.y))
+                next.points = grab.pose.points.map { CGPoint(x: $0.x + t.x, y: $0.y + t.y) }
+            } else if kind == .curve {
+                if grab.index < next.points.count {
+                    let p = grab.pose.points[grab.index]
+                    next.points[grab.index] = CGPoint(x: p.x + t.x, y: p.y + t.y)
+                }
+            } else {
+                // The handle follows the finger: the size is where it is.
+                let k = knob(grab.pose)
+                let l = local(CGPoint(x: k.x + t.x, y: k.y + t.y), grab.pose)
+                let m = kind == .circle ? hypot(l.x, l.y) : (l.x + l.y) / 2
+                next.size = clampedSize(m - Self.frameWidth / 2)
+                pose = next
+                showLabel(turning: false)
+            }
+            pose = next
+            layoutGuide()
+        default:
+            handleGrab = nil
+            angleLabel.isHidden = true
+        }
     }
 
     @objc private func slid(_ g: UIPanGestureRecognizer) {
@@ -2032,7 +2477,8 @@ final class RulerOverlay: UIView {
             slideStart = band.zeroOffset
         case .changed, .ended:
             let t = g.translation(in: v)
-            let along = t.x * axis.x + t.y * axis.y
+            let u = rulerAxis
+            let along = t.x * u.x + t.y * u.y
             let limit = band.bounds.width / 2 - 40
             band.zeroOffset = min(max(slideStart + along, -limit), limit)
         default:
@@ -2042,9 +2488,9 @@ final class RulerOverlay: UIView {
 
     @objc private func recentred() {
         // 0 at the middle of the screen, where the ruler crosses it.
-        guard let c = rulerCenter else { return }
+        let c = pose.center, u = rulerAxis
         let m = CGPoint(x: bounds.midX - c.x, y: bounds.midY - c.y)
-        band.zeroOffset = m.x * axis.x + m.y * axis.y
+        band.zeroOffset = m.x * u.x + m.y * u.y
     }
 
     // MARK: Inches
@@ -2066,6 +2512,174 @@ final class RulerOverlay: UIView {
                                   "iPad11,2", "iPad14,1", "iPad14,2", "iPad16,1", "iPad16,2"]
         return minis.contains(model) ? 163 : 132
     }()
+}
+
+/// A circle or square stencil, drawn unturned about its middle (the guide
+/// turns it): a hole `size` from the middle (a radius, or half a side) in
+/// a pale blue frame, outlined in blue, with ticks along the hole's edge
+/// (every 5° round a circle, sixteenths of an inch out from the middle of
+/// each of a square's sides) and a round handle that resizes it.
+final class GuideShapeView: UIView {
+    var round = true { didSet { if round != oldValue { setNeedsDisplay() } } }
+    var size: CGFloat = 100 { didSet { if size != oldValue { setNeedsDisplay() } } }
+    var pointsPerInch: CGFloat = 132
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isOpaque = false
+        backgroundColor = .clear
+        contentMode = .redraw
+        isUserInteractionEnabled = false
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not used")
+    }
+
+    override func draw(_ rect: CGRect) {
+        guard let g = UIGraphicsGetCurrentContext() else { return }
+        let c = CGPoint(x: bounds.midX, y: bounds.midY)
+        let r = size, f = RulerOverlay.frameWidth
+        let hole: CGPath, outer: CGPath
+        if round {
+            hole = CGPath(ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r), transform: nil)
+            outer = CGPath(ellipseIn: CGRect(x: c.x - r - f, y: c.y - r - f, width: 2 * (r + f), height: 2 * (r + f)),
+                           transform: nil)
+        } else {
+            hole = CGPath(rect: CGRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r), transform: nil)
+            outer = CGPath(roundedRect: CGRect(x: c.x - r - f, y: c.y - r - f, width: 2 * (r + f), height: 2 * (r + f)),
+                           cornerWidth: 12, cornerHeight: 12, transform: nil)
+        }
+        let frame = CGMutablePath()
+        frame.addPath(outer)
+        frame.addPath(hole)
+        g.addPath(frame)
+        g.setFillColor(RulerBand.fill.cgColor)
+        g.fillPath(using: .evenOdd)
+        g.setStrokeColor(RulerBand.ink.cgColor)
+        g.setLineWidth(1)
+        g.addPath(outer)
+        g.strokePath()
+        g.setLineWidth(1.25)
+        g.addPath(hole)
+        g.strokePath()
+
+        let ticks = CGMutablePath()
+        if round {
+            for i in 0..<72 {
+                let a = CGFloat(i) * .pi / 36
+                let deg = i * 5
+                let len: CGFloat = deg % 90 == 0 ? 24 : deg % 45 == 0 ? 17 : deg % 15 == 0 ? 11 : 6
+                let u = CGPoint(x: cos(a), y: sin(a))
+                ticks.move(to: CGPoint(x: c.x + u.x * r, y: c.y + u.y * r))
+                ticks.addLine(to: CGPoint(x: c.x + u.x * (r + len), y: c.y + u.y * (r + len)))
+            }
+        } else {
+            let step = pointsPerInch / 16
+            let n = Int((r / step).rounded(.down))
+            for side in 0..<4 {
+                // Along the side, out from its middle; the tick points away
+                // from the hole.
+                let along: CGPoint, out: CGPoint
+                switch side {
+                case 0: along = CGPoint(x: 1, y: 0); out = CGPoint(x: 0, y: -1)
+                case 1: along = CGPoint(x: 0, y: 1); out = CGPoint(x: 1, y: 0)
+                case 2: along = CGPoint(x: -1, y: 0); out = CGPoint(x: 0, y: 1)
+                default: along = CGPoint(x: 0, y: -1); out = CGPoint(x: -1, y: 0)
+                }
+                let mid = CGPoint(x: c.x + out.x * r, y: c.y + out.y * r)
+                guard n >= 0 else { continue }
+                for i in -n...n {
+                    let k = abs(i)
+                    let len: CGFloat = k % 16 == 0 ? 24 : k % 8 == 0 ? 17 : k % 4 == 0 ? 12 : k % 2 == 0 ? 8 : 5
+                    let p = CGPoint(x: mid.x + along.x * CGFloat(i) * step, y: mid.y + along.y * CGFloat(i) * step)
+                    ticks.move(to: p)
+                    ticks.addLine(to: CGPoint(x: p.x + out.x * len, y: p.y + out.y * len))
+                }
+            }
+        }
+        g.addPath(ticks)
+        g.setLineWidth(0.75)
+        g.strokePath()
+
+        // The resize handle, down and right on the frame.
+        let m = r + f / 2
+        let k = round ? CGPoint(x: c.x + m * 0.7071, y: c.y + m * 0.7071) : CGPoint(x: c.x + m, y: c.y + m)
+        let knob = CGRect(x: k.x - 9, y: k.y - 9, width: 18, height: 18)
+        g.setFillColor(UIColor.white.cgColor)
+        g.fillEllipse(in: knob)
+        g.setLineWidth(1.5)
+        g.strokeEllipse(in: knob)
+    }
+}
+
+/// The curve guide: a pale blue band along a cubic Bézier with a blue line
+/// down its middle, its two ends (solid dots) and its control points
+/// (open dots, on dashed arms from their ends).
+final class GuideCurveView: UIView {
+    var points: [CGPoint] = [] { didSet { update() } }
+    private let bandLayer = CAShapeLayer()
+    private let lineLayer = CAShapeLayer()
+    private let armLayer = CAShapeLayer()
+    private let endLayer = CAShapeLayer()
+    private let controlLayer = CAShapeLayer()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isUserInteractionEnabled = false
+        bandLayer.fillColor = nil
+        bandLayer.strokeColor = RulerBand.fill.cgColor
+        bandLayer.lineWidth = RulerOverlay.curveBand
+        bandLayer.lineCap = .round
+        lineLayer.fillColor = nil
+        lineLayer.strokeColor = RulerBand.ink.cgColor
+        lineLayer.lineWidth = 1.5
+        armLayer.fillColor = nil
+        armLayer.strokeColor = RulerBand.ink.withAlphaComponent(0.7).cgColor
+        armLayer.lineWidth = 1
+        armLayer.lineDashPattern = [4, 3]
+        endLayer.fillColor = RulerBand.ink.cgColor
+        controlLayer.fillColor = UIColor.white.cgColor
+        controlLayer.strokeColor = RulerBand.ink.cgColor
+        controlLayer.lineWidth = 1.5
+        for l in [bandLayer, lineLayer, armLayer, endLayer, controlLayer] { layer.addSublayer(l) }
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not used")
+    }
+
+    private func update() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        guard points.count == 4 else {
+            for l in [bandLayer, lineLayer, armLayer, endLayer, controlLayer] { l.path = nil }
+            return
+        }
+        let p = points
+        let curve = CGMutablePath()
+        curve.move(to: p[0])
+        curve.addCurve(to: p[3], control1: p[1], control2: p[2])
+        bandLayer.path = curve
+        lineLayer.path = curve
+        let arms = CGMutablePath()
+        arms.move(to: p[0])
+        arms.addLine(to: p[1])
+        arms.move(to: p[3])
+        arms.addLine(to: p[2])
+        armLayer.path = arms
+        let dot: (CGPoint) -> CGRect = { CGRect(x: $0.x - 7, y: $0.y - 7, width: 14, height: 14) }
+        let ends = CGMutablePath()
+        ends.addEllipse(in: dot(p[0]))
+        ends.addEllipse(in: dot(p[3]))
+        endLayer.path = ends
+        let controls = CGMutablePath()
+        controls.addEllipse(in: dot(p[1]))
+        controls.addEllipse(in: dot(p[2]))
+        controlLayer.path = controls
+    }
 }
 
 /// The ruler's strip, drawn lying flat (RulerOverlay turns it): a pale

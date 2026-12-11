@@ -1058,6 +1058,16 @@ kernel void k_pieceFromImage(constant SplatPieceUniforms& P        [[buffer(BUF_
     pBase.write(splat::pieceImageBase(image.read(gid)), gid);
 }
 
+// What a piece's crop leaves of piece pixel q (see SplatPieceUniforms.crop):
+// 1 inside it, 0 outside (the other way round when `outside`); all of it
+// when there is no crop.
+static inline float pieceCropLeft(float2 q, float4 crop, float outside)
+{
+    if (crop.z <= crop.x) return 1.0f;
+    float in = (q.x >= crop.x && q.x < crop.z && q.y >= crop.y && q.y < crop.w) ? 1.0f : 0.0f;
+    return outside > 0.5f ? 1.0f - in : in;
+}
+
 // Cut marks as a picture (for a guide, see Renderer.makeGuide): each
 // piece pixel as it looks over white, less what tearing took, as sRGB
 // with premultiplied alpha (what k_pieceFromImage reads back). Over the
@@ -1075,7 +1085,8 @@ kernel void k_pieceRaster(constant SplatPieceUniforms& P            [[buffer(BUF
     if (float(gid.x) >= P.size.x || float(gid.y) >= P.size.y) return;
     // The tear may be the 1 x 1 untorn texture: sampled, not read.
     constexpr sampler e(filter::linear, address::clamp_to_edge);
-    float left = pTear.sample(e, (splat::toF2(gid) + 0.5f) / P.size).x;
+    float left = pTear.sample(e, (splat::toF2(gid) + 0.5f) / P.size).x
+               * pieceCropLeft(splat::toF2(gid) + 0.5f, P.crop, P.cropOutside);
     splat::Piece piece;
     piece.base = pBase.read(gid) * left;
     piece.surf = pSurf.read(gid) * left;
@@ -1135,7 +1146,7 @@ static inline splat::Piece samplePiece(float2 cp, float2 shift, constant SplatPi
             float2 d = cp + o - P.center;
             float2 q = splat::f2(dot(P.axisX, d), dot(P.axisY, d)) + P.size * 0.5f - shift;
             float2 uv = q / P.size;
-            float left = pTear.sample(e, uv).x;
+            float left = pTear.sample(e, uv).x * pieceCropLeft(q, P.crop, P.cropOutside);
             acc.base += pBase.sample(s, uv) * left;
             if (P.image == 0) {
                 acc.surf += pSurf.sample(s, uv) * left;
@@ -1473,6 +1484,29 @@ fragment float4 f_display(DisplayVertexOut in                     [[stage_in]],
             }
         }
     }
+    if (D.floating > 0.5f && D.pieceHome > 0.5f) {
+        // Cut marks cropped: the part outside the crop, back where it was
+        // lifted from (untorn and as it was), under the piece.
+        constexpr sampler s(filter::linear, address::clamp_to_zero);
+        float2 dh = cp - D.pieceHomeCenter;
+        float2 q = splat::f2(dot(D.pieceHomeAxisX, dh), dot(D.pieceHomeAxisY, dh)) + D.pieceSize * 0.5f;
+        float left = pieceCropLeft(q, D.pieceCrop, 1.0f);
+        if (left > 0.0f && q.x > -2.0f && q.y > -2.0f && q.x < D.pieceSize.x + 2.0f && q.y < D.pieceSize.y + 2.0f) {
+            float2 uv = q / D.pieceSize;
+            splat::Piece piece;
+            piece.base = pBase.sample(s, uv) * left;
+            piece.surf = pSurf.sample(s, uv) * left;
+            piece.stain = pStain.sample(s, uv) * left;
+            piece.lead = pLead.sample(s, uv) * left;
+            piece.oil = pOil.sample(s, uv) * left;
+            if (!splat::pieceIsEmpty(piece)) {
+                float4 look = splat::pieceLook(piece);
+                float3 under = splat::srgbToLinear(c.xyz);
+                float3 out = max(look.xyz + under * look.w, float3(0.0f));
+                c = splat::f4(splat::linearToSrgb(out), c.w);
+            }
+        }
+    }
     if (D.floating > 0.5f) {
         // A piece floating over the canvas (being placed): folded as it
         // will be where it lands on other marks, over what is shown here.
@@ -1490,7 +1524,7 @@ fragment float4 f_display(DisplayVertexOut in                     [[stage_in]],
                 float2 uv = q / D.pieceSize;
                 // What tearing has left of it (see samplePiece).
                 constexpr sampler e(filter::linear, address::clamp_to_edge);
-                float left = pTear.sample(e, uv).x;
+                float left = pTear.sample(e, uv).x * pieceCropLeft(q, D.pieceCrop, 0.0f);
                 splat::Piece piece;
                 piece.base = pBase.sample(s, uv) * left;
                 piece.surf = pSurf.sample(s, uv) * left;
