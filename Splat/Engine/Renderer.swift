@@ -3886,6 +3886,11 @@ final class Renderer: NSObject, MTKViewDelegate {
         du.scale = Float(tw) / Float(w)
         re.setRenderPipelineState(pipe)
         re.setFragmentBytes(&du, length: MemoryLayout<SplatDisplayUniforms>.stride, index: 0)
+        // No piece: the copies' warp is all zero, but f_display reads it.
+        let warp = pieceWarp(nil, styled: false)
+        warp.withUnsafeBytes { b in
+            re.setFragmentBytes(b.baseAddress!, length: MemoryLayout<SplatPieceWarp>.size, index: 1)
+        }
         for i in 0...12 { re.setFragmentTexture(display, index: i) }
         re.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         re.endEncoding()
