@@ -253,6 +253,13 @@ final class CanvasViewController: UIViewController {
     /// dropped image does) until they are placed.
     private var cutMode = false
     private var cutButton = UIButton()
+    /// The stamp tool: the stamp floats over the page in the guides' blue,
+    /// to be dragged, turned and tapped to print (see StampOverlay). The
+    /// brush selected before stays current underneath, and gives the
+    /// stamp its colour.
+    private var stampMode = false
+    private var stampButton = UIButton()
+    private let stampOverlay = StampOverlay()
     private let pieceOverlay = PieceOverlay()
     private let guideOverlay = GuideOverlay()
     /// The ruler (the sidebar's Ruler shows and hides it).
@@ -394,11 +401,13 @@ final class CanvasViewController: UIViewController {
         r.onViewChanged = { [weak self] in
             if Thread.isMainThread {
                 self?.guideOverlay.refresh()
+                self?.stampOverlay.refresh()
                 self?.updateChipMask()
                 self?.updateViewControls()
             } else {
                 DispatchQueue.main.async {
                     self?.guideOverlay.refresh()
+                    self?.stampOverlay.refresh()
                     self?.updateChipMask()
                     self?.updateViewControls()
                 }
@@ -421,9 +430,14 @@ final class CanvasViewController: UIViewController {
             return hypot(b.x - a.x, b.y - a.y)
         }
         cv.strokeSnap = { [weak self] p in self?.rulerOverlay.snap(startingAt: p) }
+        stampOverlay.renderer = r
+        stampOverlay.frame = cv.bounds
+        stampOverlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        stampOverlay.onPrint = { [weak self] pressure in self?.printStamp(pressure: pressure) }
         // Under the piece's frame, which takes every touch while it is up.
         cv.addSubview(guideOverlay)
         cv.addSubview(rulerOverlay)
+        cv.addSubview(stampOverlay)
         cv.addSubview(pieceOverlay)
         // Images dragged in from another app float to be placed.
         cv.addInteraction(UIDropInteraction(delegate: self))
@@ -805,7 +819,7 @@ final class CanvasViewController: UIViewController {
     /// A stroke began on the canvas: its colour and brush are the most
     /// recent (not an eraser's or the solvent's; the sponge has no colour).
     private func strokeStarted() {
-        guard !erasing, !moveMode, !cutMode, let brush = preset(of: currentTool) else { return }
+        guard !erasing, !moveMode, !cutMode, !stampMode, let brush = preset(of: currentTool) else { return }
         if currentTool != .sponge {
             let colors = Recents.adding(brush.color, to: recentColors)
             if colors != recentColors {
@@ -1127,6 +1141,12 @@ final class CanvasViewController: UIViewController {
         }, for: .touchUpInside)
         rulerButton = rulerB
         sidebarButtons["ruler"] = rulerB
+        let stampB = makeSidebarIcon("seal", label: "Stamp")
+        stampB.accessibilityHint = "Opens the Stampbox to make or pick a stamp; once picked, tap to use it again"
+        stampB.addAction(UIAction { [weak self] _ in self?.stampButtonTapped() }, for: .touchUpInside)
+        stampButton = stampB
+        Self.squareOffCorners(stampB)
+        sidebarButtons["stamp"] = stampB
         // Icons only; the name is the button's accessibility label.
         for kind in Self.toolOrder {
             // A picture of the tool, at its size, its tip in its colour.
@@ -1143,8 +1163,12 @@ final class CanvasViewController: UIViewController {
         if !order.isEmpty, !order.contains("ruler") {
             order.insert("ruler", at: order.firstIndex(of: "cut").map { $0 + 1 } ?? order.count)
         }
+        // The stamp came later still: under the ruler.
+        if !order.isEmpty, !order.contains("stamp") {
+            order.insert("stamp", at: order.firstIndex(of: "ruler").map { $0 + 1 } ?? order.count)
+        }
         // (Move and Zoom, once among them, now sit under the presets' +.)
-        let defaults = ["cut", "ruler"] + Self.toolOrder.map { Self.sidebarID($0) }
+        let defaults = ["cut", "ruler", "stamp"] + Self.toolOrder.map { Self.sidebarID($0) }
         for id in defaults where !order.contains(id) { order.append(id) }
         for id in Array(NSOrderedSet(array: order)) as? [String] ?? defaults {
             if let b = sidebarButtons[id] { toolColumn.addArrangedSubview(b) }
@@ -1445,7 +1469,7 @@ final class CanvasViewController: UIViewController {
         for kind in Self.toolOrder {
             guard let b = paletteButtons[kind], let p = prefs[kind] else { continue }
             let pick = ToolArt.pick(kind, width: markWidth(radius: p.radius))
-            let on = !moveMode && !cutMode && kind == currentTool
+            let on = !moveMode && !cutMode && !stampMode && kind == currentTool
             let flipped = on && erasing && Self.eraseSymbols[kind] != nil
             items.append((b, ToolArt.name(kind, index: pick.index), kind == .sponge ? nil : Self.srgb(p.color),
                           flipped, on, pick.scale))
@@ -1961,6 +1985,73 @@ final class CanvasViewController: UIViewController {
         updateToolPalette()
     }
 
+    // MARK: - Stamps
+
+    /// The stamp's button: with a stamp picked and another tool in use, it
+    /// takes the stamp up again; otherwise it opens the Stampbox.
+    private func stampButtonTapped() {
+        if stampMode || stampOverlay.face == nil {
+            openStampbox()
+        } else {
+            selectStamp()
+        }
+    }
+
+    private func openStampbox() {
+        guard presentedViewController == nil else { return }
+        let vc = StampboxViewController()
+        vc.modalPresentationStyle = .formSheet
+        vc.onPick = { [weak self] face in self?.useStamp(face) }
+        present(vc, animated: true)
+    }
+
+    /// A stamp picked in the Stampbox: it floats upright in the middle of
+    /// the page as shown, and its picture becomes the tool's icon.
+    private func useStamp(_ face: StampFace) {
+        guard let r = renderer, let cv = canvasView else { return }
+        stampOverlay.setFace(face)
+        let mid = CGPoint(x: cv.bounds.midX, y: cv.bounds.midY)
+        stampOverlay.pageCenter = r.canvasPoint(fromViewPoint: mid, scale: cv.contentScaleFactor) / r.document.scale
+        stampOverlay.makeUpright()
+        updateStampIcon()
+        selectStamp()
+    }
+
+    /// The stamp tool, as Move: the brush stays selected underneath (the
+    /// last colour brush, if the sponge was in use), and the colour
+    /// controls set the stamp's ink.
+    private func selectStamp() {
+        if currentTool == .sponge { selectTool(lastColorTool) }
+        setMode(move: false, cut: false, stamp: true)
+        placeTray()
+        updateToolPalette()
+    }
+
+    /// The stamp's button shows the stamp picked (a seal before any is).
+    private func updateStampIcon() {
+        if let face = stampOverlay.face, let image = StampStore.image(of: face) {
+            let k = min(30 / max(image.size.width, 1), 30 / max(image.size.height, 1))
+            let size = CGSize(width: image.size.width * k, height: image.size.height * k)
+            let thumb = UIGraphicsImageRenderer(size: size).image { _ in
+                image.draw(in: CGRect(origin: .zero, size: size))
+            }.withRenderingMode(.alwaysTemplate)
+            stampButton.configuration?.image = thumb
+        } else {
+            stampButton.configuration?.image = UIImage(systemName: "seal")
+        }
+    }
+
+    /// A tap on the stamp: it prints in the current colour.
+    private func printStamp(pressure: Float) {
+        guard let r = renderer, let face = stampOverlay.face, editsEnabled, canvasShowing, stampMode,
+              !r.isRedrawing, !placing else { return }
+        let color = Self.linear(prefs[colorTarget]?.color ?? .black)
+        r.stamp(StampPrint(face: face, center: stampOverlay.pageCenter, rotation: stampOverlay.pageRotation,
+                           color: color, pressure: pressure, seed: Float.random(in: 0..<1)))
+        stampOverlay.flash()
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+    }
+
     /// The scissors: as Move, the brush stays selected underneath.
     private func selectCut() {
         setMode(move: false, cut: true)
@@ -1971,7 +2062,7 @@ final class CanvasViewController: UIViewController {
     /// A tool's button: another tool is selected with its tray showing; the
     /// selected one shows or hides its tray.
     private func toolButtonTapped(_ kind: ToolKind) {
-        if kind == currentTool && !moveMode && !cutMode {
+        if kind == currentTool && !moveMode && !cutMode && !stampMode {
             trayHidden.toggle()
             placeTray()
             updateToolPalette()
@@ -1996,7 +2087,7 @@ final class CanvasViewController: UIViewController {
             toolColumn.setCustomSpacing(-Self.trayTuck, after: rulerButton)
             toolColumn.sendSubviewToBack(guideTray)
         }
-        guard !moveMode, !cutMode,
+        guard !moveMode, !cutMode, !stampMode,
               let b = paletteButtons[currentTool], var at = toolColumn.arrangedSubviews.firstIndex(of: b) else { return }
         if !trayHidden {
             toolColumn.insertArrangedSubview(toolTray, at: at + 1)
@@ -2025,12 +2116,16 @@ final class CanvasViewController: UIViewController {
     }
 
     /// A piece still floating is placed before the tool changes.
-    private func setMode(move: Bool, cut: Bool) {
+    private func setMode(move: Bool, cut: Bool, stamp: Bool = false) {
         finishPlacing(apply: true)
         moveMode = move
         cutMode = cut
+        stampMode = stamp
         canvasView?.moveMode = move
         canvasView?.cutMode = cut
+        canvasView?.stampMode = stamp
+        stampOverlay.isHidden = !stamp
+        stampOverlay.refresh()
         // With the move or cut tool one finger drags or cuts, so only two
         // slide the page.
         panGesture?.minimumNumberOfTouches = move || cut ? 2 : 1
@@ -2333,13 +2428,13 @@ final class CanvasViewController: UIViewController {
     /// The brush palette fills the current tool's button.
     private func updateToolPalette() {
         let buttons: [(ToolKind?, UIButton)] = paletteButtons.map { ($0.key, $0.value) } +
-            [(nil, moveButton), (nil, cutButton)]
+            [(nil, moveButton), (nil, cutButton), (nil, stampButton)]
         rulerButton.accessibilityTraits = rulerOverlay.isShown ? [.button, .selected] : .button
         for (kind, b) in buttons {
-            let on = b === moveButton ? moveMode : b === cutButton ? cutMode
-                : (!moveMode && !cutMode && kind == currentTool)
+            let on = b === moveButton ? moveMode : b === cutButton ? cutMode : b === stampButton ? stampMode
+                : (!moveMode && !cutMode && !stampMode && kind == currentTool)
             b.accessibilityTraits = on ? [.button, .selected] : .button
-            if b === moveButton {
+            if b === moveButton || b === stampButton {
                 // Move has no picture: its icon on a blue fill, rounded by
                 // its mask (SidebarButton).
                 var config = b.configuration
@@ -2368,7 +2463,7 @@ final class CanvasViewController: UIViewController {
         guard now - lastPencilTap > 0.2 else { return }   // one tap, reported twice
         lastPencilTap = now
         guard UIPencilInteraction.preferredTapAction != .ignore,
-              !moveMode, !cutMode, Self.eraseSymbols[currentTool] != nil else { return }
+              !moveMode, !cutMode, !stampMode, Self.eraseSymbols[currentTool] != nil else { return }
         erasing.toggle()
         updateToolPalette()
         pushTool()
@@ -2700,7 +2795,7 @@ final class CanvasViewController: UIViewController {
         }
         vc.onDone = { [weak self] in
             self?.browser?.refresh()
-            if let self = self, self.currentTool == .oil, !self.moveMode, !self.cutMode { self.selectTool(.oil) }
+            if let self = self, self.currentTool == .oil, !self.moveMode, !self.cutMode, !self.stampMode { self.selectTool(.oil) }
         }
         present(vc, animated: true)
     }
@@ -4209,6 +4304,8 @@ extension CanvasViewController: UIGestureRecognizerDelegate {
     // radius of 20 to 40 points; the first cut-off, 30, turned most of
     // them away, so the eyedropper never started.)
     func gestureRecognizer(_ g: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        // Touches on the stamp move, turn or print it, not the page.
+        if let v = touch.view, v.isDescendant(of: stampOverlay) { return false }
         // A palm resting while the Pencil draws neither picks a colour nor
         // slides the page.
         guard g is UILongPressGestureRecognizer || g === panGesture else { return true }

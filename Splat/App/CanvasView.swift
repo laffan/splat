@@ -36,6 +36,9 @@ final class CanvasView: MTKView {
     /// outline; `onCut` gets it (view points) when the touch lifts.
     var cutMode = false { didSet { if !cutMode { clearLasso() } } }
     var onCut: (([CGPoint]) -> Void)?
+    /// The stamp tool: the Pencil does not draw (the stamp, over the
+    /// canvas, takes the touches that land on it).
+    var stampMode = false
     /// A stroke has begun on this canvas (the tool as it is now made it).
     var onStroke: (() -> Void)?
     private var lasso: [CGPoint]?
@@ -102,6 +105,7 @@ final class CanvasView: MTKView {
     var drawingEnabled = true
 
     private func accepts(_ t: UITouch) -> Bool {
+        if stampMode { return false }
         if !drawingEnabled && !moveMode && !cutMode { return false }
         #if targetEnvironment(simulator)
         return true

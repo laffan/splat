@@ -481,6 +481,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         case tear(Piece, MTLTexture, from: SIMD3<Float>, to: SIMD3<Float>, scale: Float)
         /// Cut marks as a picture, for a guide (k_pieceRaster).
         case pieceRaster(Piece, completion: (CGImage?) -> Void)
+        /// One press of a stamp (k_stamp).
+        case stamp(StampPrint)
     }
     private var edits: [Edit] = [.surface(.flat), .clear]
     private var needsFullComposite = true
@@ -611,7 +613,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         let names = ["k_paperInit", "k_canvasClear", "k_coarsePaper", "k_coarseClear", "k_pencil", "k_inkDeposit",
                      "k_inkFine", "k_inkCopy", "k_inkCoarse", "k_coarseCopy", "k_oilBrushLoad",
                      "k_oilBrush", "k_oilCanvas", "k_solvent", "k_dryAll", "k_composite", "k_shiftLayer",
-                     "k_liftPiece", "k_pieceFromImage", "k_placePiece", "k_tear", "k_pieceRaster"]
+                     "k_liftPiece", "k_pieceFromImage", "k_placePiece", "k_tear", "k_pieceRaster", "k_stamp"]
         for n in names {
             guard let f = lib.makeFunction(name: n) else {
                 throw NSError(domain: "Splat", code: 2,
@@ -842,6 +844,16 @@ final class Renderer: NSObject, MTKViewDelegate {
         if strokes.isActive { strokeEnded(nil) }
         document.recordDryTime(seconds, time: documentTime(CACurrentMediaTime()))
         enqueue(.dryTime(seconds))
+    }
+
+    /// Prints a stamp (`press` in reference pixels) and records it. Its ink
+    /// goes straight into the paper, taken as dry at once; Undo takes it
+    /// off again.
+    func stamp(_ press: StampPrint) {
+        guard replay == nil, canvasWidth > 0, moveShift == nil, piece == nil else { return }
+        if strokes.isActive { strokeEnded(nil) }
+        document.recordStamp(press, time: documentTime(CACurrentMediaTime()))
+        enqueue(.stamp(press))
     }
 
     func dryAll() {
@@ -2632,6 +2644,9 @@ final class Renderer: NSObject, MTKViewDelegate {
                     }
                 }
                 r.next += 1
+            case .stamp(let press, _):
+                enqueue(.stamp(press))
+                r.next += 1
             }
         }
     }
@@ -2866,6 +2881,9 @@ final class Renderer: NSObject, MTKViewDelegate {
                 encodePlace(cb, compute: &compute, piece: p, at: p.start, torn: false, outside: true)
             case .pieceAbort(let p):
                 encodePieceAbort(cb, compute: &compute, piece: p, now: now)
+            case .stamp(let press):
+                metrics?.touchdowns.removeAll()
+                encodeStamp(cb, compute: &compute, press)
             case .dry:
                 // Dry writes only possible wet oil/ink. Snapshot and bake the
                 // same domain; fibre moisture lives on the coarse grid.
@@ -4088,6 +4106,92 @@ final class Renderer: NSObject, MTKViewDelegate {
         if p.soluble { grid.forEachTile(rect) { solubleTiles.insert($0) } }
         // Its wet paint lands wet (and the sponge and Dry find it there).
         if p.oily { grid.forEachTile(rect) { oilTiles.insert($0) } }
+        grid.forEachTile(rect, margin: 1) { dirty.insert($0) }
+    }
+
+    // MARK: - Stamps
+
+    /// Stamp faces as textures (r8: 1 where the rubber is raised), by
+    /// stamp; the few used last are kept.
+    private var stampFaces: [(id: UUID, texture: MTLTexture)] = []
+
+    private func stampTexture(_ face: StampFace) -> MTLTexture? {
+        if let i = stampFaces.firstIndex(where: { $0.id == face.id }) {
+            let hit = stampFaces.remove(at: i)
+            stampFaces.append(hit)
+            return hit.texture
+        }
+        guard face.width > 0, face.height > 0, face.pixels.count >= face.width * face.height else { return nil }
+        let made = face.pixels.withUnsafeBytes { b in
+            uploadedTexture(.r8Unorm, face.width, face.height, bytes: b.baseAddress!, bytesPerRow: face.width)
+        }
+        guard let tex = made else { return nil }
+        stampFaces.append((face.id, tex))
+        if stampFaces.count > 6 { stampFaces.removeFirst() }
+        return tex
+    }
+
+    /// The same stamp always has the same nicks and wear (its id, 0...1).
+    private static func faceSeed(_ id: UUID) -> Float {
+        let u = id.uuid
+        let bits = UInt32(u.0) << 16 | UInt32(u.5) << 8 | UInt32(u.10)
+        return Float(bits) / 16_777_216
+    }
+
+    /// The face's corners on the canvas (canvas pixels), `margin` face
+    /// pixels out from its edge.
+    private func stampCorners(_ press: StampPrint, margin: Float) -> [SIMD2<Float>] {
+        let k = max(press.scale * document.scale, 1e-4)
+        let c = cos(press.rotation) * k, s = sin(press.rotation) * k
+        let h = SIMD2<Float>(Float(press.face.width), Float(press.face.height)) * 0.5 + margin
+        let centre = press.center * document.scale
+        return [SIMD2(-h.x, -h.y), SIMD2(h.x, -h.y), SIMD2(h.x, h.y), SIMD2(-h.x, h.y)].map { q in
+            centre + SIMD2(c * q.x - s * q.y, s * q.x + c * q.y)
+        }
+    }
+
+    private func encodeStamp(_ cb: MTLCommandBuffer, compute: inout MTLComputeCommandEncoder?, _ press: StampPrint) {
+        guard canvasWidth > 0 else { return }
+        // A level even when it lands off the canvas, so Undo here and in
+        // the document stay one to one.
+        openUndoLevel()
+        guard let face = stampTexture(press.face) else { return }
+        // The cut's wander reaches 4 face pixels past the drawn shape.
+        let pts = stampCorners(press, margin: 6)
+        let lo = pts.reduce(SIMD2<Float>(repeating: .infinity)) { pointwiseMin($0, $1) }
+        let hi = pts.reduce(SIMD2<Float>(repeating: -.infinity)) { pointwiseMax($0, $1) }
+        guard lo.x.isFinite, hi.x.isFinite, lo.y.isFinite, hi.y.isFinite else { return }
+        let rect = PixelRect(x0: max(Int(lo.x.rounded(.down)) - 2, 0), y0: max(Int(lo.y.rounded(.down)) - 2, 0),
+                             x1: min(Int(hi.x.rounded(.up)) + 2, canvasWidth),
+                             y1: min(Int(hi.y.rounded(.up)) + 2, canvasHeight))
+        guard !rect.isEmpty else { return }
+        pendingBlocks.clear()
+        blockGrid.forEachTile(rect) { pendingBlocks.insert($0) }
+        for b in pendingBlocks.indices { contentBlocks.insert(b) }
+        saveBlocks(cb: cb, compute: &compute)
+        if compute == nil { compute = cb.makeComputeCommandEncoder()! }
+        let enc = compute!
+        var S = SplatStampUniforms()
+        let k = max(press.scale * document.scale, 1e-4)
+        let c = cos(press.rotation) / k, s = sin(press.rotation) / k
+        S.center = press.center * document.scale
+        S.axisX = SIMD2<Float>(c, s)
+        S.axisY = SIMD2<Float>(-s, c)
+        S.size = SIMD2<Float>(Float(press.face.width), Float(press.face.height))
+        S.color = SIMD4<Float>(press.color, 1)
+        S.pressure = min(max(press.pressure, 0), 1)
+        S.grain = document.density
+        S.seed = press.seed
+        S.faceSeed = Self.faceSeed(press.face.id)
+        var tiles: [UInt32] = []
+        grid.forEachTile(rect) { tiles.append(grid.packed($0)) }
+        setUniforms(enc, uniforms())
+        enc.setBytes(&S, length: MemoryLayout<SplatStampUniforms>.stride, index: Int(BUF_STAMP))
+        enc.setTexture(face, index: Int(TEX_STAMP))
+        enc.setTexture(paper, index: Int(TEX_PAPER))
+        enc.setTexture(stain, index: Int(TEX_STAIN))
+        upload(tiles, to: enc, index: Int(BUF_TILES))
+        dispatchTiles(enc, "k_stamp", count: tiles.count)
         grid.forEachTile(rect, margin: 1) { dirty.insert($0) }
     }
 

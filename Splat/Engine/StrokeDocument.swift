@@ -436,6 +436,55 @@ public struct TearStroke: Equatable {
     }
 }
 
+/// A stamp made in the stampbox: its face, one byte per pixel (255 where
+/// the rubber is raised, 0 where it is cut away), drawn at most 400
+/// points square and kept at the screen's resolution (one face pixel to
+/// a reference pixel).
+/// Stamps are kept app-wide; a document keeps a copy of each face it
+/// printed, so it still opens where that stamp was deleted.
+public struct StampFace: Equatable {
+    public var id: UUID
+    public var width: Int
+    public var height: Int
+    public var pixels: [UInt8]
+
+    public init(id: UUID = UUID(), width: Int, height: Int, pixels: [UInt8]) {
+        self.id = id
+        self.width = width
+        self.height = height
+        self.pixels = pixels
+    }
+}
+
+/// One press of a stamp on the page.
+public struct StampPrint {
+    public var face: StampFace
+    /// Where the face's centre lands, in reference pixels.
+    public var center: SIMD2<Float>
+    /// Radians, as the page turns.
+    public var rotation: Float
+    /// Reference pixels per face pixel (stamps are not scaled: 1).
+    public var scale: Float
+    /// The ink, linear RGB.
+    public var color: SIMD3<Float>
+    /// How hard it was pressed, 0...1.
+    public var pressure: Float
+    /// This print's own grit and rocking, 0...1: the same seed always
+    /// prints the same way.
+    public var seed: Float
+
+    public init(face: StampFace, center: SIMD2<Float>, rotation: Float, scale: Float = 1,
+                color: SIMD3<Float>, pressure: Float, seed: Float) {
+        self.face = face
+        self.center = center
+        self.rotation = rotation
+        self.scale = scale
+        self.color = color
+        self.pressure = pressure
+        self.seed = seed
+    }
+}
+
 public enum DocumentEvent {
     case stroke(RecordedStroke)
     case dry(time: Double)
@@ -460,6 +509,9 @@ public enum DocumentEvent {
     /// `to.center`. What `tears` took off the piece is not placed (it
     /// leaves the page), and a copy's original goes back whole.
     case lift(outline: [SIMD2<Float>], to: Placement, mode: LiftMode, tears: [TearStroke], time: Double)
+    /// The stamp tool: one print, inked straight into the paper (stamp ink
+    /// is taken as dry at once; nothing else dries).
+    case stamp(StampPrint, time: Double)
 
     /// Document time at which the event starts.
     public var time: Double {
@@ -471,6 +523,7 @@ public enum DocumentEvent {
         case .move(_, let t): return t
         case .image(_, _, _, let t): return t
         case .lift(_, _, _, _, let t): return t
+        case .stamp(_, let t): return t
         }
     }
 
@@ -631,6 +684,11 @@ public final class StrokeDocument {
         append(.lift(outline: outline, to: placement, mode: mode, tears: tears, time: time), undoable: true)
     }
 
+    public func recordStamp(_ press: StampPrint, time: Double) {
+        endStroke()
+        append(.stamp(press, time: time), undoable: true)
+    }
+
     public func recordDryTime(_ seconds: Float?, time: Double) {
         endStroke()
         append(.dryTime(seconds: seconds, time: time), undoable: false)
@@ -781,6 +839,9 @@ public final class StrokeDocument {
                 }
                 doc.append(.lift(outline: outline.map { $0 - origin }, to: to, mode: mode, tears: moved,
                                  time: time), undoable: false)
+            case .stamp(var press, let time):
+                press.center -= origin
+                doc.append(.stamp(press, time: time), undoable: false)
             }
         }
         doc.resetUndoToEnd()
@@ -860,9 +921,11 @@ extension StrokeDocument {
     // the kind's bits above 32 as a byte after each surface kind.
     // 13: pieces cropped by their side handles (a style's flag 0x80, see
     // write(_ style:)).
+    // 14: stamps (event 14: a print, with its face the first time that
+    // face is printed in the file; see write(_ print:)).
     // A document with no tears is still written as version 5, so the
     // versions before tearing still open it.
-    private static let fileVersion: UInt32 = 13
+    private static let fileVersion: UInt32 = 14
 
     public enum FileError: Error { case notADocument, newerVersion, damaged }
 
@@ -917,7 +980,11 @@ extension StrokeDocument {
             default: return false
             }
         }
-        let version: UInt32 = cropped ? 13 : graded ? 12 : faded ? 11 : shaped ? 10 : wet || overlapping ? 9 : styled ? 8 : torn ? 7 : 5
+        let stamped = events.contains { e in
+            if case .stamp = e { return true }
+            return false
+        }
+        let version: UInt32 = stamped ? 14 : cropped ? 13 : graded ? 12 : faded ? 11 : shaped ? 10 : wet || overlapping ? 9 : styled ? 8 : torn ? 7 : 5
         func writeSurface(_ k: Int) {
             w.i32(Int32(truncatingIfNeeded: k))
             if version >= 11 { w.u8(UInt8(truncatingIfNeeded: (k >> 32) & 0xFF)) }
@@ -934,6 +1001,7 @@ extension StrokeDocument {
         w.f32(scale); w.f32(density)
         w.f64(elapsed)
         w.u32(UInt32(events.count))
+        var facesWritten = Set<UUID>()
         for e in events {
             switch e {
             case .stroke(let s):
@@ -989,6 +1057,11 @@ extension StrokeDocument {
                 for p in outline { w.f32(p.x); w.f32(p.y) }
                 if !tears.isEmpty { Self.write(tears, to: &w) }
                 w.f64(time)
+            case .stamp(let press, let time):
+                w.u8(14)
+                Self.write(press, to: &w, faceWritten: facesWritten.contains(press.face.id))
+                facesWritten.insert(press.face.id)
+                w.f64(time)
             }
         }
         return w.data
@@ -1022,6 +1095,7 @@ extension StrokeDocument {
         doc.dryTime = dry.isNaN ? nil : dry
         doc.elapsed = elapsed
         let count = Int(try r.u32())
+        var faces: [UUID: StampFace] = [:]
         for _ in 0..<count {
             let tag = try r.u8()
             switch tag {
@@ -1094,6 +1168,10 @@ extension StrokeDocument {
                 let tears = tag >= 9 ? try readTears(&r, scaled: version >= 7) : []
                 doc.append(.lift(outline: outline, to: to, mode: mode, tears: tears, time: try r.f64()),
                            undoable: false)
+            case 14:
+                guard version >= 14 else { throw FileError.damaged }
+                let press = try readStamp(&r, faces: &faces)
+                doc.append(.stamp(press, time: try r.f64()), undoable: false)
             default:
                 throw FileError.damaged
             }
@@ -1105,6 +1183,48 @@ extension StrokeDocument {
 }
 
 extension StrokeDocument {
+    /// A u8: 0 when the face follows (its id, 16 bytes, its width and
+    /// height, 2 u32, then its pixels, a byte each, row by row), 1 when
+    /// an earlier print in the file gave it (its id follows). Then the
+    /// centre (2 f32), rotation, scale, colour (3 f32), pressure and seed
+    /// (f32 each).
+    fileprivate static func write(_ p: StampPrint, to w: inout ByteWriter, faceWritten: Bool) {
+        w.u8(faceWritten ? 1 : 0)
+        withUnsafeBytes(of: p.face.id.uuid) { w.data.append(contentsOf: $0) }
+        if !faceWritten {
+            w.u32(UInt32(p.face.width)); w.u32(UInt32(p.face.height))
+            w.data.append(contentsOf: p.face.pixels)
+        }
+        for v in [p.center.x, p.center.y, p.rotation, p.scale, p.color.x, p.color.y, p.color.z,
+                  p.pressure, p.seed] { w.f32(v) }
+    }
+
+    fileprivate static func readStamp(_ r: inout ByteReader, faces: inout [UUID: StampFace]) throws -> StampPrint {
+        let kind = try r.u8()
+        let idBytes = try r.bytes(16)
+        let id = UUID(uuid: idBytes.withUnsafeBytes { $0.loadUnaligned(as: uuid_t.self) })
+        let face: StampFace
+        switch kind {
+        case 0:
+            let width = Int(try r.u32()), height = Int(try r.u32())
+            guard width > 0, height > 0, width <= 4096, height <= 4096, width * height <= r.remaining else {
+                throw FileError.damaged
+            }
+            face = StampFace(id: id, width: width, height: height, pixels: try r.bytes(width * height))
+            faces[id] = face
+        case 1:
+            guard let known = faces[id] else { throw FileError.damaged }
+            face = known
+        default:
+            throw FileError.damaged
+        }
+        var v: [Float] = []
+        for _ in 0..<9 { v.append(try r.f32()) }
+        guard v.allSatisfy({ $0.isFinite }), v[3] > 0 else { throw FileError.damaged }
+        return StampPrint(face: face, center: SIMD2(v[0], v[1]), rotation: v[2], scale: v[3],
+                          color: SIMD3(v[4], v[5], v[6]), pressure: v[7], seed: v[8])
+    }
+
     fileprivate static func write(_ p: Placement, to w: inout ByteWriter) {
         w.f32(p.center.x); w.f32(p.center.y); w.f32(p.scale); w.f32(p.rotation)
     }

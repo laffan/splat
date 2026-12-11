@@ -26,6 +26,7 @@
 		C1A0B2C3D4E5F60718293A47 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = C1A0B2C3D4E5F60718293A48 /* Assets.xcassets */; };
 		D2B1C3A4E5F60718293A4B51 /* LayeredScrap.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2B1C3A4E5F60718293A4B52 /* LayeredScrap.swift */; };
 		D2B1C3A4E5F60718293A4B53 /* LayersPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2B1C3A4E5F60718293A4B54 /* LayersPanel.swift */; };
+		E3C2D4B5F6A70819203A4B61 /* Stampbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3C2D4B5F6A70819203A4B62 /* Stampbox.swift */; };
 		D2B1C3A4E5F60718293A4B55 /* PSDCodec.c in Sources */ = {isa = PBXBuildFile; fileRef = D2B1C3A4E5F60718293A4B56 /* PSDCodec.c */; };
 /* End PBXBuildFile section */
 
@@ -54,6 +55,7 @@
 		C1A0B2C3D4E5F60718293A48 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		D2B1C3A4E5F60718293A4B52 /* LayeredScrap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "LayeredScrap.swift"; sourceTree = "<group>"; };
 		D2B1C3A4E5F60718293A4B54 /* LayersPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "LayersPanel.swift"; sourceTree = "<group>"; };
+		E3C2D4B5F6A70819203A4B62 /* Stampbox.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Stampbox.swift"; sourceTree = "<group>"; };
 		D2B1C3A4E5F60718293A4B56 /* PSDCodec.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "PSDCodec.c"; sourceTree = "<group>"; };
 		D2B1C3A4E5F60718293A4B57 /* PSDCodec.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "PSDCodec.h"; sourceTree = "<group>"; };
 		D2B1C3A4E5F60718293A4B58 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "Info.plist"; sourceTree = "<group>"; };
@@ -111,6 +113,7 @@
 				C1A0B2C3D4E5F60718293A44 /* DocumentBrowser.swift */,
 				D2B1C3A4E5F60718293A4B52 /* LayeredScrap.swift */,
 				D2B1C3A4E5F60718293A4B54 /* LayersPanel.swift */,
+				E3C2D4B5F6A70819203A4B62 /* Stampbox.swift */,
 			);
 			path = App;
 			sourceTree = "<group>";
@@ -229,6 +232,7 @@
 				C1A0B2C3D4E5F60718293A45 /* ColorWheel.swift in Sources */,
 				D2B1C3A4E5F60718293A4B51 /* LayeredScrap.swift in Sources */,
 				D2B1C3A4E5F60718293A4B53 /* LayersPanel.swift in Sources */,
+				E3C2D4B5F6A70819203A4B61 /* Stampbox.swift in Sources */,
 				D2B1C3A4E5F60718293A4B55 /* PSDCodec.c in Sources */,
 				A7E195D21058EE6BD8FA46DA /* Kernels.metal in Sources */,
 			);
