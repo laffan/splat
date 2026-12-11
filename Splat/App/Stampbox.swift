@@ -4,6 +4,7 @@
 // (StampOverlay), in the guides' blue, dragged and turned, then tapped to
 // print.
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
 
 // MARK: - The stamps
 
@@ -126,6 +127,7 @@ final class StampEditorView: UIView {
         layer.borderWidth = 1
         layer.borderColor = UIColor(white: 0.75, alpha: 1).cgColor
         accessibilityLabel = "Stamp drawing area"
+        addGestureRecognizer(PenHold(target: nil, action: nil))
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
@@ -233,6 +235,43 @@ final class StampEditorView: UIView {
         }
         return StampFace(width: w, height: h, pixels: out)
     }
+}
+
+/// Takes a touch on the drawing area for itself the moment it lands, so
+/// the sheet the stampbox sits in never reads a stroke as a drag to move
+/// or close it. It draws nothing: the view's own touch handling does, and
+/// still gets every touch.
+private final class PenHold: UIGestureRecognizer {
+    override init(target: Any?, action: Selector?) {
+        super.init(target: target, action: action)
+        cancelsTouchesInView = false
+        delaysTouchesBegan = false
+        delaysTouchesEnded = false
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        if state == .possible { state = .began }
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        if state == .began || state == .changed { state = .changed }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        if state == .began || state == .changed { state = .ended } else { state = .failed }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        state = .cancelled
+    }
+
+    /// Every other gesture on the way (the sheet's drag among them) waits
+    /// for this one to fail, which it never does on the drawing area.
+    override func shouldBeRequiredToFail(by other: UIGestureRecognizer) -> Bool {
+        other.view !== view
+    }
+
+    override func canBePrevented(by other: UIGestureRecognizer) -> Bool { false }
 }
 
 // MARK: - The stampbox
