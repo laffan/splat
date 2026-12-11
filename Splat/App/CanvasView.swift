@@ -397,8 +397,8 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
     private var knob: CGPoint?
     private var repeatHandles: [CGPoint] = []
     /// The crop handles, at the middle of each side (top, right, bottom,
-    /// left), in view points; none while tearing, with copies, or for the
-    /// guide being moved.
+    /// left), in view points; none while tearing or for the guide being
+    /// moved.
     private var cropHandles: [CGPoint] = []
     private var startCrop = SIMD4<Float>(0, 0, 1, 1)
     private enum Grab {
@@ -1190,8 +1190,10 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         let handles = CGMutablePath()
         for p in corners { handles.addEllipse(in: CGRect(x: p.x - 6, y: p.y - 6, width: 12, height: 12)) }
         handles.addEllipse(in: CGRect(x: k.x - 7, y: k.y - 7, width: 14, height: 14))
-        // The crop handles: a short bar at the middle of each side, along it.
-        if !editingGuide, copies.count <= 1 {
+        // The crop handles: a short bar at the middle of each side, along
+        // it. With copies too: each copy is cropped the same, and the grid
+        // closes up to the part kept.
+        if !editingGuide {
             for i in 0..<4 {
                 let a = corners[i], b = corners[(i + 1) % 4]
                 let m = CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)
@@ -1476,7 +1478,7 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
     /// copies, the piece and the corner copies.
     private func dragCopy(column i: Int, row j: Int, by d: CGPoint) {
         guard let r = renderer, var style = r.pieceStyle, var g = startGrid,
-              let share = r.pieceShare(fromViewMove: d, at: grabStart, scale: viewScale) else { return }
+              let share = r.pieceShare(fromViewMove: d, at: grabStart, scale: viewScale, ofTile: true) else { return }
         switch g.mode {
         case .transform:
             g.stretch(column: i, row: j, by: share)

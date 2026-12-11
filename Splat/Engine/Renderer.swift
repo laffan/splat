@@ -1062,17 +1062,38 @@ final class Renderer: NSObject, MTKViewDelegate {
         /// Its colour change and repeats (the transform tools): shown while
         /// it floats and applied where it is placed.
         var style = PieceStyle()
-        /// The grid its copies' offsets were last worked out for, and them.
+        /// The grid and tile size its copies' offsets were last worked out
+        /// for, and them.
         private var warpGrid: PieceGrid?
+        private var warpTile: SIMD2<Float>?
         private var warpOffsets: [SIMD2<Float>]?
 
+        /// What its crop keeps, piece pixels from its middle (all of it
+        /// when it is not cropped): the tile its grid of copies repeats.
+        var tileBox: (lo: SIMD2<Float>, hi: SIMD2<Float>) {
+            let h = size * 0.5
+            guard let k = style.crop else { return (-h, h) }
+            return (-h + SIMD2<Float>(k.x, k.y) * size, -h + SIMD2<Float>(k.z, k.w) * size)
+        }
+
+        /// The tile's width and height in piece pixels: the copies are laid
+        /// this far apart (and their gaps, lean and pins measured in it),
+        /// so a cropped piece repeats as cropped, edge to edge.
+        var tileSize: SIMD2<Float> {
+            let b = tileBox
+            return pointwiseMax(b.hi - b.lo, SIMD2<Float>(repeating: 1))
+        }
+
         /// Each copy's offset off its grid (piece pixels, row by row), nil
-        /// when none is off it. Worked out again only when the grid changes.
+        /// when none is off it. Worked out again only when the grid or the
+        /// crop changes.
         func copyWarp() -> [SIMD2<Float>]? {
             guard let g = style.grid, g.count > 1 else { return nil }
-            if warpGrid != g {
+            let tile = tileSize
+            if warpGrid != g || warpTile != tile {
                 warpGrid = g
-                warpOffsets = g.warpOffsets(size: size)
+                warpTile = tile
+                warpOffsets = g.warpOffsets(size: tile)
             }
             return warpOffsets
         }
@@ -1086,7 +1107,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             var k = 0
             for j in g.rows {
                 for i in g.columns {
-                    out.append((i, j, g.latticePosition(column: i, row: j, size: size) + (warp?[k] ?? .zero)))
+                    out.append((i, j, g.latticePosition(column: i, row: j, size: tileSize) + (warp?[k] ?? .zero)))
                     k += 1
                 }
             }
@@ -1516,12 +1537,13 @@ final class Renderer: NSObject, MTKViewDelegate {
         func onCanvas(_ q: SIMD2<Float>) -> CGPoint {
             viewPoint(fromCanvasPoint: pose.center + SIMD2(c * q.x - s * q.y, s * q.x + c * q.y), scale: scale)
         }
-        let h = p.size * 0.5
+        // Each copy as cropped, like the piece.
+        let (lo, hi) = p.tileBox
         return p.copyPositions().map { k in
             let q = k.at
-            return PieceCopyOnScreen(column: k.column, row: k.row, centre: onCanvas(q),
-                                     corners: [onCanvas(q + SIMD2(-h.x, -h.y)), onCanvas(q + SIMD2(h.x, -h.y)),
-                                               onCanvas(q + SIMD2(h.x, h.y)), onCanvas(q + SIMD2(-h.x, h.y))])
+            return PieceCopyOnScreen(column: k.column, row: k.row, centre: onCanvas(q + (lo + hi) * 0.5),
+                                     corners: [onCanvas(q + SIMD2(lo.x, lo.y)), onCanvas(q + SIMD2(hi.x, lo.y)),
+                                               onCanvas(q + SIMD2(hi.x, hi.y)), onCanvas(q + SIMD2(lo.x, hi.y))])
         }
     }
 
@@ -1532,12 +1554,13 @@ final class Renderer: NSObject, MTKViewDelegate {
               let w = p.copyWarp() else { return .zero }
         let k = (row - g.rows.lowerBound) * g.columns.count + (column - g.columns.lowerBound)
         guard k < w.count else { return .zero }
-        return w[k] / pointwiseMax(p.size, SIMD2<Float>(repeating: 1))
+        return w[k] / p.tileSize
     }
 
     /// A move on screen (view points) as a move on the floating piece's
-    /// axes, as a share of its width and height.
-    func pieceShare(fromViewMove d: CGPoint, at p: CGPoint, scale: CGFloat) -> SIMD2<Float>? {
+    /// axes, as a share of its width and height (`ofTile`: of the part its
+    /// crop keeps, the unit its grid of copies is measured in).
+    func pieceShare(fromViewMove d: CGPoint, at p: CGPoint, scale: CGFloat, ofTile: Bool = false) -> SIMD2<Float>? {
         guard let pc = piece, pc.ready else { return nil }
         let v = canvasPoint(fromViewPoint: CGPoint(x: p.x + d.x, y: p.y + d.y), scale: scale)
             - canvasPoint(fromViewPoint: p, scale: scale)
@@ -1545,7 +1568,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         let k = 1 / max(pose.scale, 1e-4)
         let c = cos(pose.rotation), s = sin(pose.rotation)
         let local = SIMD2<Float>(c * v.x + s * v.y, -s * v.x + c * v.y) * k
-        return local / pointwiseMax(pc.size, SIMD2<Float>(repeating: 1))
+        return local / (ofTile ? pc.tileSize : pointwiseMax(pc.size, SIMD2<Float>(repeating: 1)))
     }
 
     /// Places the floating piece where it sits, as one step Undo takes back.
@@ -1811,17 +1834,15 @@ final class Renderer: NSObject, MTKViewDelegate {
         let pose = pose ?? p.pose
         let c = cos(pose.rotation) * pose.scale, s = sin(pose.rotation) * pose.scale
         let h = p.size * 0.5
-        var lo = -h, hi = h
-        if cropped, let k = p.style.crop, (grid?.count ?? 1) <= 1 {
-            lo = -h + SIMD2<Float>(k.x, k.y) * p.size
-            hi = -h + SIMD2<Float>(k.z, k.w) * p.size
-        }
+        // The piece, or only its crop; each copy the same.
+        let box = cropped ? p.tileBox : (lo: -h, hi: h)
+        var lo = box.lo, hi = box.hi
         if let g = grid, g.count > 1 {
             // The box round every copy, on the piece's axes.
-            let at = g == p.style.grid ? p.copyPositions().map { $0.at } : g.copyPositions(size: p.size)
+            let at = g == p.style.grid ? p.copyPositions().map { $0.at } : g.copyPositions(size: p.tileSize)
             for q in at {
-                lo = pointwiseMin(lo, q - h)
-                hi = pointwiseMax(hi, q + h)
+                lo = pointwiseMin(lo, q + box.lo)
+                hi = pointwiseMax(hi, q + box.hi)
             }
         }
         return [SIMD2(lo.x, lo.y), SIMD2(hi.x, lo.y), SIMD2(hi.x, hi.y), SIMD2(lo.x, hi.y)].map { q in
@@ -1864,7 +1885,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             P.hue = p.style.hue
             P.tint = p.style.tint
             if let g = p.style.grid, g.count > 1 {
-                let steps = g.steps(size: p.size)
+                let steps = g.steps(size: p.tileSize)
                 P.stepX = steps.x
                 P.stepY = steps.y
                 P.grid = SIMD4<Int32>(Int32(g.columns.lowerBound), Int32(g.rows.lowerBound),
