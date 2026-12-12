@@ -3372,7 +3372,7 @@ final class CanvasViewController: UIViewController {
     /// The page thumbnails and + in the top bar; hidden for a scrap.
     private func refreshPageStrip() {
         for v in pageStack.arrangedSubviews { v.removeFromSuperview() }
-        // The mixing tray makes room for the pages, or takes it back.
+        // The row makes room for the pages, or takes it back.
         defer { view.setNeedsLayout() }
         guard let r = renderer, let n = library.notebook(ofPage: r.latestDocument.id) else {
             pageStrip.isHidden = true
