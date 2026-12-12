@@ -870,7 +870,7 @@ final class CanvasViewController: UIViewController {
             let c = b.color + [0, 0, 0]
             let image = ToolArt.strip(ToolArt.name(kind, index: pick.index), width: reach, tipInset: Self.tipIn,
                                       color: kind == .sponge ? nil : SIMD3<Float>(c[0], c[1], c[2]),
-                                      flipped: false, scale: pick.scale)
+                                      flipped: false, scale: pick.scale, look: ToolArt.Look.of(b))
             return RecentBrushesViewController.Row(image: image, title: Self.toolNames[kind] ?? "Tool",
                                                    summary: b.summary,
                                                    color: kind == .sponge ? nil : b.uiColor,
@@ -1532,32 +1532,39 @@ final class CanvasViewController: UIViewController {
     /// Draws each pictured button for what it shows now: the tool's size
     /// picture whose tip is as wide as its mark (drawn a little larger or
     /// smaller to match, see ToolArt.pick), its tip in its colour (not the
-    /// sponge's), turned round while its other end is in use, and pulled
-    /// out when selected. Only the ones that changed are drawn again.
+    /// sponge's) as its settings have it (ToolArt.Look), turned round while
+    /// its other end is in use, and pulled out when selected. Only the
+    /// ones that changed are drawn again.
     private func refreshToolArt() {
-        var items: [(UIButton, String, SIMD3<Float>?, Bool, Bool, CGFloat)] = []
+        var items: [(UIButton, String, SIMD3<Float>?, Bool, Bool, CGFloat, ToolArt.Look?)] = []
         for kind in Self.toolOrder {
             guard let b = paletteButtons[kind], let p = prefs[kind] else { continue }
             let pick = ToolArt.pick(kind, width: markWidth(radius: p.radius))
             let on = brushActive && kind == currentTool
             let flipped = on && erasing && Self.eraseSymbols[kind] != nil
             items.append((b, ToolArt.name(kind, index: pick.index), kind == .sponge ? nil : Self.srgb(p.color),
-                          flipped, on, pick.scale))
+                          flipped, on, pick.scale, look(kind, p)))
         }
-        items.append((cutButton, "tool-cut", nil, false, cutMode, 1))
-        items.append((rulerButton, rulerOverlay.kind.artName, nil, false, rulerOverlay.isShown, 1))
-        items.append((stampButton, "tool-stamp", nil, false, stampMode, 1))
-        for (b, name, color, flipped, on, scale) in items {
+        items.append((cutButton, "tool-cut", nil, false, cutMode, 1, nil))
+        items.append((rulerButton, rulerOverlay.kind.artName, nil, false, rulerOverlay.isShown, 1, nil))
+        items.append((stampButton, "tool-stamp", nil, false, stampMode, 1, nil))
+        for (b, name, color, flipped, on, scale, look) in items {
             let c = color.map { "\(Int(($0.x * 63).rounded())),\(Int(($0.y * 63).rounded())),\(Int(($0.z * 63).rounded()))" } ?? "-"
-            let key = "\(name) \(c) \(flipped) \(on) \(Int((scale * 100).rounded()))"
+            let key = "\(name) \(c) \(flipped) \(on) \(Int((scale * 100).rounded())) \(look?.key ?? "-")"
             let id = ObjectIdentifier(b)
             guard artHeights[id] != nil, artDrawn[id] != key,
                   let image = ToolArt.strip(name, width: Self.sidebarWidth, tipInset: on ? Self.tipOut : Self.tipIn,
-                                            color: color, flipped: flipped, scale: scale) else { continue }
+                                            color: color, flipped: flipped, scale: scale, look: look) else { continue }
             artDrawn[id] = key
             b.configuration?.image = image.withRenderingMode(.alwaysOriginal)
             artHeights[id]?.constant = image.size.height
         }
+    }
+
+    /// What a tool's picture shows of these settings (see ToolArt.Look).
+    private func look(_ kind: ToolKind, _ p: ToolPrefs) -> ToolArt.Look? {
+        ToolArt.Look.of(kind, load: p.load, water: p.water, density: p.paintDensity,
+                        hardness: p.hardness, soluble: p.soluble)
     }
 
     /// A brush's mark across, in points on screen (its radius is in screen
@@ -2005,7 +2012,7 @@ final class CanvasViewController: UIViewController {
                 config.image = ToolArt.strip(ToolArt.name(kind, index: pick.index), width: Self.sidebarWidth,
                                              tipInset: Self.tipIn,
                                              color: kind == .sponge ? nil : SIMD3<Float>(c[0], c[1], c[2]),
-                                             flipped: false, scale: pick.scale)?
+                                             flipped: false, scale: pick.scale, look: ToolArt.Look.of(preset))?
                     .withRenderingMode(.alwaysOriginal)
                 config.contentInsets = .zero
                 config.background.backgroundColor = .clear
