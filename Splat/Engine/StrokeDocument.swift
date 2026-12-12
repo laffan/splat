@@ -746,6 +746,9 @@ public final class StrokeDocument {
         ids.remove(at: i)
     }
 
+    /// Whether Undo has something to take back.
+    public var canUndo: Bool { !undoable.isEmpty }
+
     /// Whether Redo has something to put back.
     public var canRedo: Bool { !redoable.isEmpty }
 

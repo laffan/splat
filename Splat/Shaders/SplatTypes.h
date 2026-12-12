@@ -190,8 +190,7 @@ typedef struct {
     float swirl;            // eddies in a puddle that stir ink dropped in, px / s
     float frontRate;        // how fast a wet front advances onto dry paper (dry time), 1 = natural
     float feather;          // how strongly the fibres steer wet fronts and ink in water (branching)
-    float tray;             // 1: the mixing tray (ink stays in the water, and a brush lifts any
-                            // that lodged back into it, so it can always be mixed)
+    float padS1;
     float padS2;
 } SplatSurfaceParams;       // 80 bytes
 
@@ -209,8 +208,7 @@ typedef struct {
     float paintDensity;     // oil: 0 = soft paint that levels smooth .. 1 = stiff impasto
     float shape;            // sponge: outline, 0 = roughly round, 1 = roughly square, 2 = torn
     float erase;            // 1: the pencil and ink take away instead of laying down, the oil brush carries solvent
-    float neat;             // ink: 1 = full strength whatever `water` (the mixing tray), which then
-                            // sets only how much liquid the brush lays, not how dilute it is
+    float padT1;
     float hardness;         // pencil grade, 0 = 8B .. 1 = 6H (splat::pencilGrade); below 0 the pencil
                             // as it was before grades (strokes older versions recorded)
     float padT3;
@@ -256,18 +254,17 @@ typedef struct {
     float floating;          // 1 while a piece floats over the canvas (textures 3 to 6, and its
                              // tear in 8, bound)
     float backdrop;          // 1: the canvas holds marks only (on white, alpha = cover), laid
-                             // over texture 7, a picture under the canvas (the mixing tray)
+                             // over texture 7, a picture under the canvas (the background sheet)
     // Canvas pixel -> piece pixel while floating: (dot(axisX, p - center),
     // dot(axisY, p - center)) + size / 2.
     simd_float2 pieceCenter;
     simd_float2 pieceAxisX;
     simd_float2 pieceAxisY;
     simd_float2 pieceSize;
-    // The mixing tray's well (canvas pixels: x0, y0, x1, y1) with its
-    // corner radius; marks outside it (on the rim) are not shown. Off
-    // when wellRadius is 0.
-    simd_float4 well;
-    float wellRadius;
+    // What shows past the canvas's edge (premultiplied): the gutter's
+    // grey, or clear where the background sheet lies under the canvas.
+    simd_float4 gutter;
+    float padD1;
     float layers;            // 1: a layered scrap; while moving, texture 12 (the layers over
                              // the open one, premultiplied) is laid over the dragged marks
     // The page turned on screen (cos, sin of the clockwise turn) about
@@ -446,7 +443,7 @@ static inline SplatSurfaceParams SplatPaperSurface(int kind)
     p.swirl = 25.0f;
     p.frontRate = 1.0f;
     p.feather = 1.0f;
-    p.tray = p.padS2 = 0.0f;
+    p.padS1 = p.padS2 = 0.0f;
     return p;
 }
 

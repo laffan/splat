@@ -671,38 +671,6 @@ SPL_INLINE float inkTerrain(float paperH, float dryH, float oilV, SplatSurfacePa
 // increases that volume while displacing stock ink from the brush belly.
 SPL_INLINE float inkWaterMultiplier(float wash) { return 0.52f + 2.65f * wash; }
 SPL_INLINE float inkPigmentLoad(float wash) { return 0.075f + 0.925f * sq(1.0f - wash); }
-// The pigment a brush carries for its water: as inkPigmentLoad, or for neat
-// ink (the mixing tray) as much more as the water is more, so it is as
-// strong as straight ink however freely it flows.
-SPL_INLINE float inkPigmentFor(float wash, float neat)
-{
-    return neat > 0.5f ? inkWaterMultiplier(wash) / inkWaterMultiplier(0.0f) : inkPigmentLoad(wash);
-}
-
-// The mixing tray keeps its ink wet in a pool, so the pigment in a pixel
-// is the pool's concentration times its depth. Shown as it is, a pool
-// filled by stroke after stroke goes black however light the colour; a
-// palette shows the mix, not how deep it stands. So the tray shows the
-// pigment of at most a straight-ink film (the depth at which neat ink is
-// exactly the tool's colour), and less in a thin film, so a light touch
-// still shows lighter.
-SPL_CONSTANT float INK_TRAY_DEPTH = 0.52f;   // inkWaterMultiplier(0)
-SPL_INLINE float3 inkTrayShown(float3 susp, float water)
-{
-    return susp * min(1.0f, INK_TRAY_DEPTH / max(water, 1e-4f));
-}
-
-// The mixing tray's pool after a brush pours into it (rgb pigment, a
-// water): past the depth a brush can hold up, the mix overflows and runs
-// off (all of it in proportion), so its concentration tends to the brush's
-// own instead of the pigment piling up in water that can rise no more.
-// Returns the share kept (1: nothing ran off).
-SPL_INLINE float inkTrayKeep(float water, float wash)
-{
-    float cap = INK_HCAP * (0.48f + saturate(wash));
-    return water > cap ? cap / water : 1.0f;
-}
-
 // Liquid a brush carries (0..1): stock ink or clear water, whichever the
 // sliders ask for more of. Load sets how much of that liquid is ink.
 SPL_INLINE float inkLiquid(SplatToolParams T) { return max(saturate(T.load), saturate(T.water)); }
@@ -716,7 +684,7 @@ SPL_INLINE float inkStockShare(SplatToolParams T)
 SPL_INLINE float3 inkLoadConcentration(SplatToolParams T)
 {
     float wash = saturate(T.water);
-    return inkDensity(T.color.xyz) * (inkPigmentFor(wash, T.neat) * inkStockShare(T) / inkWaterMultiplier(wash));
+    return inkDensity(T.color.xyz) * (inkPigmentLoad(wash) * inkStockShare(T) / inkWaterMultiplier(wash));
 }
 
 // Smooth random value along one dimension (0..1), for hair patterns.
@@ -1017,8 +985,7 @@ SPL_INLINE InkDeposit inkBrushDeposit(float2 x, SplatDab d, SplatToolParams T,
     // brush cannot keep laying down pigment indefinitely.
     float travel = 0.62f * min(d.ds / r, 1.0f);
     float dwell = (7.0f + 23.0f * p) * d.dt;
-    // On the mixing tray the pool overflows instead (inkTrayKeep).
-    float room = S.tray > 0.5f ? 1.0f : saturate(1.0f - existing / (INK_HCAP * (0.48f + wash)));
+    float room = saturate(1.0f - existing / (INK_HCAP * (0.48f + wash)));
     float transfer = (travel + dwell) * charge * prof * mask;
 
     // Brush presence: hairs carry unequal amounts of ink and press some of
@@ -1032,7 +999,7 @@ SPL_INLINE InkDeposit inkBrushDeposit(float2 x, SplatDab d, SplatToolParams T,
     // concentrated along the bristle bundles as fresh water runs past it.
     float hollow = S.tooth * (0.5f - paperH);
     float belly = 1.0f + wash * (0.25f * hollow - 0.28f * along) + 0.35f * lines * hair;
-    float pigment = inkPigmentFor(wash, T.neat) * inkStockShare(T)
+    float pigment = inkPigmentLoad(wash) * inkStockShare(T)
                   * (1.0f + wash * (0.64f * (bundle - 0.5f) + 0.24f * along))
                   * max(1.0f + 1.9f * lines * hair, 0.0f);
     out.water = transfer * inkWaterMultiplier(wash) * belly * room;
@@ -1040,8 +1007,7 @@ SPL_INLINE InkDeposit inkBrushDeposit(float2 x, SplatDab d, SplatToolParams T,
     // concentrated pigment directly into that water without raising the bead.
     float laid = transfer * pigment * mix(0.65f, 1.0f, room);
     // Hairs touching the paper (not riding on a deep pool) stain it directly.
-    // On the mixing tray all of it goes into the water, to stay workable.
-    float pressed = lines * (0.30f + 0.25f * p) * smoothstep(-0.15f, 0.25f, hair) * room * (1.0f - S.tray);
+    float pressed = lines * (0.30f + 0.25f * p) * smoothstep(-0.15f, 0.25f, hair) * room;
     out.stain = laid * pressed;
     out.pigment = laid - out.stain;
     return out;
@@ -2299,13 +2265,8 @@ SPL_INLINE LeadPair spongeLeadWork(float k, float4 canvasLead, float4 brushLead)
 // Pigment that settled into still-damp fibres is loosened again by a
 // cleaner, wetter brush, back into the water there, so the brush can push
 // it on; once the paper has dried it stays put.
-SPL_CONSTANT float INK_TRAY_LIFT = 0.3f;   // lodged pigment any ink brush loosens per dab on the mixing tray
-
 SPL_INLINE float inkLiftShare(float k, float moisture, float water, SplatToolParams T, SplatSurfaceParams S)
 {
-    // The mixing tray: ink never sets there; the brush works it back into
-    // its water wherever it passes, so old ink mixes with new.
-    if (S.tray > 0.5f) return saturate(k * INK_TRAY_LIFT);
     if (water <= INK_HWET) return 0.0f;
     float clean = (1.0f - inkStockShare(T)) * saturate(T.water);
     return saturate(k * clean * INK_LIFT * saturate(moisture));
@@ -2405,24 +2366,13 @@ SPL_INLINE float4 composite(CompositeIn c, SplatSurfaceParams S, float3 L)
     float cov = oilCoverage(c.oilV);
     col = lerp(col, c.oilC, cov);
     float wetness = saturate(c.water * 3.0f);
-    // The mixing tray shows colour, not the look of a stroke: no light
-    // and shade, no gloss, no darker wet ink, and its ink as deep as a
-    // stroke of the mix would be (see inkTrayShown).
-    bool flat = S.tray > 0.5f;
-    float3 susp = flat ? inkTrayShown(c.susp, c.water) : c.susp;
-    // The scattering ink in the pool is shown in the same measure as its dye.
-    float body = flat && c.water > 0.0f ? inkTrayShown(f3(c.body, 0.0f, 0.0f), c.water).x : c.body;
+    float3 susp = c.susp;
+    float body = c.body;
     // Pigment still in suspension reads darker than when dry ("dry shift").
-    col *= exp(-(c.stain + susp * (flat ? 1.0f : 1.25f)));
+    col *= exp(-(c.stain + susp * 1.25f));
     // Light ink covers what it lies on (white ink on dark paper).
     float bc = inkBodyCover(body);
     col = inkBodyOver(col, c.stain + susp, body, bc);
-    if (flat) {
-        float cgFlat = graphiteCoverage(c.graphite);
-        col = lerp(col, leadColor(c.lead), cgFlat);
-        float hiddenFlat = 1.0f - c.base.w * (1.0f - cov) * (1.0f - cgFlat) * (1.0f - bc);
-        return f4(col, hiddenFlat);
-    }
     // Damp paper and wet ink look deeper.
     col *= 1.0f - 0.10f * c.moist * (1.0f - cov) - 0.06f * wetness;
     float cg = graphiteCoverage(c.graphite);
@@ -2895,16 +2845,6 @@ SPL_INLINE float tearLeft(float2 q, float3 a, float3 b)
     float split = 1.0f - smoothstep(0.0f, band, e);
     float thin = 1.0f - split * 0.5f * (1.0f - fibre);
     return clamp(max(body * thin, hairs), 0.0f, 1.0f);
-}
-
-// Signed distance (pixels) from p to the rounded rectangle `box`
-// (x0, y0, x1, y1) with corner radius r: below zero inside.
-SPL_INLINE float roundedBoxDistance(float2 p, float4 box, float r)
-{
-    float2 c = (box.xy + box.zw) * 0.5f;
-    float2 extent = (box.zw - box.xy) * 0.5f;
-    float2 q = abs(p - c) - extent + r;
-    return length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f) - r;
 }
 
 // ---------------------------------------------------------------------------

@@ -22,9 +22,17 @@ final class CanvasView: MTKView {
     private var heldSamples: [StylusSample] = []
     private var strokeStarted = false
 
-    /// True while the Pencil is down on the canvas (a move-tool touch that
-    /// has not moved yet does not count; see Renderer.isMoving).
-    var isDrawing: Bool { activeTouch != nil && moveStart == nil }
+    /// True while the Pencil is down on the canvas, or on the background
+    /// sheet from it (a move-tool touch that has not moved yet does not
+    /// count; see Renderer.isMoving).
+    var isDrawing: Bool { (activeTouch != nil && moveStart == nil) || forwarded != nil }
+
+    /// Where a Pencil stroke that starts off the page goes instead: the
+    /// background sheet's canvas under this one, which takes no touches
+    /// of its own. Nil: off the page the Pencil marks nothing.
+    weak var offPage: CanvasView?
+    /// The Pencil touch handed to `offPage`, until it lifts.
+    private var forwarded: UITouch?
 
     /// The move tool: the Pencil, one finger or a mouse drags the marks
     /// across the paper instead of drawing.
@@ -100,13 +108,8 @@ final class CanvasView: MTKView {
         fatalError("init(coder:) is not used")
     }
 
-    /// Off: the Pencil does not draw here (the mixing tray, while the
-    /// tool is one it does not take).
-    var drawingEnabled = true
-
     private func accepts(_ t: UITouch) -> Bool {
         if stampMode { return false }
-        if !drawingEnabled && !moveMode && !cutMode { return false }
         #if targetEnvironment(simulator)
         return true
         #else
@@ -173,10 +176,17 @@ final class CanvasView: MTKView {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard activeTouch == nil, let t = touches.first(where: { accepts($0) }) else { return }
-        // Off the page (slid or zoomed past it) there is no paper to mark.
+        guard activeTouch == nil, forwarded == nil, let t = touches.first(where: { accepts($0) }) else { return }
+        // Off the page (round it, or slid or zoomed past it) the stroke
+        // goes on the background sheet, where there is one.
         if !moveMode && !cutMode, let r = renderer,
-           !r.isInsideFrame(viewPoint: t.location(in: self), scale: contentScaleFactor) { return }
+           !r.isInsideFrame(viewPoint: t.location(in: self), scale: contentScaleFactor) {
+            if let sheet = offPage {
+                forwarded = t
+                sheet.touchesBegan([t], with: event)
+            }
+            return
+        }
         activeTouch = t
         if moveMode {
             // The preview starts once the touch actually moves.
@@ -196,6 +206,10 @@ final class CanvasView: MTKView {
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if let f = forwarded, touches.contains(f) {
+            offPage?.touchesMoved([f], with: event)
+            return
+        }
         guard let t = activeTouch, touches.contains(t) else { return }
         if let start = moveStart {
             let p = t.location(in: self)
@@ -218,6 +232,11 @@ final class CanvasView: MTKView {
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if let f = forwarded, touches.contains(f) {
+            forwarded = nil
+            offPage?.touchesEnded([f], with: event)
+            return
+        }
         guard let t = activeTouch, touches.contains(t) else { return }
         if let start = moveStart {
             let p = t.location(in: self)
@@ -253,18 +272,12 @@ final class CanvasView: MTKView {
         snapToEdge = nil
     }
 
-    /// The mixing tray's eyedropper takes over the Pencil: the stroke it
-    /// had begun goes, and the rest of the touch is ignored.
-    func abandonStroke() {
-        guard activeTouch != nil, moveStart == nil, lasso == nil else { return }
-        if strokeStarted { renderer?.dropStroke() }
-        heldSamples.removeAll()
-        strokeStarted = false
-        activeTouch = nil
-        snapToEdge = nil
-    }
-
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if let f = forwarded, touches.contains(f) {
+            forwarded = nil
+            offPage?.touchesCancelled([f], with: event)
+            return
+        }
         guard let t = activeTouch, touches.contains(t) else { return }
         if moveStart != nil {
             renderer?.cancelMove()

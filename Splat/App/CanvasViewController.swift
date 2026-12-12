@@ -3,15 +3,17 @@
 // Full-screen canvas with a bar on top:
 //   ‹ (the drawings) | canvas settings | ☰ (Export, Clear, Replay), the
 //   open/redraw progress and a notebook's pages (or a layered scrap's
-//   layers, a dropdown: see LayersPanel.swift) on the left; the mixing
-//   tray in the middle; the colour on the right (a dot that opens the wheel, a strip of hue and lightness,
-//   the saturation), with the saved colours under it, tucked under the
-//   page's top edge
+//   layers, a dropdown: see LayersPanel.swift) on the left; the colour on
+//   the right (a dot that opens the wheel, a strip of hue and lightness,
+//   the saturation), with the colour history under it (or a palette, in a
+//   tray joined to the palette button), tucked under the page's top edge
 // and a sidebar on the left edge: Move, one icon per tool with the
 // selected tool's settings in a tray joined under it (hold one and slide
 // up or down to change it; the ink brush's include the dry time and Dry),
 // and below them the saved presets (+ saves the current tool). Hold a
-// preset or a saved colour to put them in order or delete them.
+// preset to put the presets in order or delete it.
+// Round the page lies the background sheet, a canvas of its own fixed to
+// the screen: the Pencil paints on it off the page (see BackgroundSheet).
 // Two fingers slide the page on the screen (zoomed in, they move the
 // view over it), or twist to turn the page (as a notebook turned on a
 // desk); a two-finger tap undoes. Zoom, under Move, shows the page at 2x.
@@ -51,6 +53,21 @@ final class CanvasViewController: UIViewController {
 
     private var renderer: Renderer?
     private var canvasView: CanvasView?
+    /// The background sheet under the page (see buildBackgroundSheet).
+    private var sheetRenderer: Renderer?
+    private var sheetView: CanvasView?
+    /// Which canvas each recent stroke went on, oldest first (true: the
+    /// background sheet), so Undo takes back the latest of either; and
+    /// those Undo took back, for Redo.
+    private var paintLog: [Bool] = []
+    private var undonePaint: [Bool] = []
+    /// The Background tab's colour.
+    private let backgroundWell = UIColorWell()
+    /// Export lays the page on the background sheet (the menu's Include
+    /// Background), kept between launches.
+    private var exportIncludesBackground = UserDefaults.standard.bool(forKey: "ExportIncludesBackground") {
+        didSet { UserDefaults.standard.set(exportIncludesBackground, forKey: "ExportIncludesBackground") }
+    }
 
     private static let toolNames: [ToolKind: String] = [.ink: "Ink brush", .pencil: "Pencil", .oil: "Oil",
                                                         .sponge: "Sponge"]
@@ -199,8 +216,6 @@ final class CanvasViewController: UIViewController {
     private weak var topPanel: UIView?
     private weak var sidebarView: UIView?
     private weak var topRowView: UIView?
-    // The mixing tray, between the buttons and the colour (see MixingTray).
-    private var mixingTray: MixingTray?
     private weak var navView: UIView?
     private weak var colorRowView: UIView?
     /// Space between the canvas and the bars, and the screen's edges.
@@ -291,8 +306,6 @@ final class CanvasViewController: UIViewController {
     /// Beside the loupe: what is around the eyedropper, magnified.
     private let magnifier = EyedropperMagnifier()
     private var magnifyInFlight = false
-    /// Where (in the picking view) the picked colour was read.
-    private var pickedPoint: CGPoint?
     private var pendingMagnify: CGPoint?
     private var picking = false
     private var pickInFlight = false
@@ -332,10 +345,21 @@ final class CanvasViewController: UIViewController {
             return
         }
         renderer = r
+        buildBackgroundSheet(device: device)
         let cv = CanvasView(frame: view.bounds, device: device)
         cv.renderer = r
         cv.delegate = r
         cv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        if let sheet = sheetView {
+            // Clear round the page, where the sheet shows through; the
+            // Pencil off the page paints on it.
+            cv.isOpaque = false
+            cv.layer.isOpaque = false
+            cv.backgroundColor = .clear
+            cv.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+            r.gutterColor = SIMD4<Float>(0, 0, 0, 0)
+            cv.offPage = sheet
+        }
         view.addSubview(cv)
         canvasView = cv
         // A double tap on the Pencil's barrel turns the tool around.
@@ -386,7 +410,7 @@ final class CanvasViewController: UIViewController {
         canvasGestures = [pan, twist, undoTap, redoTap, hold]
         zoomGestures = [pan, twist]
         cv.onCut = { [weak self] outline in self?.cut(outline) }
-        cv.onStroke = { [weak self] in self?.strokeStarted() }
+        cv.onStroke = { [weak self] in self?.strokeStarted(onSheet: false) }
         pieceOverlay.renderer = r
         r.onPieceDone = { [weak self] in self?.pieceEnded() }
         pieceOverlay.frame = cv.bounds
@@ -479,14 +503,154 @@ final class CanvasViewController: UIViewController {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        // The bar's buttons and colour first: the tray and the canvas are
-        // placed from where they are now, not where they were last time
-        // (a stale frame put the tray, shrunk, against the buttons).
+        // The bar's buttons and colour first: the canvas is placed from
+        // where they are now, not where they were last time.
         topPanel?.layoutIfNeeded()
         updateCanvasInsets()
+        layoutBackgroundSheet()
         // Centred, or kept in sight after a turn or resize.
         layoutSidebar()
-        layoutMixingTray()
+    }
+
+    // MARK: - Background sheet
+
+    /// The sheet the page lies on, as paper on a larger sheet: a second
+    /// canvas under the page's, fixed to the screen, its marks shown over the Background tab's
+    /// colour. A stroke the Pencil starts off the page goes on it (see
+    /// CanvasView.offPage); the eyedropper reads it off the page. It is
+    /// square, as long as the screen's long side, at half the screen's
+    /// resolution (it is a scrap sheet), so turning the iPad leaves its
+    /// paint where it was. Its paint dries as the page's does, and goes
+    /// with Clean Background; it is not saved.
+    private func buildBackgroundSheet(device: MTLDevice) {
+        guard let sr = Renderer(device: device) else { return }
+        let sv = CanvasView(frame: view.bounds, device: device)
+        sv.renderer = sr
+        sv.delegate = sr
+        sv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        // Not drawn until it has its canvas (layoutBackgroundSheet).
+        sv.isPaused = true
+        // Its strokes come from the page's canvas view.
+        sv.isUserInteractionEnabled = false
+        sv.onStroke = { [weak self] in self?.strokeStarted(onSheet: true) }
+        let c = BackgroundSheet.color
+        sv.clearColor = MTLClearColor(red: Double(c.x), green: Double(c.y), blue: Double(c.z), alpha: 1)
+        sr.setBackdropColor(c)
+        view.addSubview(sv)
+        sheetRenderer = sr
+        sheetView = sv
+    }
+
+    /// Half the screen's resolution: canvas pixels per screen pixel.
+    private static let sheetScale: Float = 0.5
+
+    /// The sheet's canvas, centred on the view; made the first time the
+    /// view is laid out in its window (or on a larger screen).
+    private func layoutBackgroundSheet() {
+        guard let sr = sheetRenderer, let sv = sheetView else { return }
+        let b = view.bounds
+        guard b.width > 0, b.height > 0, view.window != nil else { return }
+        let scale = sv.contentScaleFactor
+        var side = max(b.width, b.height)
+        if let screen = view.window?.windowScene?.screen {
+            side = max(side, screen.bounds.width, screen.bounds.height)
+        }
+        let pixels = Float((side * scale).rounded())
+        if sr.latestDocument.size.x < pixels - 0.5 {
+            _ = sr.newDocument(scale: Self.sheetScale, name: "Background", size: SIMD2<Float>(pixels, pixels))
+            paintLog.removeAll { $0 }
+            undonePaint.removeAll { $0 }
+        }
+        sv.isPaused = false
+        // One of its reference pixels to a screen pixel, whatever the
+        // view's shape: the insets run past the view's edges.
+        let shown = CGFloat(sr.latestDocument.size.x) / scale
+        let dx = (b.width - shown) / 2, dy = (b.height - shown) / 2
+        sr.setDisplayInsets(top: dy, left: dx, bottom: dy, right: dx, scale: scale)
+    }
+
+    /// The Background tab's colour chosen.
+    @objc private func backgroundColorChanged() {
+        guard let c = backgroundWell.selectedColor else { return }
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        c.getRed(&r, green: &g, blue: &b, alpha: &a)
+        let rgb = SIMD3<Float>(Float(r), Float(g), Float(b)).clamped(lowerBound: .zero, upperBound: .one)
+        BackgroundSheet.color = rgb
+        sheetRenderer?.setBackdropColor(rgb)
+        sheetView?.clearColor = MTLClearColor(red: Double(rgb.x), green: Double(rgb.y), blue: Double(rgb.z), alpha: 1)
+    }
+
+    /// Clean Background: all the paint off the sheet.
+    private func cleanBackground() {
+        guard let sr = sheetRenderer else { return }
+        sr.clear()
+        paintLog.removeAll { $0 }
+        undonePaint.removeAll { $0 }
+    }
+
+    /// The Background tab: the sheet's colour, and Clean Background.
+    private func backgroundPage() -> UIView {
+        let c = BackgroundSheet.color
+        backgroundWell.supportsAlpha = false
+        backgroundWell.title = "Background"
+        backgroundWell.selectedColor = UIColor(red: CGFloat(c.x), green: CGFloat(c.y), blue: CGFloat(c.z), alpha: 1)
+        backgroundWell.addTarget(self, action: #selector(backgroundColorChanged), for: .valueChanged)
+        backgroundWell.widthAnchor.constraint(equalToConstant: 36).isActive = true
+        backgroundWell.heightAnchor.constraint(equalToConstant: 36).isActive = true
+        let label = UILabel()
+        label.text = "Colour"
+        label.font = .systemFont(ofSize: 15, weight: .medium)
+        // A few to start from.
+        let presets: [(name: String, rgb: SIMD3<Float>)] = [
+            ("Light grey", BackgroundSheet.standard), ("White", SIMD3(1, 1, 1)), ("Cream", SIMD3(0.96, 0.93, 0.86)),
+            ("Grey", SIMD3(0.62, 0.62, 0.6)), ("Dark grey", SIMD3(0.17, 0.17, 0.18)),
+        ]
+        let swatches = presets.map { preset -> UIButton in
+            let rgb = preset.rgb
+            var config = UIButton.Configuration.plain()
+            config.background.backgroundColor = UIColor(red: CGFloat(rgb.x), green: CGFloat(rgb.y),
+                                                        blue: CGFloat(rgb.z), alpha: 1)
+            config.background.cornerRadius = 14
+            config.background.strokeColor = UIColor(white: 1, alpha: 0.35)
+            config.background.strokeWidth = 1
+            let b = UIButton(configuration: config)
+            b.widthAnchor.constraint(equalToConstant: 28).isActive = true
+            b.heightAnchor.constraint(equalToConstant: 28).isActive = true
+            b.accessibilityLabel = preset.name
+            b.addAction(UIAction { [weak self] _ in
+                guard let self = self else { return }
+                self.backgroundWell.selectedColor = UIColor(red: CGFloat(rgb.x), green: CGFloat(rgb.y),
+                                                            blue: CGFloat(rgb.z), alpha: 1)
+                self.backgroundColorChanged()
+            }, for: .touchUpInside)
+            return b
+        }
+        let colorRow = UIStackView(arrangedSubviews: [label, backgroundWell] + swatches + [UIView()])
+        colorRow.spacing = 10
+        colorRow.alignment = .center
+        colorRow.setCustomSpacing(16, after: backgroundWell)
+
+        var clean = UIButton.Configuration.gray()
+        clean.title = "Clean Background"
+        clean.image = UIImage(systemName: "sparkles")
+        clean.imagePadding = 6
+        clean.cornerStyle = .capsule
+        let cleanButton = UIButton(configuration: clean)
+        cleanButton.accessibilityHint = "Takes all the paint off the background"
+        cleanButton.addAction(UIAction { [weak self] _ in self?.cleanBackground() }, for: .touchUpInside)
+        let cleanRow = UIStackView(arrangedSubviews: [cleanButton, UIView()])
+
+        let note = UILabel()
+        note.text = "Paint off the page to paint on the background. It stays on the screen as the page moves, "
+            + "and isn't saved with drawings."
+        note.font = .systemFont(ofSize: 13)
+        note.textColor = .secondaryLabel
+        note.numberOfLines = 0
+
+        let page = UIStackView(arrangedSubviews: [colorRow, cleanRow, note])
+        page.axis = .vertical
+        page.spacing = 12
+        return page
     }
 
     /// Fits the canvas below the top bar's buttons and right of the
@@ -541,6 +705,7 @@ final class CanvasViewController: UIViewController {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        layoutBackgroundSheet()
         updateCanvasControls()
         // For Paste (Command-V) and the keys that place a piece.
         becomeFirstResponder()
@@ -557,7 +722,8 @@ final class CanvasViewController: UIViewController {
 
         // Canvas settings: a dropdown (popover) with a tab per kind of
         // setting: the paper (its tint, texture and appearance), its
-        // pattern, then the canvas's scale; the paper presets under them.
+        // pattern, then the canvas's scale, with the paper presets under
+        // them; and the background sheet's colour.
         paperControls.onChange = { [weak self] s in self?.surfaceChanged(s) }
         // New canvas at a multiple of the screen's resolution.
         scaleControl.selectedSegmentIndex = 0
@@ -567,11 +733,16 @@ final class CanvasViewController: UIViewController {
         let scalePage = UIStackView(arrangedSubviews: [scaleControl, canvasLabel, canvasDiagram])
         scalePage.axis = .vertical
         scalePage.spacing = 8
-        let settings = CanvasSettingsViewController(tabs: [
+        var tabs: [CanvasSettingsViewController.Tab] = [
             .init(title: "Paper", symbol: "doc", page: paperControls.paperPage),
             .init(title: "Pattern", symbol: "squareshape.split.3x3", page: paperControls.patternPage),
             .init(title: "Scale", symbol: "arrow.up.left.and.arrow.down.right", page: scalePage),
-        ], footer: paperControls.presetsView)
+        ]
+        if sheetRenderer != nil {
+            tabs.append(.init(title: "Background", symbol: "rectangle.on.rectangle", page: backgroundPage(),
+                              showsFooter: false))
+        }
+        let settings = CanvasSettingsViewController(tabs: tabs, footer: paperControls.presetsView)
         paperControls.host = settings
         paperControls.onResize = { [weak settings] in settings?.fitContent() }
         canvasSettings = settings
@@ -606,8 +777,7 @@ final class CanvasViewController: UIViewController {
         progress.spacing = 3
         progress.alignment = .leading
         // The joined control at the left edge, then the progress, then a
-        // notebook's pages (which run on under the mixing tray when there
-        // are many of them).
+        // notebook's pages.
         progressStack = progress
         // A layered scrap's layers: the open one's name, tap for the list.
         var layersConfig = UIButton.Configuration.gray()
@@ -662,10 +832,6 @@ final class CanvasViewController: UIViewController {
         // control) and the colour on the right.
         let topRow = LayoutReportingView(frame: .zero)
         topRowView = topRow
-        // Anything in the row that moves (the progress, a notebook's
-        // pages, the colour strip giving way) moves the tray with it, once
-        // the whole row has been laid out.
-        topRow.onLayout = { [weak self] in self?.scheduleTrayLayout() }
         var rowConstraints: [NSLayoutConstraint] = []
         // The pages from the left; they scroll when they don't fit. The
         // strip is as wide as its pages, up to 40% of the row, and gives
@@ -755,27 +921,16 @@ final class CanvasViewController: UIViewController {
         buildColorHistory(under: colorRow)
         navView = nav
         colorRowView = colorRow
-        buildMixingTray()
         updateDryTimeControl()
     }
 
-    /// The mixing tray, over the top bar between the buttons and the
-    /// colour; laid out in layoutMixingTray.
-    private func buildMixingTray() {
-        guard let device = canvasView?.device, let tray = MixingTray(device: device) else { return }
-        tray.onCollect = { [weak self] colors in self?.addCollectedColors(colors) }
-        tray.onSampleTapped = { [weak self] c in self?.applyColor(c) }
-        tray.onHold = { [weak self, weak tray] g in
-            guard let self = self, let tray = tray else { return }
-            self.eyedropper(g, on: tray.canvas, renderer: tray.renderer)
-        }
-        view.addSubview(tray)
-        mixingTray = tray
-    }
-
-    /// A stroke began on the canvas: its colour and brush are the most
-    /// recent (not an eraser's or the solvent's; the sponge has no colour).
-    private func strokeStarted() {
+    /// A stroke began on the page or the background sheet: Undo takes it
+    /// back first, and its colour and brush are the most recent (not an
+    /// eraser's or the solvent's; the sponge has no colour).
+    private func strokeStarted(onSheet: Bool) {
+        paintLog.append(onSheet)
+        if paintLog.count > 200 { paintLog.removeFirst(paintLog.count - 200) }
+        undonePaint.removeAll()
         guard !erasing, brushActive, let brush = preset(of: currentTool) else { return }
         if currentTool != .sponge {
             let colors = Recents.adding(brush.color, to: recentColors)
@@ -837,64 +992,6 @@ final class CanvasViewController: UIViewController {
             pop.permittedArrowDirections = [.left]
         }
         present(list, animated: true)
-    }
-
-    private var trayLayoutPending = false
-
-    private func scheduleTrayLayout() {
-        guard !trayLayoutPending else { return }
-        trayLayoutPending = true
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            self.trayLayoutPending = false
-            self.layoutMixingTray()
-        }
-    }
-
-    /// The tray takes the middle of the top bar: from the buttons to the
-    /// colour, leaving room after the buttons for a few of a notebook's
-    /// pages (more of them run on under the tray), narrowed to fit.
-    private func layoutMixingTray() {
-        guard let tray = mixingTray, let panel = topPanel, let nav = navView, let colors = colorRowView,
-              panel.window != nil else { return }
-        let bar = panel.frame
-        // After the buttons, and a layered scrap's layers beside them.
-        let lead = layersButton.isHidden ? nav : layersButton
-        let lo = lead.convert(lead.bounds, to: view).maxX + 16
-        let hi = colors.convert(colors.bounds, to: view).minX - 16
-        let avail = hi - lo
-        guard avail >= 140, bar.height > 0 else {
-            tray.isHidden = true
-            return
-        }
-        tray.isHidden = false
-        let reserve: CGFloat = pageStrip.isHidden ? 0 : min(180, avail * 0.3)
-        let usable = avail - reserve
-        // Its left edge and height as when it was square (half the
-        // space's width, 200 to 280 points), and from there it runs on
-        // to the colour strip.
-        let full = min(max(usable, 200), 700, avail)
-        let side = min(max(full / 2, 200), 280, avail).rounded(.down)
-        let height = side
-        let x = max(lo, min(lo + reserve + max(usable - side, 0) / 2, hi - side)).rounded()
-        let right = colors.convert(colors.bounds, to: view).minX - 8
-        let width = max(right - x, side).rounded(.down)
-        tray.place(x: x, y: bar.minY, width: width, height: height, barHeight: bar.height,
-                   maxHeight: view.bounds.height * 0.45)
-        // The pages that run on under the tray can be scrolled out from it.
-        let strip = pageStrip.convert(pageStrip.bounds, to: view)
-        let under = pageStrip.isHidden ? 0 : max(strip.maxX - x + 8, 0)
-        if pageStrip.contentInset.right != under { pageStrip.contentInset.right = under }
-    }
-
-    /// The colours Collect found on the tray join the colour history.
-    private func addCollectedColors(_ colors: [[Float]]) {
-        var list = recentColors
-        for rgb in colors.reversed() { list = Recents.adding(rgb, to: list) }
-        guard list != recentColors else { return }
-        recentColors = list
-        Recents.saveColors(list)
-        rebuildColorHistory()
     }
 
     /// Under the colour: the colours used last, newest on the left, as
@@ -973,20 +1070,31 @@ final class CanvasViewController: UIViewController {
     /// The menu: Export, Clear (which asks first: it can't be undone) and
     /// Replay (not for a notebook's pages, nor while a drawing opens).
     private func menuItems() -> [UIMenuElement] {
-        let exportMenu = UIMenu(title: "Export", image: UIImage(systemName: "square.and.arrow.up"), children: [
-            UIAction(title: "JPEG with paper") { [weak self] _ in
+        // With the background: the page on the background sheet, as the
+        // screen shows them (see exportWithBackground).
+        let withBackground = sheetRenderer != nil && exportIncludesBackground
+        var exports: [UIMenuElement] = [
+            UIAction(title: withBackground ? "JPEG" : "JPEG with paper") { [weak self] _ in
                 guard let self = self else { return }
-                self.export(.jpeg, from: self.menuButton)
+                self.export(.jpeg, from: self.menuButton, background: withBackground)
             },
-            UIAction(title: "PNG, transparent") { [weak self] _ in
+            UIAction(title: withBackground ? "PNG" : "PNG, transparent") { [weak self] _ in
                 guard let self = self else { return }
-                self.export(.png, from: self.menuButton)
+                self.export(.png, from: self.menuButton, background: withBackground)
             },
             UIAction(title: "Photoshop (PSD)") { [weak self] _ in
                 guard let self = self else { return }
-                self.export(.psd, from: self.menuButton)
+                self.export(.psd, from: self.menuButton, background: withBackground)
             },
-        ])
+        ]
+        if sheetRenderer != nil {
+            let toggle = UIAction(title: "Include Background", image: UIImage(systemName: "rectangle.on.rectangle"),
+                                  state: withBackground ? .on : .off) { [weak self] _ in
+                self?.exportIncludesBackground.toggle()
+            }
+            exports.insert(UIMenu(options: .displayInline, children: [toggle]), at: 0)
+        }
+        let exportMenu = UIMenu(title: "Export", image: UIImage(systemName: "square.and.arrow.up"), children: exports)
         let clearDrawing = UIAction(title: "Clear Drawing", image: UIImage(systemName: "trash"),
                                     attributes: .destructive) { [weak self] _ in self?.clearTapped() }
         clearDrawing.subtitle = "This can't be undone."
@@ -2494,24 +2602,8 @@ final class CanvasViewController: UIViewController {
                           hardness: currentTool == .pencil ? p.hardness : nil)
         t.keptSeed = currentTool == .sponge ? p.keptSeed : nil
         renderer?.tool = t
-        // The mixing tray takes ink, oil and the sponge, always at the same
-        // size and load; not the pencil or a tool's other end.
-        if currentTool == .pencil || t.erase {
-            mixingTray?.setTool(nil)
-        } else {
-            // 120 px across on the tray's canvas.
-            var tray = t
-            tray.radius = 60
-            tray.load = 0.4
-            if currentTool == .ink {
-                // Ink at full load and as liquid as the most water gives,
-                // still full strength there (the tray's ink is neat).
-                tray.load = 1
-                tray.water = 1
-            }
-            mixingTray?.setTool(tray)
-        }
-        mixingTray?.renderer.mixes = (currentTool == .ink || currentTool == .oil) && !t.erase
+        // The background sheet paints with the same tool.
+        sheetRenderer?.tool = t
         // The tool's picture follows its size and colour.
         refreshToolArt()
     }
@@ -2707,7 +2799,11 @@ final class CanvasViewController: UIViewController {
         guard let r = renderer else { return }
         let s = dryTime(forSlider: dryTimeScrub.value)
         let now = r.document.currentDryTime ?? Renderer.naturalDryTime(paper: currentSurface.texture)
-        if abs(s - now) > 0.01 { r.setDryTime(s) }
+        if abs(s - now) > 0.01 {
+            r.setDryTime(s)
+            // The background sheet's paint dries as the page's does.
+            sheetRenderer?.setDryTime(s)
+        }
         updateDryTimeControl()
     }
 
@@ -2835,7 +2931,6 @@ final class CanvasViewController: UIViewController {
     /// it is now.
     private func showBrowser(animated: Bool) {
         endReorder()
-        mixingTray?.putAway()
         finishPlacing(apply: true)
         autosave(force: true)
         // A layer's picture is brought up to date, for the desk's exports.
@@ -3721,6 +3816,16 @@ final class CanvasViewController: UIViewController {
     /// as Cancel drops it.
     @objc private func undoTapped() {
         guard let r = renderer else { return }
+        // The latest stroke on the background sheet goes first, when it
+        // is later than the page's.
+        if !placing, let last = paintLog.last {
+            if last, let sr = sheetRenderer, sr.latestDocument.canUndo {
+                sr.undo()
+                undonePaint.append(paintLog.removeLast())
+                return
+            }
+            undonePaint.append(paintLog.removeLast())
+        }
         r.undo()
         if placing {
             if r.isPlacing {
@@ -3744,6 +3849,14 @@ final class CanvasViewController: UIViewController {
     /// floats, its own latest undone change).
     @objc private func redoTapped() {
         guard let r = renderer else { return }
+        if !placing, let last = undonePaint.last {
+            if last, let sr = sheetRenderer, sr.latestDocument.canRedo {
+                sr.redo()
+                paintLog.append(undonePaint.removeLast())
+                return
+            }
+            paintLog.append(undonePaint.removeLast())
+        }
         r.redo()
         if placing, r.isPlacing {
             pieceOverlay.update(cut: r.pieceIsCut, copied: r.pieceIsCopied, tearing: r.isTearing,
@@ -3760,7 +3873,11 @@ final class CanvasViewController: UIViewController {
     // The system's own three-finger undo and redo (and its menu) would
     // answer the same touches as the canvas's three-finger tap.
     override var editingInteractionConfiguration: UIEditingInteractionConfiguration { .none }
-    @objc private func dryTapped() { renderer?.dryAll() }
+    /// Dry: the page, and the background sheet round it.
+    @objc private func dryTapped() {
+        renderer?.dryAll()
+        sheetRenderer?.dryAll()
+    }
 
     // MARK: - Eyedropper
 
@@ -3768,30 +3885,35 @@ final class CanvasViewController: UIViewController {
         guard let cv = canvasView, let r = renderer else { return }
         // Not while the Pencil draws or drags.
         if g.state == .began, cv.isDrawing || r.isMoving { return }
-        eyedropper(g, on: cv, renderer: r)
+        eyedropper(g)
     }
 
-    /// Where the eyedropper reads: the canvas or the mixing tray.
-    private weak var pickView: CanvasView?
-    private weak var pickRenderer: Renderer?
+    /// Where the eyedropper reads at a point (in the controller's view):
+    /// the page, or off it the background sheet.
+    private func pickSource(at viewPoint: CGPoint) -> (view: CanvasView, renderer: Renderer)? {
+        guard let cv = canvasView, let r = renderer else { return nil }
+        if let sv = sheetView, let sr = sheetRenderer,
+           !r.isInsideFrame(viewPoint: view.convert(viewPoint, to: cv), scale: cv.contentScaleFactor) {
+            return (sv, sr)
+        }
+        return (cv, r)
+    }
 
-    /// A finger (or, on the tray, the Pencil) held still picks the colour
-    /// under it, shown in the loupe, for the current tool when it lifts.
-    private func eyedropper(_ g: UILongPressGestureRecognizer, on cv: CanvasView, renderer r: Renderer) {
-        if g.state != .began, pickView !== cv { return }
-        let p = g.location(in: cv)
+    /// A finger held still picks the colour under it (on the page, or off
+    /// it on the background sheet), shown in the loupe, for the current
+    /// tool when it lifts.
+    private func eyedropper(_ g: UILongPressGestureRecognizer) {
+        let p = g.location(in: view)
         switch g.state {
         case .began:
             guard !picking else { return }
-            pickView = cv
-            pickRenderer = r
             picking = true
             pickedColor = nil
             applyPickWhenDone = false
             let current = prefs[colorTarget]?.color ?? .black
             loupe.show(new: current, old: current)
             magnifier.clear()
-            placeLoupe(at: cv.convert(p, to: view))
+            placeLoupe(at: p)
             loupe.isHidden = false
             magnifier.isHidden = false
             view.bringSubviewToFront(loupe)
@@ -3800,7 +3922,7 @@ final class CanvasViewController: UIViewController {
             requestPick(at: p)
         case .changed:
             guard picking else { return }
-            placeLoupe(at: cv.convert(p, to: view))
+            placeLoupe(at: p)
             requestPick(at: p)
         case .ended:
             guard picking else { return }
@@ -3832,15 +3954,17 @@ final class CanvasViewController: UIViewController {
         requestMagnify(at: p)
     }
 
-    /// The magnifier's picture of the canvas (or tray) around `viewPoint`
-    /// (in the controller's view); one read at a time, the newest waiting.
+    /// The magnifier's picture of the page (or the background sheet)
+    /// around `viewPoint` (in the controller's view); one read at a time,
+    /// the newest waiting.
     private func requestMagnify(at viewPoint: CGPoint) {
         if magnifyInFlight {
             pendingMagnify = viewPoint
             return
         }
-        guard picking, let cv = pickView, let r = pickRenderer else { return }
+        guard picking, let source = pickSource(at: viewPoint) else { return }
         magnifyInFlight = true
+        let cv = source.view, r = source.renderer
         let p = view.convert(viewPoint, to: cv)
         r.magnified(atViewPoint: p, scale: cv.contentScaleFactor, diameter: magnifier.bounds.width,
                     zoom: EyedropperMagnifier.zoom) { [weak self] image in
@@ -3854,26 +3978,26 @@ final class CanvasViewController: UIViewController {
         }
     }
 
-    /// One read at a time; the newest place waits for the one in flight.
+    /// One read at a time; the newest place (in the controller's view)
+    /// waits for the one in flight.
     private func requestPick(at p: CGPoint) {
         if pickInFlight {
             pendingPick = p
             return
         }
-        guard let cv = pickView, let r = pickRenderer else {
+        guard let source = pickSource(at: p) else {
             if applyPickWhenDone { finishPick() }
             return
         }
         pickInFlight = true
-        let read = r === renderer ? r.pickColor : r.pickPaint
-        read(p, cv.contentScaleFactor) { [weak self] c in
+        let cv = source.view
+        source.renderer.pickColor(atViewPoint: view.convert(p, to: cv), scale: cv.contentScaleFactor) { [weak self] c in
             guard let self = self else { return }
             self.pickInFlight = false
             guard self.picking else { return }
             if let c = c {
                 let colour = UIColor(red: CGFloat(c.x), green: CGFloat(c.y), blue: CGFloat(c.z), alpha: 1)
                 self.pickedColor = colour
-                self.pickedPoint = p
                 self.loupe.show(new: colour, old: self.prefs[self.colorTarget]?.color ?? .black)
             }
             if let next = self.pendingPick {
@@ -3892,8 +4016,6 @@ final class CanvasViewController: UIViewController {
         magnifier.isHidden = true
         let target = colorTarget
         guard let c = pickedColor, var p = prefs[target] else { return }
-        // On the tray, a faint ring stays where it was taken from.
-        if let tray = mixingTray, pickView === tray.canvas, let at = pickedPoint { tray.markSample(at: at, color: c) }
         p.color = c
         prefs[target] = p
         if target == currentTool { showColor(c) }
@@ -4253,10 +4375,15 @@ final class CanvasViewController: UIViewController {
 
     /// Exports the open drawing: JPEG with the paper (a layered scrap's
     /// every layer shown), a transparent PNG, or a Photoshop file of the
-    /// transparent picture as one layer (a layered scrap's, its layers).
-    private func export(_ format: ExportFormat, from source: UIView) {
+    /// transparent picture as one layer (a layered scrap's, its layers);
+    /// or with `background`, on the background sheet.
+    private func export(_ format: ExportFormat, from source: UIView, background: Bool = false) {
         finishPlacing(apply: true)
         guard let r = renderer else { return }
+        if background, sheetRenderer != nil {
+            exportWithBackground(format, from: source)
+            return
+        }
         if format != .jpeg, let s = library.stack(ofLayer: r.document.id) {
             exportLayered(s.id, format: format, from: source)
             return
@@ -4284,6 +4411,107 @@ final class CanvasViewController: UIViewController {
                 }
             }
         }
+    }
+
+    /// The longest side of an export with the background: JPEG and PNG,
+    /// and a Photoshop file (which holds each layer at full size, and the
+    /// merged picture, at once).
+    private static let backgroundExportSide: CGFloat = 6144
+    private static let backgroundPSDSide: CGFloat = 4096
+
+    /// Exports the page lying as it rests between the bars (fitted, not
+    /// slid, zoomed or turned), with its paper (a layered scrap's every
+    /// layer shown), on the background sheet as it lies round it on the
+    /// screen: the whole screen's worth, at the page's resolution. A
+    /// Photoshop file has the two as layers, the page over "Background".
+    private func exportWithBackground(_ format: ExportFormat, from source: UIView) {
+        guard let r = renderer, let cv = canvasView, let sr = sheetRenderer, let sv = sheetView else { return }
+        let name = r.document.name
+        let pageFrame = r.restingPageFrame(scale: cv.contentScaleFactor)
+        let viewSize = cv.bounds.size
+        // The sheet's square canvas, centred on the view (see
+        // layoutBackgroundSheet), in the canvas view's points.
+        let side = CGFloat(sr.latestDocument.size.x) / sv.contentScaleFactor
+        let sheetFrame = sv.convert(CGRect(x: (sv.bounds.width - side) / 2, y: (sv.bounds.height - side) / 2,
+                                           width: side, height: side), to: cv)
+        let corner = currentNotebook != nil ? Self.pageCornerRadius : 0
+        guard pageFrame.width > 0, pageFrame.height > 0, viewSize.width > 0, viewSize.height > 0 else {
+            showExportFailure()
+            return
+        }
+        menuButton.isEnabled = false
+        let done: (Data?) -> Void = { [weak self, weak source] data in
+            guard let self = self else { return }
+            self.menuButton.isEnabled = true
+            guard let data = data else { self.showExportFailure(); return }
+            self.share(data, format: format, from: source ?? self.view)
+        }
+        r.shownPicture { page in
+            sr.shownPicture { sheet in
+                guard let page = page, let sheet = sheet else { done(nil); return }
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let data = Self.backgroundExport(page: page, pageFrame: pageFrame, corner: corner, sheet: sheet,
+                                                     sheetFrame: sheetFrame, viewSize: viewSize, format: format,
+                                                     name: name)
+                    DispatchQueue.main.async { done(data) }
+                }
+            }
+        }
+    }
+
+    /// The page and the sheet laid out as on the screen (frames in view
+    /// points, `viewSize` the whole), encoded in `format`.
+    private static func backgroundExport(page: CGImage, pageFrame: CGRect, corner: CGFloat, sheet: CGImage,
+                                         sheetFrame: CGRect, viewSize: CGSize, format: ExportFormat,
+                                         name: String) -> Data? {
+        let longest = format == .psd ? backgroundPSDSide : backgroundExportSide
+        let k = min(CGFloat(page.width) / pageFrame.width, longest / max(viewSize.width, viewSize.height))
+        let w = max(1, Int((viewSize.width * k).rounded())), h = max(1, Int((viewSize.height * k).rounded()))
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        // CoreGraphics counts up from the bottom.
+        func rect(_ f: CGRect) -> CGRect {
+            CGRect(x: f.minX * k, y: CGFloat(h) - f.maxY * k, width: f.width * k, height: f.height * k)
+        }
+        func drawPage(_ ctx: CGContext) {
+            ctx.saveGState()
+            let r = rect(pageFrame)
+            if corner > 0 {
+                ctx.addPath(CGPath(roundedRect: r, cornerWidth: corner * k, cornerHeight: corner * k, transform: nil))
+                ctx.clip()
+            }
+            ctx.draw(page, in: r)
+            ctx.restoreGState()
+        }
+        func context() -> CGContext? {
+            let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: space,
+                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            ctx?.interpolationQuality = .high
+            return ctx
+        }
+        if format == .psd {
+            guard let under = context(), let over = context() else { return nil }
+            under.draw(sheet, in: rect(sheetFrame))
+            drawPage(over)
+            guard let background = under.makeImage(), let pageLayer = over.makeImage() else { return nil }
+            let rows = [
+                PSDFile.OutRow(name: name.isEmpty ? "Page" : name, hidden: false, opacity: 1, expanded: true,
+                               picture: pageLayer, rows: nil),
+                PSDFile.OutRow(name: "Background", hidden: false, opacity: 1, expanded: true, picture: background,
+                               rows: nil),
+            ]
+            let composite = LayerPictures.flatten([(background, 1), (pageLayer, 1)], width: w, height: h)
+            return PSDFile.write(width: w, height: h, rows: rows, composite: composite)
+        }
+        guard let ctx = context() else { return nil }
+        ctx.draw(sheet, in: rect(sheetFrame))
+        drawPage(ctx)
+        guard let flat = ctx.makeImage() else { return nil }
+        if format == .png { return LayerPictures.png(flat) }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out as CFMutableData, UTType.jpeg.identifier as CFString, 1,
+                                                          nil) else { return nil }
+        CGImageDestinationAddImage(dest, flat, [kCGImageDestinationLossyCompressionQuality as String: 0.92] as CFDictionary)
+        return CGImageDestinationFinalize(dest) ? out as Data : nil
     }
 
     /// A Photoshop file of a transparent PNG: one layer, and the same
@@ -4484,14 +4712,6 @@ final class EyedropperLoupe: UIView {
     }
 }
 
-/// The mixing tray's ring around the last sampled spot: taps inside the
-/// circle (a little past its line) are its own.
-final class SampleRing: UIView {
-    override func point(inside p: CGPoint, with event: UIEvent?) -> Bool {
-        hypot(p.x - bounds.midX, p.y - bounds.midY) <= bounds.width / 2 + 6
-    }
-}
-
 /// Beside the eyedropper's loupe: the canvas around it, magnified (each
 /// canvas pixel a little square), with the spot read marked in the middle.
 final class EyedropperMagnifier: UIView {
@@ -4532,6 +4752,25 @@ final class EyedropperMagnifier: UIView {
 
     func show(_ image: CGImage) { picture.image = UIImage(cgImage: image) }
     func clear() { picture.image = nil }
+}
+
+// MARK: - Background sheet
+
+/// The background sheet's colour (the Background tab), kept between
+/// launches.
+enum BackgroundSheet {
+    /// A light grey: ink, which darkens what is under it, shows on it.
+    static let standard = SIMD3<Float>(0.8, 0.8, 0.78)
+    private static let key = "BackgroundColor"
+
+    /// sRGB 0...1.
+    static var color: SIMD3<Float> {
+        get {
+            guard let v = UserDefaults.standard.array(forKey: key) as? [Double], v.count == 3 else { return standard }
+            return SIMD3<Float>(Float(v[0]), Float(v[1]), Float(v[2]))
+        }
+        set { UserDefaults.standard.set([Double(newValue.x), Double(newValue.y), Double(newValue.z)], forKey: key) }
+    }
 }
 
 // MARK: - Canvas settings: the paper
@@ -5151,6 +5390,8 @@ private final class CanvasSettingsViewController: UIViewController {
         let title: String
         let symbol: String
         let page: UIView
+        /// The footer (the paper presets) shows under this tab.
+        var showsFooter = true
     }
 
     private let tabs: [Tab]
@@ -5241,6 +5482,7 @@ private final class CanvasSettingsViewController: UIViewController {
             tab.page.isHidden = k != i
             if k < pageBottoms.count { pageBottoms[k].isActive = k == i }
         }
+        footer?.isHidden = !(tabs.indices.contains(i) && tabs[i].showsFooter)
         for (k, b) in tabButtons.enumerated() {
             let lit = k == i
             b.configuration?.baseForegroundColor = lit ? .white : .tintColor
@@ -5327,491 +5569,6 @@ final class BarView: UIView {
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
-}
-
-// MARK: - Mixing tray
-
-/// The mixing tray in the middle of the top bar: an enamel tray with a
-/// small canvas of its own laid over it, painted with ink, oil or the
-/// sponge at a fixed size and load (see CanvasViewController.trayTool).
-/// Its ink never dries. Only its bottom shows in the bar; pull it down
-/// with a finger to see all of it, or push it up for Clean (wipes it)
-/// and Collect (saves its main colours).
-final class MixingTray: UIView, UIGestureRecognizerDelegate {
-    let renderer: Renderer
-    let canvas: CanvasView
-    /// The colours Collect found, sRGB 0...1, the most of the tray first.
-    var onCollect: (([[Float]]) -> Void)?
-    private let cleanButton = UIButton(configuration: .gray())
-    private let collectButton = UIButton(configuration: .filled())
-    /// How far the tray is pulled down (above zero) or pushed up (below).
-    private var pull: CGFloat = 0
-    private var pullStart: CGFloat = 0
-    private var barHeight: CGFloat = 0
-    private(set) var trayHeight: CGFloat = 0
-    /// The tray's picture as drawn on its canvas: RGBA, straight alpha.
-    private var picture: [UInt8] = []
-    private var pictureSize = (width: 0, height: 0)
-    private var collecting = false
-
-    /// Room for Clean and Collect when the tray is pushed up.
-    private static let reveal: CGFloat = 44
-    /// Space kept between the tray and the edges of what it shows.
-    private static let inset: CGFloat = 4
-    /// The ends of the tray (its rounded corners), as a share of its
-    /// height: kept as they are when it is narrowed or widened.
-    private static let capFraction: CGFloat = 0.22
-    /// The well's edge, in from the picture's edge, as a share of its
-    /// height: the red rim's inner edge (measured on the picture: 21 of
-    /// 638 pixels), so paint goes everywhere inside the rim.
-    private static let rimFraction: Float = 21.0 / 638.0
-
-    init?(device: MTLDevice) {
-        guard let r = Renderer(device: device) else { return nil }
-        renderer = r
-        canvas = CanvasView(frame: .zero, device: device)
-        super.init(frame: .zero)
-        r.neverDries = true
-        clipsToBounds = true
-        backgroundColor = .clear
-        canvas.renderer = r
-        canvas.delegate = r
-        canvas.isOpaque = false
-        canvas.layer.isOpaque = false
-        canvas.backgroundColor = .clear
-        canvas.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-
-        cleanButton.configuration?.title = "Clean"
-        cleanButton.configuration?.cornerStyle = .capsule
-        cleanButton.addAction(UIAction { [weak self] _ in self?.clean() }, for: .touchUpInside)
-        collectButton.configuration?.title = "Collect"
-        collectButton.configuration?.cornerStyle = .capsule
-        collectButton.accessibilityHint = "Saves the tray's main colours"
-        collectButton.addAction(UIAction { [weak self] _ in self?.collect() }, for: .touchUpInside)
-        for b in [cleanButton, collectButton] {
-            b.alpha = 0
-            addSubview(b)
-        }
-        addSubview(canvas)
-        sampleRing.isHidden = true
-        // A tap on it (finger or Pencil) takes that colour again; touches
-        // there don't reach the canvas, so it doesn't paint.
-        sampleRing.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(sampleTapped)))
-        sampleRing.backgroundColor = .clear
-        sampleRing.layer.cornerRadius = 14
-        sampleRing.layer.borderWidth = 1.5
-        sampleRing.layer.borderColor = UIColor(white: 1, alpha: 0.7).cgColor
-        sampleRing.layer.shadowColor = UIColor.black.cgColor
-        sampleRing.layer.shadowOpacity = 0.2
-        sampleRing.layer.shadowRadius = 1
-        sampleRing.layer.shadowOffset = .zero
-        canvas.addSubview(sampleRing)
-
-        // A finger pulls the tray down or pushes it up (the Pencil paints).
-        let drag = UIPanGestureRecognizer(target: self, action: #selector(dragged(_:)))
-        let tap = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
-        for g in [drag, tap] as [UIGestureRecognizer] {
-            g.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
-            g.delegate = self
-            addGestureRecognizer(g)
-        }
-        // A finger or the Pencil held still on the tray is the eyedropper.
-        // It moves less than a drag needs to start, so the two don't meet.
-        let hold = UILongPressGestureRecognizer(target: self, action: #selector(held(_:)))
-        hold.minimumPressDuration = 0.45
-        hold.allowableMovement = 8
-        hold.cancelsTouchesInView = false
-        hold.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue),
-                                  NSNumber(value: UITouch.TouchType.pencil.rawValue)]
-        hold.delegate = self
-        addGestureRecognizer(hold)
-        accessibilityLabel = "Mixing tray"
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) is not used")
-    }
-
-    /// Lays the tray out across `width` points from (`x`, `y`), over a
-    /// bar `barHeight` tall: its bottom shows in the bar. A new width
-    /// gives it a new canvas (the paint on it goes).
-    func place(x: CGFloat, y: CGFloat, width: CGFloat, height: CGFloat, barHeight: CGFloat, maxHeight: CGFloat) {
-        self.barHeight = barHeight
-        let h = min(height, max(maxHeight, barHeight + 20)).rounded()
-        let scale = traitCollection.displayScale > 0 ? traitCollection.displayScale : 2
-        let pw = Int((width * scale).rounded()), ph = Int((h * scale).rounded())
-        if (pw, ph) != (pictureSize.width, pictureSize.height), pw > 0, ph > 0 {
-            trayHeight = h
-            pictureSize = (pw, ph)
-            picture = Self.trayPicture(width: pw, height: ph) ?? []
-            renderer.setBackdrop(picture.isEmpty ? nil : picture, width: pw, height: ph)
-            _ = renderer.newDocument(scale: 1, name: "Mixing tray", size: SIMD2<Float>(Float(pw), Float(ph)))
-            sampleRing.isHidden = true
-            // The well inside the red rim (the rim is about 3.3% of the
-            // picture's height thick, its inner corners rounded about 15%).
-            let H = Float(ph)
-            let inset = H * Self.rimFraction
-            renderer.well = (SIMD4<Float>(inset, inset, Float(pw) - inset, H - inset), H * 0.14)
-        }
-        pull = min(max(pull, -Self.reveal), maxPull)
-        frame = CGRect(x: x, y: y, width: width, height: barHeight + max(pull, 0))
-        layoutTray()
-        onFrameChanged?()
-    }
-
-    /// The tray moved or was pulled down or pushed up (inside the
-    /// animation, when it is animated): what peeks out under it follows.
-    var onFrameChanged: (() -> Void)?
-
-    /// Where the tray's bottom edge shows, in its superview.
-    var bottomEdge: CGFloat { frame.maxY - Self.inset + min(pull, 0) }
-    /// Where its bottom edge shows when it sits in the bar, neither pulled
-    /// down nor pushed up.
-    var restingBottomEdge: CGFloat { frame.minY + barHeight - Self.inset }
-
-    private var maxPull: CGFloat { max(trayHeight + 2 * Self.inset - barHeight, 0) }
-
-    private func layoutTray() {
-        let h = bounds.height
-        canvas.frame = CGRect(x: 0, y: h - Self.inset - trayHeight + min(pull, 0), width: bounds.width,
-                              height: trayHeight)
-        let shown = min(max(-pull / Self.reveal, 0), 1)
-        let size = CGSize(width: 92, height: 32)
-        let cy = h - Self.reveal / 2
-        cleanButton.frame = CGRect(x: bounds.midX - size.width - 6, y: cy - size.height / 2,
-                                   width: size.width, height: size.height)
-        collectButton.frame = CGRect(x: bounds.midX + 6, y: cy - size.height / 2,
-                                     width: size.width, height: size.height)
-        for b in [cleanButton, collectButton] {
-            b.alpha = shown
-            b.isUserInteractionEnabled = shown > 0.9
-        }
-    }
-
-    private func setPull(_ p: CGFloat) {
-        pull = p
-        var f = frame
-        f.size.height = barHeight + max(pull, 0)
-        frame = f
-        layoutTray()
-        onFrameChanged?()
-    }
-
-    /// The highest a drag may push the tray: up past the bar to show Clean
-    /// and Collect only when the drag starts with the tray in the bar;
-    /// from pulled down, no higher than the bar.
-    private var pushLimit: CGFloat = 0
-
-    @objc private func dragged(_ g: UIPanGestureRecognizer) {
-        switch g.state {
-        case .began:
-            pullStart = pull
-            pushLimit = pull > 0.5 ? 0 : -Self.reveal
-        case .changed:
-            let t = pullStart + g.translation(in: superview).y
-            // A little give past either end.
-            let lo = pushLimit, hi = maxPull
-            let p = t < lo ? lo - sqrt(lo - t) : t > hi ? hi + sqrt(t - hi) : t
-            setPull(p)
-        default:
-            let p = min(max(pull, pushLimit), maxPull)
-            if p < 0 {
-                // Pushed up into the buttons: all the way or not at all,
-                // whichever it is headed for.
-                let aim = pull + g.velocity(in: superview).y * 0.15
-                settle(at: aim < -Self.reveal / 2 ? -Self.reveal : 0)
-            } else if p != pull {
-                // Pulled down: stays where it is let go, back inside the
-                // ends after the give.
-                settle(at: p)
-            }
-        }
-    }
-
-    @objc private func tapped(_ g: UITapGestureRecognizer) {
-        if pull != 0 { settle(at: 0) }
-    }
-
-    /// The eyedropper on the tray (see CanvasViewController.eyedropper).
-    var onHold: ((UILongPressGestureRecognizer) -> Void)?
-
-    @objc private func held(_ g: UILongPressGestureRecognizer) {
-        // The Pencil's dab where it was held goes; the colour is picked.
-        if g.state == .began { canvas.abandonStroke() }
-        onHold?(g)
-    }
-
-    func gestureRecognizer(_ g: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        // A tap on the sample ring is the ring's (it holds still for the
-        // eyedropper all the same).
-        if g is UITapGestureRecognizer, touch.view is SampleRing { return false }
-        return !(touch.view is UIControl) && !(touch.view?.superview is UIControl)
-    }
-
-    /// Back in the bar (the drawings' grid opens, say).
-    func putAway() {
-        if pull != 0 { settle(at: 0) }
-    }
-
-    private func settle(at p: CGFloat) {
-        UIView.animate(withDuration: 0.35, delay: 0, usingSpringWithDamping: 0.85, initialSpringVelocity: 0,
-                       options: [.allowUserInteraction, .beginFromCurrentState]) {
-            self.setPull(p)
-        }
-    }
-
-    /// The tool the Pencil paints with on the tray, or nil when it takes
-    /// none (the pencil, an eraser or a solvent).
-    func setTool(_ tool: ToolState?) {
-        if let t = tool { renderer.tool = t }
-        canvas.drawingEnabled = tool != nil
-    }
-
-    /// Clean: all the paint goes.
-    func clean() {
-        renderer.clear()
-        sampleRing.isHidden = true
-        settle(at: 0)
-    }
-
-    /// A faint white ring around the spot the eyedropper last took a colour
-    /// from (a point in the tray's canvas view), until another or Clean.
-    private let sampleRing = SampleRing()
-    private var sampleColor: UIColor?
-    /// The ring was tapped: its colour again.
-    var onSampleTapped: ((UIColor) -> Void)?
-
-    func markSample(at p: CGPoint, color: UIColor) {
-        let d: CGFloat = 28
-        sampleRing.bounds = CGRect(x: 0, y: 0, width: d, height: d)
-        sampleRing.center = p
-        sampleRing.isHidden = false
-        sampleColor = color
-    }
-
-    @objc private func sampleTapped() {
-        guard !sampleRing.isHidden, let c = sampleColor else { return }
-        onSampleTapped?(c)
-        // A brief brightening says it took.
-        sampleRing.layer.borderColor = UIColor.white.cgColor
-        UIView.animate(withDuration: 0.35) {
-            self.sampleRing.transform = CGAffineTransform(scaleX: 1.25, y: 1.25)
-        } completion: { _ in
-            UIView.animate(withDuration: 0.25) { self.sampleRing.transform = .identity }
-            self.sampleRing.layer.borderColor = UIColor(white: 1, alpha: 0.7).cgColor
-        }
-    }
-
-    /// Collect: the tray's main colours (up to five) go to the saved colours.
-    func collect() {
-        guard !collecting else { return }
-        collecting = true
-        collectButton.isEnabled = false
-        let picture = self.picture, size = pictureSize
-        renderer.export(transparent: true) { [weak self] data in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let colors = data.flatMap { MixingTray.mainColors(png: $0, tray: picture, traySize: size) } ?? []
-                DispatchQueue.main.async {
-                    guard let self = self else { return }
-                    self.collecting = false
-                    self.collectButton.isEnabled = true
-                    if !colors.isEmpty { self.onCollect?(colors) }
-                    self.settle(at: 0)
-                }
-            }
-        }
-    }
-
-    // MARK: The picture
-
-    /// The tray's picture at `width` x `height` pixels: its rounded ends
-    /// as they are, its middle stretched or squeezed between them. RGBA,
-    /// rows top to bottom, sRGB, straight alpha.
-    static func trayPicture(width: Int, height: Int) -> [UInt8]? {
-        guard let image = UIImage(named: "MixingTray")?.cgImage,
-              let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
-        let iw = image.width, ih = image.height
-        let cap = Int((CGFloat(ih) * capFraction).rounded())
-        let w = CGFloat(width), h = CGFloat(height)
-        let end = min((h * capFraction).rounded(), (w / 2).rounded(.down))
-        guard iw > 2 * cap, let left = image.cropping(to: CGRect(x: 0, y: 0, width: cap, height: ih)),
-              let middle = image.cropping(to: CGRect(x: cap, y: 0, width: iw - 2 * cap, height: ih)),
-              let right = image.cropping(to: CGRect(x: iw - cap, y: 0, width: cap, height: ih)) else { return nil }
-        var bytes = [UInt8](repeating: 0, count: width * height * 4)
-        let drawn: Bool = bytes.withUnsafeMutableBytes { b in
-            guard let ctx = CGContext(data: b.baseAddress, width: width, height: height, bitsPerComponent: 8,
-                                      bytesPerRow: width * 4, space: space,
-                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
-            ctx.interpolationQuality = .high
-            ctx.draw(left, in: CGRect(x: 0, y: 0, width: end, height: h))
-            ctx.draw(middle, in: CGRect(x: end, y: 0, width: w - 2 * end, height: h))
-            ctx.draw(right, in: CGRect(x: w - end, y: 0, width: end, height: h))
-            return true
-        }
-        guard drawn else { return nil }
-        // Straight alpha, as the display expects it.
-        for i in stride(from: 0, to: bytes.count, by: 4) {
-            let a = Int(bytes[i + 3])
-            guard a > 0, a < 255 else { continue }
-            for c in 0..<3 { bytes[i + c] = UInt8(min(Int(bytes[i + c]) * 255 / a, 255)) }
-        }
-        return bytes
-    }
-
-    // MARK: Collect
-
-    /// Up to five colours that cover most of the tray's paint, the most
-    /// first (sRGB 0...1): the paint, read small and only where the tray
-    /// is, sorted into groups by colour (k-means in Oklab, each pixel
-    /// counting as much as there is paint on it).
-    static func mainColors(png: Data, tray: [UInt8], traySize: (width: Int, height: Int)) -> [[Float]] {
-        guard let source = CGImageSourceCreateWithData(png as CFData, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
-              let rgba = straightRGBA(image) else { return [] }
-        let (pixels, iw, ih) = rgba
-        // Read small: about 200 pixels across.
-        let step = max(1, iw / 200)
-        let white = oklab(fromSRGB: SIMD3<Float>(1, 1, 1))
-        var lab: [SIMD3<Float>] = [], weight: [Float] = []
-        for y in stride(from: step / 2, to: ih, by: step) {
-            for x in stride(from: step / 2, to: iw, by: step) {
-                // Only paint on the tray itself, not past its rim.
-                if traySize.width > 0, tray.count == traySize.width * traySize.height * 4 {
-                    let tx = min(x * traySize.width / iw, traySize.width - 1)
-                    let ty = min(y * traySize.height / ih, traySize.height - 1)
-                    if tray[(ty * traySize.width + tx) * 4 + 3] < 128 { continue }
-                    // Nor on the rim (the well is all the brush reaches).
-                    let rim = Int(Float(traySize.height) * rimFraction)
-                    if tx < rim || ty < rim || tx >= traySize.width - rim || ty >= traySize.height - rim { continue }
-                }
-                // The colour the marks have on white; how much paint is
-                // there: how much it hides (opaque paint) or how far it is
-                // from white (ink, which the paper shows through).
-                let i = (y * iw + x) * 4
-                let rgb = SIMD3<Float>(Float(pixels[i]), Float(pixels[i + 1]), Float(pixels[i + 2])) / 255
-                let c = oklab(fromSRGB: rgb)
-                let paint = max(Float(pixels[i + 3]) / 255, min(simd_distance(c, white) / 0.12, 1))
-                guard paint > 0.15 else { continue }
-                lab.append(c)
-                weight.append(paint)
-            }
-        }
-        guard !lab.isEmpty else { return [] }
-        // Seeds: the most covered pixel, then each time the pixel farthest
-        // from the seeds so far (counting its cover).
-        var centres: [SIMD3<Float>] = []
-        if let first = weight.indices.max(by: { weight[$0] < weight[$1] }) { centres.append(lab[first]) }
-        var nearest = lab.map { simd_distance_squared($0, centres[0]) }
-        while centres.count < 5 {
-            guard let far = lab.indices.max(by: { nearest[$0] * weight[$0] < nearest[$1] * weight[$1] }),
-                  nearest[far] > 1e-6 else { break }
-            centres.append(lab[far])
-            for i in lab.indices { nearest[i] = min(nearest[i], simd_distance_squared(lab[i], lab[far])) }
-        }
-        var group = [Int](repeating: 0, count: lab.count)
-        var totals = [Float](repeating: 0, count: centres.count)
-        for _ in 0..<12 {
-            for i in lab.indices {
-                var best = 0, bestD = Float.infinity
-                for (j, c) in centres.enumerated() {
-                    let d = simd_distance_squared(lab[i], c)
-                    if d < bestD { bestD = d; best = j }
-                }
-                group[i] = best
-            }
-            var sums = [SIMD3<Float>](repeating: .zero, count: centres.count)
-            totals = [Float](repeating: 0, count: centres.count)
-            for i in lab.indices {
-                sums[group[i]] += lab[i] * weight[i]
-                totals[group[i]] += weight[i]
-            }
-            for j in centres.indices where totals[j] > 0 { centres[j] = sums[j] / totals[j] }
-        }
-        // The biggest groups first; specks and near repeats go.
-        let all = totals.reduce(0, +)
-        var picked: [SIMD3<Float>] = []
-        for j in centres.indices.sorted(by: { totals[$0] > totals[$1] }) where totals[j] >= all * 0.03 {
-            if picked.contains(where: { simd_distance($0, centres[j]) < 0.04 }) { continue }
-            picked.append(centres[j])
-        }
-        return picked.map { c in
-            let s = srgb(fromOklab: c)
-            return [s.x, s.y, s.z].map { min(max($0, 0), 1) }
-        }
-    }
-
-    /// The image's pixels as 8-bit RGBA with straight (not premultiplied)
-    /// alpha, rows top to bottom: an exported tray keeps the colour of
-    /// ink even where it hides almost nothing, which drawing it into a
-    /// premultiplied context would lose.
-    private static func straightRGBA(_ image: CGImage) -> ([UInt8], Int, Int)? {
-        let w = image.width, h = image.height
-        guard w > 0, h > 0 else { return nil }
-        let info = image.bitmapInfo
-        let order = info.intersection(.byteOrderMask)
-        let alpha = image.alphaInfo
-        if image.bitsPerComponent == 8, image.bitsPerPixel == 32,
-           order == [] || order == .byteOrder32Big,
-           alpha == .last || alpha == .premultipliedLast || alpha == .noneSkipLast,
-           let data = image.dataProvider?.data, let base = CFDataGetBytePtr(data) {
-            var out = [UInt8](repeating: 0, count: w * h * 4)
-            let row = image.bytesPerRow
-            guard CFDataGetLength(data) >= row * h else { return nil }
-            for y in 0..<h {
-                for x in 0..<w {
-                    let s = y * row + x * 4, d = (y * w + x) * 4
-                    var a = Int(base[s + 3])
-                    if alpha == .noneSkipLast { a = 255 }
-                    for c in 0..<3 {
-                        let v = Int(base[s + c])
-                        out[d + c] = alpha == .premultipliedLast && a > 0 ? UInt8(min(v * 255 / a, 255)) : UInt8(v)
-                    }
-                    out[d + 3] = UInt8(a)
-                }
-            }
-            return (out, w, h)
-        }
-        // Another layout: drawn over white (marks that hide little come out
-        // paler than they are, but keep their hue).
-        guard let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
-        var out = [UInt8](repeating: 255, count: w * h * 4)
-        let drawn: Bool = out.withUnsafeMutableBytes { b in
-            guard let ctx = CGContext(data: b.baseAddress, width: w, height: h, bitsPerComponent: 8,
-                                      bytesPerRow: w * 4, space: space,
-                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return false }
-            ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
-            return true
-        }
-        guard drawn else { return nil }
-        for i in stride(from: 3, to: out.count, by: 4) { out[i] = 0 }
-        return (out, w, h)
-    }
-
-    private static func oklab(fromSRGB c: SIMD3<Float>) -> SIMD3<Float> {
-        func lin(_ v: Float) -> Float { v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
-        let r = lin(c.x), g = lin(c.y), b = lin(c.z)
-        let l = cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
-        let m = cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
-        let s = cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
-        return SIMD3<Float>(0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
-                            1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
-                            0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s)
-    }
-
-    private static func srgb(fromOklab c: SIMD3<Float>) -> SIMD3<Float> {
-        let l = c.x + 0.3963377774 * c.y + 0.2158037573 * c.z
-        let m = c.x - 0.1055613458 * c.y - 0.0638541728 * c.z
-        let s = c.x - 0.0894841775 * c.y - 1.2914855480 * c.z
-        let l3 = l * l * l, m3 = m * m * m, s3 = s * s * s
-        let r = 4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3
-        let g = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3
-        let b = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3
-        func enc(_ v: Float) -> Float {
-            let v = min(max(v, 0), 1)
-            return v <= 0.0031308 ? v * 12.92 : 1.055 * pow(v, 1 / 2.4) - 0.055
-        }
-        return SIMD3<Float>(enc(r), enc(g), enc(b))
-    }
 }
 
 extension CanvasViewController: UIDocumentPickerDelegate {

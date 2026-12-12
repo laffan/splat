@@ -460,10 +460,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         case snapshot(completion: (UUID, CanvasSnapshot?) -> Void)
         case restore(StrokeDocument, CanvasSnapshot)
         case export(transparent: Bool, completion: (Data?) -> Void)
+        case shownPicture(completion: (CGImage?) -> Void)
         case thumbnail(maxSide: Int, completion: (Data?, Int, Int) -> Void)
         case paperSwatch(width: Int, height: Int, completion: (CGImage?) -> Void)
         case pick(center: SIMD2<Int>, radius: Int, completion: (SIMD3<Float>?) -> Void)
-        case pickPaint(center: SIMD2<Int>, radius: Int, completion: (SIMD3<Float>?, Float) -> Void)
         case region(origin: SIMD2<Int>, side: Int, completion: (CGImage?) -> Void)
         case moveBegin
         case move(SIMD2<Int>)
@@ -503,11 +503,15 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// Draws a notebook page's fold, a faint line down the middle of the
     /// view (never into the canvas). Main thread.
     var showsFold = false { didSet { if showsFold != oldValue { needsPresent = true } } }
-    /// The mixing tray: the canvas shows its marks alone over `backdrop`
-    /// (a picture as large as the canvas, straight alpha), clear outside
-    /// it, and its ink never dries.
+    /// The canvas shows its marks alone over `backdrop`, and is clear
+    /// outside it: a picture (the notebook cover's leather), or for the
+    /// background sheet one pixel of `backdropColor` (sRGB 0...1)
+    /// stretched over the canvas.
     private(set) var backdrop: MTLTexture?
-    var neverDries = false
+    private(set) var backdropColor: SIMD3<Float>?
+    /// What shows past the canvas's edge, premultiplied: the gutter's grey,
+    /// or clear where the background sheet lies under this canvas. Main thread.
+    var gutterColor = SIMD4<Float>(0.17, 0.17, 0.18, 1) { didSet { if gutterColor != oldValue { needsPresent = true } } }
     /// A layered scrap (opened from a PSD): the layers under and over the
     /// open one, flattened (sRGB, premultiplied, canvas sized), which the
     /// canvas is shown between (see SPLAT_COMPOSITE_LAYERS). Nil for any
@@ -660,7 +664,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         // Documents default to a landscape canvas the size of the display.
         baseSize = SIMD2<Float>(Float(max(w, h)), Float(min(w, h)))
         if document.size.x <= 0 { document.size = baseSize }
-        let size = document.canvasSize
+        // A document waiting to load sizes it instead, so no canvas is
+        // made only to be replaced.
+        let next = latestDocument
+        let size = hasPendingLoad && next.size.x > 0 ? next.canvasSize : document.canvasSize
         allocateCanvas(width: size.width, height: size.height)
         return true
     }
@@ -756,10 +763,11 @@ final class Renderer: NSObject, MTKViewDelegate {
         enqueue(.surface(s))
     }
 
-    /// Lays the canvas over a picture (`rgba`: straight alpha, sRGB, rows
-    /// top to bottom, `width` x `height`, stretched over the canvas), or
-    /// back on its paper with nil.
+    /// Lays the canvas's marks over a picture (sRGB RGBA, straight alpha,
+    /// `width` x `height`, stretched over the canvas), as the notebook
+    /// cover's leather; nil puts them back on their paper.
     func setBackdrop(_ rgba: [UInt8]?, width: Int, height: Int) {
+        backdropColor = nil
         guard let rgba = rgba, width > 0, height > 0, rgba.count >= width * height * 4 else {
             backdrop = nil
             needsFullComposite = true
@@ -771,6 +779,36 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         needsFullComposite = true
         needsPresent = true
+    }
+
+    /// Lays the canvas's marks over a flat colour (sRGB 0...1), as the
+    /// background sheet is, or back on its paper with nil.
+    func setBackdropColor(_ rgb: SIMD3<Float>?) {
+        backdropColor = rgb
+        if let rgb = rgb {
+            let c = rgb.clamped(lowerBound: SIMD3<Float>(repeating: 0), upperBound: SIMD3<Float>(repeating: 1))
+            var px: [UInt8] = [UInt8(c.x * 255 + 0.5), UInt8(c.y * 255 + 0.5), UInt8(c.z * 255 + 0.5), 255]
+            backdrop = px.withUnsafeMutableBytes { b in
+                uploadedTexture(.rgba8Unorm, 1, 1, bytes: b.baseAddress!, bytesPerRow: 4)
+            }
+        } else {
+            backdrop = nil
+        }
+        needsFullComposite = true
+        needsPresent = true
+    }
+
+    /// The marks on white with how much they hide (sRGB bytes, as the
+    /// display holds them on a backdrop) as shown over the backdrop's
+    /// colour: transparent media multiply it, opaque paint covers it.
+    private static func overBackdrop(_ px: UnsafeMutablePointer<UInt8>, _ o: Int, _ t: SIMD3<Float>) {
+        let a = Float(px[o + 3]) / 255
+        for k in 0..<3 {
+            let m = Float(px[o + k]) / 255
+            let shown = t[k] * m * (1 - a) + m * a
+            px[o + k] = UInt8(min(max(shown, 0), 1) * 255 + 0.5)
+        }
+        px[o + 3] = 255
     }
 
     /// Shows the canvas as one layer of a layered scrap, between `under`
@@ -831,6 +869,26 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// `completion` runs on the main queue.
     func export(transparent: Bool, completion: @escaping (Data?) -> Void) {
         enqueue(.export(transparent: transparent, completion: completion))
+    }
+
+    /// The whole canvas as it is shown, canvas pixels, opaque: the page
+    /// with its paper (as JPEG has it), or over a backdrop, the marks on
+    /// its colour (the background sheet). `completion` runs on the main
+    /// queue.
+    func shownPicture(completion: @escaping (CGImage?) -> Void) {
+        enqueue(.shownPicture(completion: completion))
+    }
+
+    /// Where the page lies in the view (UIKit points) when it rests
+    /// fitted between the bars: zoom 1, not slid or turned.
+    func restingPageFrame(scale: CGFloat) -> CGRect {
+        guard canvasWidth > 0, scale > 0 else { return .zero }
+        let a = fitArea()
+        let s = fitScale(a)
+        let size = SIMD2<Float>(Float(canvasWidth), Float(canvasHeight)) * s
+        let o = a.origin + (a.size - size) * 0.5
+        let k = 1 / Float(scale)
+        return CGRect(x: CGFloat(o.x * k), y: CGFloat(o.y * k), width: CGFloat(size.x * k), height: CGFloat(size.y * k))
     }
 
     /// A small picture of the canvas as it is shown, at most `maxSide`
@@ -919,8 +977,10 @@ final class Renderer: NSObject, MTKViewDelegate {
             blit.endEncoding()
             pixels = buffer
         }
+        let tint = backdropColor
         cb.addCompletedHandler { _ in
-            // The gutter's grey past the canvas; the canvas opaque.
+            // The gutter's grey past the canvas; the canvas opaque (over a
+            // backdrop, the marks laid over its colour).
             var out = [UInt8](repeating: 0, count: side * side * 4)
             for i in stride(from: 0, to: out.count, by: 4) {
                 out[i] = 43; out[i + 1] = 43; out[i + 2] = 46; out[i + 3] = 255
@@ -929,6 +989,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 for j in 0..<h {
                     for i in 0..<w {
                         let o = j * rowBytes + i * 4
+                        if let t = tint { Renderer.overBackdrop(px, o, t) }
                         let d = ((y0 - origin.y + j) * side + (x0 - origin.x + i)) * 4
                         out[d] = px[o]; out[d + 1] = px[o + 1]; out[d + 2] = px[o + 2]; out[d + 3] = 255
                     }
@@ -944,21 +1005,6 @@ final class Renderer: NSObject, MTKViewDelegate {
             }
             DispatchQueue.main.async { completion(picture) }
         }
-    }
-
-    /// The eyedropper on the mixing tray: the paint under `p`, or nil where
-    /// there is too little of it to tell (the bare tray).
-    func pickPaint(atViewPoint p: CGPoint, scale: CGFloat, completion: @escaping (SIMD3<Float>?) -> Void) {
-        let c = canvasPoint(fromViewPoint: p, scale: scale)
-        guard canvasWidth > 0, c.x >= 0, c.y >= 0, c.x < Float(canvasWidth), c.y < Float(canvasHeight) else {
-            completion(nil)
-            return
-        }
-        let r = min(max(Int(Float(scale) * 3), 2), 24)
-        edits.append(.pickPaint(center: SIMD2<Int>(Int(c.x), Int(c.y)), radius: r) { colour, amount in
-            completion(amount >= 0.25 ? colour : nil)
-        })
-        needsPresent = true
     }
 
     // MARK: - Move tool
@@ -2391,10 +2437,6 @@ final class Renderer: NSObject, MTKViewDelegate {
     func strokeBegan(_ s: StylusSample) {
         guard replay == nil, piece == nil else { return }
         if strokes.isActive { strokeEnded(nil) }
-        // The brush's centre stays in the well; the rest of it may go over
-        // the rim, where nothing shows (the shader keeps marks in the well).
-        wellReach = 0
-        let s = keptInWell(s)
         // The size slider is in screen pixels on the paper: on a magnified
         // (cropped) document the stroke is recorded correspondingly smaller.
         var t = tool
@@ -2407,135 +2449,23 @@ final class Renderer: NSObject, MTKViewDelegate {
         if t.kind == .sponge { lastSpongeSeed = t.seed }
         beginStroke(s, tool: t)
         document.beginStroke(tool: t.recorded, sample: documentSample(s))
-        if mixes && t.kind != .sponge {
-            mixColor = t.color
-            mixPoint = s.position
-            requestMixPick()
-        }
     }
 
     func strokeMoved(_ s: StylusSample) {
         guard replay == nil, strokes.isActive else { return }
-        let s = keptInWell(s)
         strokes.add(s)
         document.addSample(documentSample(s))
-        if mixColor != nil {
-            mixPoint = s.position
-            requestMixPick()
-        }
     }
 
     func strokeEnded(_ s: StylusSample?) {
         guard replay == nil else { return }
-        let s = s.map(keptInWell)
         if let s = s, strokes.isActive { document.addSample(documentSample(s)) }
         document.endStroke()
         endStroke(s)
-        finishMix()
-    }
-
-    // MARK: Mixing (the mixing tray)
-
-    /// The mixing tray's well (canvas pixels: x0, y0, x1, y1, and its
-    /// corner radius): the brush is kept inside it, off the rim, and marks
-    /// outside it are not shown.
-    var well: (box: SIMD4<Float>, radius: Float)? {
-        didSet { needsPresent = true }
-    }
-    /// How far the brush's centre stays from the well's edge this stroke
-    /// (none: up to the rim).
-    private var wellReach: Float = 0
-
-    /// `s` moved to the nearest point in the well.
-    private func keptInWell(_ s: StylusSample) -> StylusSample {
-        guard let w = well else { return s }
-        var out = s
-        out.position = Renderer.nearestInRoundedBox(s.position, box: w.box, radius: w.radius, inset: wellReach)
-        return out
-    }
-
-    /// The nearest point to `p` in the rounded rectangle `box` (corner
-    /// `radius`) shrunk by `inset` on every side (its middle when the
-    /// inset leaves nothing).
-    static func nearestInRoundedBox(_ p: SIMD2<Float>, box: SIMD4<Float>, radius: Float,
-                                    inset: Float) -> SIMD2<Float> {
-        let lo = SIMD2<Float>(box.x, box.y), hi = SIMD2<Float>(box.z, box.w)
-        let mid = (lo + hi) * 0.5
-        let half = pointwiseMax((hi - lo) * 0.5 - inset, SIMD2<Float>(0, 0))
-        let r = min(max(radius - inset, 0), half.x, half.y)
-        let d = p - mid
-        var q = pointwiseMin(pointwiseMax(d, -half), half)
-        // In a corner: onto its arc.
-        let core = half - r
-        let a = SIMD2<Float>(abs(q.x), abs(q.y))
-        if r > 0, a.x > core.x, a.y > core.y {
-            let sign = SIMD2<Float>(q.x < 0 ? -1 : 1, q.y < 0 ? -1 : 1)
-            let c = core * sign
-            let v = q - c
-            let len = simd_length(v)
-            if len > r { q = c + v / len * r }
-        }
-        return mid + q
-    }
-
-    /// The mixing tray: as the brush (ink or oil) moves through paint it
-    /// takes on the colour there, so it lays the mix it is stirring. Each
-    /// stroke starts from the tool's own colour, which the tray never
-    /// changes.
-    var mixes = false
-    /// The brush's colour during a stroke (linear), nil when not mixing.
-    private var mixColor: SIMD3<Float>?
-    private var mixPoint: SIMD2<Float>?
-    private var mixPickInFlight = false
-    /// How fast the brush takes on the colour under it, per read (about one
-    /// a frame), where the paint covers all of the spot read.
-    private static let mixRate: Float = 0.12
-
-    private var mixRadius: Int {
-        min(max(Int((tool.radius * document.scale * 0.5).rounded()), 2), 24)
-    }
-
-    /// Reads the paint under the brush (one read at a time) and turns the
-    /// brush's colour towards it.
-    private func requestMixPick() {
-        guard !mixPickInFlight, let p = mixPoint, canvasWidth > 0 else { return }
-        mixPickInFlight = true
-        let c = SIMD2<Int>(min(max(Int(p.x), 0), canvasWidth - 1), min(max(Int(p.y), 0), canvasHeight - 1))
-        // Not enqueue: that would end the stroke.
-        edits.append(.pickPaint(center: c, radius: mixRadius) { [weak self] colour, amount in
-            guard let self = self else { return }
-            self.mixPickInFlight = false
-            guard let m = self.mixColor, let colour = colour else { return }
-            let k = min(max(Renderer.mixRate * amount, 0), 1)
-            self.mixColor = m + (Renderer.linear(colour) - m) * k
-        })
-    }
-
-    /// The tray's eyedropper took over a stroke that had just begun: the
-    /// stroke goes, with what it laid, and the brush carries nothing off.
-    func dropStroke() {
-        guard strokes.isActive else { return }
-        mixColor = nil
-        mixPoint = nil
-        undo()
-    }
-
-    /// The stroke has lifted: the brush goes back to the tool's own colour.
-    private func finishMix() {
-        mixColor = nil
-        mixPoint = nil
     }
 
     private static func linear(_ c: SIMD3<Float>) -> SIMD3<Float> {
         func f(_ v: Float) -> Float { v <= 0.04045 ? v / 12.92 : powf((v + 0.055) / 1.055, 2.4) }
-        return SIMD3<Float>(f(c.x), f(c.y), f(c.z))
-    }
-
-    private static func encoded(_ c: SIMD3<Float>) -> SIMD3<Float> {
-        func f(_ v: Float) -> Float {
-            let v = min(max(v, 0), 1)
-            return v <= 0.0031308 ? v * 12.92 : 1.055 * powf(v, 1 / 2.4) - 0.055
-        }
         return SIMD3<Float>(f(c.x), f(c.y), f(c.z))
     }
 
@@ -2550,10 +2480,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         if strokes.isActive { endStroke(nil) }
         strokeTool = t
         touchdown = s.timestamp
-        var config = t.brushConfig
-        // The mixing tray's ink and oil never run out.
-        if mixes && (t.kind == .ink || t.kind == .oil) && !t.erases { config.neverDry = true }
-        strokes.begin(s, config: config)
+        strokes.begin(s, config: t.brushConfig)
     }
 
     private func endStroke(_ s: StylusSample?) {
@@ -3074,6 +3001,8 @@ final class Renderer: NSObject, MTKViewDelegate {
                 encodeSnapshot(cb, completion: completion)
             case .export(let transparent, let completion):
                 encodeExport(cb, compute: &compute, transparent: transparent, completion: completion)
+            case .shownPicture(let completion):
+                encodeExport(cb, compute: &compute, transparent: backdrop != nil, shown: completion) { _ in }
             case .thumbnail(let maxSide, let completion):
                 compute?.endEncoding()
                 compute = nil
@@ -3090,10 +3019,6 @@ final class Renderer: NSObject, MTKViewDelegate {
                 compute?.endEncoding()
                 compute = nil
                 encodeRegion(cb, origin: origin, side: side, completion: completion)
-            case .pickPaint(let center, let radius, let completion):
-                compute?.endEncoding()
-                compute = nil
-                encodePaintPick(cb, center: center, radius: radius, completion: completion)
             case .moveBegin:
                 compute?.endEncoding()
                 compute = nil
@@ -3239,10 +3164,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                     du.turn = SIMD2<Float>(cos(viewTurn), sin(viewTurn))
                     du.turnPivot = turnPivot()
                 }
-                if let w = well {
-                    du.well = w.box
-                    du.wellRadius = max(w.radius, 0.5)
-                }
+                du.gutter = gutterColor
                 let floating = piece.flatMap { p in emptyPiece.map { (p, $0) } }
                 if let g = guide {
                     let G = pieceUniforms(g)
@@ -3377,18 +3299,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         u.surface = SplatDefaultSurface(surface.kind32)
         var k = Renderer.redrawDryingFactor(density: document.density, magnification: document.magnification)
         if let seconds = dryTime { k *= Renderer.dryingMultiplier(seconds: seconds, paper: surface.texture) }
-        // The mixing tray: nothing evaporates or soaks in, so its ink
-        // stays wet and can be worked again at any time.
-        if neverDries { k = 0 }
         if k != 1 { u.surface = SplatSurfaceDrying(u.surface, k) }
-        // And what does lodge there, the brush works loose again.
-        if neverDries { u.surface.tray = 1 }
         u.surface.resScale = document.density
         u.paperOrigin = document.paperOrigin * document.density
         u.tool = (t ?? tool).params
-        // The mixing tray's ink is neat: full strength, flowing as freely
-        // as its water says.
-        if neverDries && u.tool.kind == Int32(SPLAT_TOOL_INK) && u.tool.erase < 0.5 { u.tool.neat = 1 }
         return u
     }
 
@@ -3500,8 +3414,6 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     private func encodeSegment(_ seg: Segment, enc: MTLComputeCommandEncoder, now: Double) {
         var seg = seg
-        // The mixing tray: the brush lays the colour it has taken on.
-        if let m = mixColor, seg.tool.kind != .sponge { seg.tool.color = m }
         let t = seg.tool
 
         if seg.begins && t.kind != .pencil && !t.erases {
@@ -3810,15 +3722,18 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     // MARK: - Export
 
+    /// `shown`: instead of encoding, the picture as the canvas is shown
+    /// over its backdrop's colour (opaque sRGB), for the background sheet.
     private func encodeExport(_ cb: MTLCommandBuffer, compute: inout MTLComputeCommandEncoder?,
-                              transparent: Bool, completion: @escaping (Data?) -> Void) {
+                              transparent: Bool, shown: ((CGImage?) -> Void)? = nil,
+                              completion: @escaping (Data?) -> Void) {
         let w = canvasWidth, h = canvasHeight
         if exportImage == nil { exportImage = makeTexture(.rgba8Unorm, w, h) }
         if exportList == nil { exportList = device.makeBuffer(length: grid.count * 8, options: .storageModeShared) }
         let rowBytes = w * 4
-        guard let image = exportImage, let list = exportList,
+        guard w > 0, h > 0, let image = exportImage, let list = exportList,
               let pixels = device.makeBuffer(length: rowBytes * h, options: .storageModeShared) else {
-            DispatchQueue.main.async { completion(nil) }
+            DispatchQueue.main.async { completion(nil); shown?(nil) }
             return
         }
         let entries = list.contents().assumingMemoryBound(to: SIMD2<UInt32>.self)
@@ -3858,12 +3773,30 @@ final class Renderer: NSObject, MTKViewDelegate {
                   sourceSize: MTLSize(width: w, height: h, depth: 1), to: pixels, destinationOffset: 0,
                   destinationBytesPerRow: rowBytes, destinationBytesPerImage: rowBytes * h)
         blit.endEncoding()
+        let tint = backdropColor
         cb.addCompletedHandler { _ in
             DispatchQueue.global(qos: .userInitiated).async {
+                if let shown = shown {
+                    let px = pixels.contents().assumingMemoryBound(to: UInt8.self)
+                    if let t = tint { for i in 0..<(w * h) { Renderer.overBackdrop(px, i * 4, t) } }
+                    let picture = Renderer.opaqueImage(Data(bytes: px, count: rowBytes * h), width: w, height: h)
+                    DispatchQueue.main.async { shown(picture) }
+                    return
+                }
                 let data = ImageExport.encode(pixels.contents(), width: w, height: h, transparent: transparent)
                 DispatchQueue.main.async { completion(data) }
             }
         }
+    }
+
+    /// Opaque sRGB RGBA bytes, rows top to bottom, as a picture.
+    private static func opaqueImage(_ data: Data, width: Int, height: Int) -> CGImage? {
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let provider = CGDataProvider(data: data as CFData) else { return nil }
+        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                       bytesPerRow: width * 4, space: space,
+                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                       provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
     }
 
     // MARK: - Thumbnail
@@ -4003,8 +3936,11 @@ final class Renderer: NSObject, MTKViewDelegate {
                   sourceSize: MTLSize(width: w, height: h, depth: 1), to: pixels, destinationOffset: 0,
                   destinationBytesPerRow: rowBytes, destinationBytesPerImage: rowBytes * h)
         blit.endEncoding()
+        let tint = backdropColor
         cb.addCompletedHandler { _ in
-            // The display texture is sRGB RGBA bytes; average in linear light.
+            // The display texture is sRGB RGBA bytes (over a backdrop, the
+            // marks on white: laid over its colour first); average in
+            // linear light.
             func linear(_ v: UInt8) -> Float {
                 let c = Float(v) / 255
                 return c <= 0.04045 ? c / 12.92 : powf((c + 0.055) / 1.055, 2.4)
@@ -4022,62 +3958,13 @@ final class Renderer: NSObject, MTKViewDelegate {
                     let dx = Float(x0 + i - center.x), dy = Float(y0 + j - center.y)
                     guard dx * dx + dy * dy <= reach else { continue }
                     let o = j * rowBytes + i * 4
+                    if let t = tint { Renderer.overBackdrop(px, o, t) }
                     sum += SIMD3<Float>(linear(px[o]), linear(px[o + 1]), linear(px[o + 2]))
                     n += 1
                 }
             }
             let colour = n > 0 ? SIMD3<Float>(encoded(sum.x / n), encoded(sum.y / n), encoded(sum.z / n)) : nil
             DispatchQueue.main.async { completion(colour) }
-        }
-    }
-
-    /// The paint at a spot (the mixing tray's marks over white): its
-    /// colour, averaged in linear light with each pixel counting as much as
-    /// there is paint on it (how much it hides the paper, or how far from
-    /// white it is, for ink the paper shows through), and how much paint
-    /// there is, 0...1 (0: bare; the colour is nil).
-    private func encodePaintPick(_ cb: MTLCommandBuffer, center: SIMD2<Int>, radius r: Int,
-                                 completion: @escaping (SIMD3<Float>?, Float) -> Void) {
-        let x0 = max(center.x - r, 0), y0 = max(center.y - r, 0)
-        let x1 = min(center.x + r, canvasWidth - 1), y1 = min(center.y + r, canvasHeight - 1)
-        let w = x1 - x0 + 1, h = y1 - y0 + 1
-        let rowBytes = 256
-        guard w > 0, h > 0, w * 4 <= rowBytes, let image = display,
-              let pixels = device.makeBuffer(length: rowBytes * h, options: .storageModeShared),
-              let blit = cb.makeBlitCommandEncoder() else {
-            DispatchQueue.main.async { completion(nil, 0) }
-            return
-        }
-        blit.copy(from: image, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: x0, y: y0, z: 0),
-                  sourceSize: MTLSize(width: w, height: h, depth: 1), to: pixels, destinationOffset: 0,
-                  destinationBytesPerRow: rowBytes, destinationBytesPerImage: rowBytes * h)
-        blit.endEncoding()
-        cb.addCompletedHandler { _ in
-            func linear(_ v: UInt8) -> Float {
-                let c = Float(v) / 255
-                return c <= 0.04045 ? c / 12.92 : powf((c + 0.055) / 1.055, 2.4)
-            }
-            let px = pixels.contents().assumingMemoryBound(to: UInt8.self)
-            let reach = (Float(r) + 0.5) * (Float(r) + 0.5)
-            var sum = SIMD3<Float>(0, 0, 0)
-            var weight: Float = 0, n: Float = 0
-            for j in 0..<h {
-                for i in 0..<w {
-                    let dx = Float(x0 + i - center.x), dy = Float(y0 + j - center.y)
-                    guard dx * dx + dy * dy <= reach else { continue }
-                    let o = j * rowBytes + i * 4
-                    let lowest = Float(min(px[o], px[o + 1], px[o + 2])) / 255
-                    let paint = max(Float(px[o + 3]) / 255, min((1 - lowest) / 0.15, 1))
-                    n += 1
-                    guard paint > 0.03 else { continue }
-                    sum += SIMD3<Float>(linear(px[o]), linear(px[o + 1]), linear(px[o + 2])) * paint
-                    weight += paint
-                }
-            }
-            let amount = n > 0 ? weight / n : 0
-            let mean: SIMD3<Float>? = weight > 0 ? sum / weight : nil
-            let colour = mean.map { Renderer.encoded($0) }
-            DispatchQueue.main.async { completion(colour, amount) }
         }
     }
 

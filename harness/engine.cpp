@@ -222,8 +222,7 @@ void Engine::inkDeposit(const std::vector<SplatDab>& dabs, double now)
             if (sponge) {
                 // As k_inkDeposit: the sponge lifts wet ink out of the
                 // paper into the film, then drinks.
-                // On the mixing tray it takes nothing.
-                if (U.surface.tray > 0.5f || w4.w <= INK_SPONGE_WALL) continue;
+                if (w4.w <= INK_SPONGE_WALL) continue;
                 float4 left = w4;
                 float4 st = stain.read(xx, y);
                 bool lifted = false;
@@ -259,10 +258,8 @@ void Engine::inkDeposit(const std::vector<SplatDab>& dabs, double now)
                 addedPigment += dep.pigment;
                 pressed += dep.stain;
             }
-            // As k_inkDeposit: on the mixing tray a full pool overflows.
-            float keep = U.surface.tray > 0.5f ? inkTrayKeep(water, U.tool.water) : 1.0f;
             if (addedPigment > 0.0f || water > w4.w) {
-                ink.write(store16(f4((w4.xyz + density * addedPigment) * keep, water * keep), xx, y, 0), xx, y);
+                ink.write(store16(f4(w4.xyz + density * addedPigment, water), xx, y, 0), xx, y);
             }
             // As k_inkDeposit: ink poured into standing water stirs the
             // puddle, but not a stroke's own trail on paper it wetted itself.
@@ -276,7 +273,7 @@ void Engine::inkDeposit(const std::vector<SplatDab>& dabs, double now)
             if (pressed > 0.0f || body > 0.0f) {
                 float4 st = stain.read(xx, y);
                 float3 add = density * pressed;
-                stain.write(store16(f4(st.xyz + add, (st.w + body) * keep), xx, y, 7), xx, y);
+                stain.write(store16(f4(st.xyz + add, st.w + body), xx, y, 7), xx, y);
                 // As k_inkDeposit: pressed marks are fixed.
                 float4 ld = lead.read(xx, y);
                 if (ld.w > 0.0f) {
