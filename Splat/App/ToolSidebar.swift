@@ -253,7 +253,8 @@ struct ToolSettings: Codable, Equatable {
     }
 }
 
-/// Saved colours (sRGB 0...1, r g b), kept across drawings and launches.
+/// The saved colours of earlier versions (sRGB 0...1, r g b), now kept as
+/// one of the palettes (Palettes.yours); and a colour from its numbers.
 enum ColorPresets {
     static func load() -> [[Float]] {
         guard let url = ToolPreset.settingsFile("ColorPresets.json"), let data = try? Data(contentsOf: url),
@@ -276,7 +277,7 @@ enum ColorPresets {
 /// The colours and brushes used last on the canvas, newest first, kept
 /// across launches (RecentColors.json, RecentBrushes.json).
 enum Recents {
-    static let colorLimit = 5
+    static let colorLimit = 24
     static let brushLimit = 8
 
     static func loadColors() -> [[Float]] {
@@ -348,7 +349,8 @@ extension ToolPreset {
     }
 }
 
-/// A saved set of colours, put back in place of the saved colours.
+/// A named set of colours: a palette, or a group saved in an earlier
+/// version (see Palettes).
 struct ColorGroup: Codable, Equatable {
     var name: String
     var colors: [[Float]]      // sRGB 0...1, r g b
@@ -365,24 +367,6 @@ enum ColorGroups {
         guard let url = ToolPreset.settingsFile("ColorGroups.json"),
               let data = try? JSONEncoder().encode(list) else { return }
         try? data.write(to: url, options: .atomic)
-    }
-
-    /// A strip of the group's colours, for its row in the menu.
-    static func swatch(_ colors: [[Float]]) -> UIImage {
-        let n = max(min(colors.count, 8), 1)
-        let size = CGSize(width: CGFloat(n) * 10 + 4, height: 14)
-        let format = UIGraphicsImageRendererFormat()
-        format.opaque = false
-        return UIGraphicsImageRenderer(size: size, format: format).image { _ in
-            for (i, c) in colors.prefix(8).enumerated() {
-                ColorPresets.uiColor(c).setFill()
-                UIBezierPath(ovalIn: CGRect(x: CGFloat(i) * 10, y: 1, width: 12, height: 12)).fill()
-                UIColor(white: 0, alpha: 0.35).setStroke()
-                let ring = UIBezierPath(ovalIn: CGRect(x: CGFloat(i) * 10 + 0.25, y: 1.25, width: 11.5, height: 11.5))
-                ring.lineWidth = 0.5
-                ring.stroke()
-            }
-        }.withRenderingMode(.alwaysOriginal)
     }
 }
 

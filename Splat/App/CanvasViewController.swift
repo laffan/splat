@@ -146,31 +146,23 @@ final class CanvasViewController: UIViewController {
     private var sidebarTop: NSLayoutConstraint?
     private var handleDragStart: CGFloat = 0
     private static let sidebarOffsetKey = "SidebarTop"
-    // Saved colours, under the colour: + saves the current one.
-    private var colorPresets: [[Float]] = []
-    private let addColorButton = UIButton(type: .system)
-    /// Next to +: saved groups of colours, and Save Group.
-    private let colorGroupButton = UIButton(type: .system)
-    private var colorGroups: [ColorGroup] = []
-    private let colorPresetScroll = UIScrollView()
-    /// Holds the saved colours' scroll, cut to the part off the page.
-    private let colorPresetHolder = UIView()
-    private let chipMask = CAShapeLayer()
-    // The five colours used last on the canvas, newest on the left,
-    // peeking out under the mixing tray (cut where the page lies over
-    // them, as the saved colours are); and the brushes used last, in a
-    // list from the clock beside the presets' +.
+    // Under the colour: the colours used last, newest on the left, as
+    // many as fit across it, and at its right end the palette button; a
+    // palette chosen there lies in a tray joined to the button, over the
+    // history. Cut where the page lies over them. And the brushes used
+    // last, in a list from the clock beside the presets' +.
     private var recentColors: [[Float]] = []
-    private let recentColorHolder = UIView()
-    private let recentColorStack = UIStackView()
-    private let recentMask = CAShapeLayer()
+    private let colorHolder = PassThroughView()
+    private let chipMask = CAShapeLayer()
+    private let historyRow = LayoutReportingView()
+    /// How many chips fit across the history's row.
+    private var historyFits = 0
+    private let paletteButton = UIButton(type: .system)
+    private let paletteTray = UIView()
+    private let paletteStack = UIStackView()
+    private var activePalette: ColorGroup?
     private var recentBrushes: [ToolPreset] = []
     private let recentBrushButton = UIButton(type: .system)
-    private static let recentChip: CGFloat = 22
-    /// How much of a recent colour the tray's edge hides.
-    private static let recentTuck: CGFloat = 9
-    private let colorPresetList = JiggleList(axis: .horizontal, inset: UIEdgeInsets(top: 6, left: 4, bottom: 0, right: 0))
-    private static let maxColorPresets = 16
     // Presets: saved tools, below the tools.
     private var presets: [ToolPreset] = []
     /// Catches a touch outside a list of presets being put in order.
@@ -501,12 +493,12 @@ final class CanvasViewController: UIViewController {
     /// sidebar's icons, as far from them as they are from the screen's
     /// top and left edges, and a margin from the bottom and right edges,
     /// so all four of its edges show. The top edge also meets the bottom
-    /// of the saved colours' row, which cuts them off: they tuck under it.
+    /// of the colour history's row, which cuts it off: it tucks under it.
     private func updateCanvasInsets() {
         guard let r = renderer, let cv = canvasView, let row = topRowView, toolColumn.window != nil else { return }
         let m = Self.canvasMargin
         let buttons = row.convert(row.bounds, to: cv)
-        let chips = colorPresetHolder.convert(colorPresetHolder.bounds, to: cv)
+        let chips = colorHolder.convert(colorHolder.bounds, to: cv)
         // The page starts at the sidebar column's right edge (the tools'
         // tips stop just short of it). A fixed figure: where the sidebar
         // has slid to changes nothing here. Its top edge leaves the
@@ -519,12 +511,11 @@ final class CanvasViewController: UIViewController {
         updateChipMask()
     }
 
-    /// Cuts the saved colours where the page lies over them: they show
-    /// in full off the page and tuck under its edge, wherever it lies
-    /// (letterboxed lower, or turned).
+    /// Cuts the colour history (and a palette's tray) where the page lies
+    /// over it: it shows in full off the page and tucks under its edge,
+    /// wherever it lies (letterboxed lower, or turned).
     private func updateChipMask() {
-        maskOffPage(colorPresetHolder, chipMask)
-        maskOffPage(recentColorHolder, recentMask)
+        maskOffPage(colorHolder, chipMask)
     }
 
     private func maskOffPage(_ holder: UIView, _ mask: CAShapeLayer) {
@@ -761,9 +752,7 @@ final class CanvasViewController: UIViewController {
 
         topPanel = panel
         buildToolPalette(below: panel)
-        // Over the sidebar, so a touch on the sidebar ends putting the
-        // colours in order.
-        buildColorPresets(under: colorRow)
+        buildColorHistory(under: colorRow)
         navView = nav
         colorRowView = colorRow
         buildMixingTray()
@@ -782,55 +771,6 @@ final class CanvasViewController: UIViewController {
         }
         view.addSubview(tray)
         mixingTray = tray
-        // The recent colours, under the tray (it hides their tops).
-        recentColorStack.axis = .horizontal
-        recentColorStack.spacing = 6
-        recentColorStack.alignment = .center
-        recentColorHolder.addSubview(recentColorStack)
-        view.insertSubview(recentColorHolder, belowSubview: tray)
-        tray.onFrameChanged = { [weak self] in self?.layoutRecentColors() }
-        recentColors = Recents.loadColors()
-        recentBrushes = Recents.loadBrushes()
-        rebuildRecentColors()
-    }
-
-    /// A chip per recent colour; tap one to use it.
-    private func rebuildRecentColors() {
-        for v in recentColorStack.arrangedSubviews { v.removeFromSuperview() }
-        for (i, rgb) in recentColors.enumerated() {
-            let b = UIButton(type: .custom)
-            b.backgroundColor = ColorPresets.uiColor(rgb)
-            b.layer.cornerRadius = Self.recentChip / 2
-            b.layer.borderWidth = 1
-            b.layer.borderColor = UIColor(white: 1, alpha: 0.35).cgColor
-            b.accessibilityLabel = i == 0 ? "Last colour used" : "Recent colour \(i + 1)"
-            b.addAction(UIAction { [weak self] _ in self?.applyColorPreset(rgb) }, for: .touchUpInside)
-            b.frame.size = CGSize(width: Self.recentChip, height: Self.recentChip)
-            b.translatesAutoresizingMaskIntoConstraints = false
-            b.widthAnchor.constraint(equalToConstant: Self.recentChip).isActive = true
-            b.heightAnchor.constraint(equalToConstant: Self.recentChip).isActive = true
-            recentColorStack.addArrangedSubview(b)
-        }
-        layoutRecentColors()
-    }
-
-    /// Centred under the tray's bottom edge as it sits in the bar, their
-    /// tops tucked under it. They stay put while the tray is pulled down
-    /// (it covers them) or pushed up.
-    private func layoutRecentColors() {
-        guard let tray = mixingTray else { return }
-        let n = CGFloat(recentColors.count)
-        let hidden = tray.isHidden || recentColors.isEmpty
-        recentColorHolder.isHidden = hidden
-        guard !hidden else { return }
-        let w = n * Self.recentChip + max(n - 1, 0) * recentColorStack.spacing
-        let frame = CGRect(x: (tray.frame.midX - w / 2).rounded(), y: tray.restingBottomEdge - Self.recentTuck,
-                           width: w, height: Self.recentChip)
-        if recentColorHolder.frame != frame {
-            recentColorHolder.frame = frame
-            recentColorStack.frame = recentColorHolder.bounds
-            maskOffPage(recentColorHolder, recentMask)
-        }
     }
 
     /// A stroke began on the canvas: its colour and brush are the most
@@ -842,7 +782,7 @@ final class CanvasViewController: UIViewController {
             if colors != recentColors {
                 recentColors = colors
                 Recents.saveColors(colors)
-                rebuildRecentColors()
+                rebuildColorHistory()
             }
         }
         let brushes = Recents.adding(brush, to: recentBrushes)
@@ -925,7 +865,6 @@ final class CanvasViewController: UIViewController {
         let avail = hi - lo
         guard avail >= 140, bar.height > 0 else {
             tray.isHidden = true
-            layoutRecentColors()
             return
         }
         tray.isHidden = false
@@ -948,113 +887,86 @@ final class CanvasViewController: UIViewController {
         if pageStrip.contentInset.right != under { pageStrip.contentInset.right = under }
     }
 
-    /// The colours Collect found on the tray join the saved colours (any
-    /// already there are skipped; the oldest go past the limit).
+    /// The colours Collect found on the tray join the colour history.
     private func addCollectedColors(_ colors: [[Float]]) {
-        var added = false
-        for rgb in colors where !colorPresets.contains(where: { a in
-            zip(a, rgb).allSatisfy { abs($0 - $1) < 3 / 255 }
-        }) {
-            colorPresets.append(rgb)
-            added = true
-        }
-        guard added else { return }
-        if colorPresets.count > Self.maxColorPresets { colorPresets.removeFirst(colorPresets.count - Self.maxColorPresets) }
-        ColorPresets.save(colorPresets)
-        rebuildColorPresets()
+        var list = recentColors
+        for rgb in colors.reversed() { list = Recents.adding(rgb, to: list) }
+        guard list != recentColors else { return }
+        recentColors = list
+        Recents.saveColors(list)
+        rebuildColorHistory()
     }
 
-    /// The saved colours, in a row under the colour, tucked a little under
-    /// the page's top edge: the row is cut off where the page starts. +
-    /// saves the colour; tap a saved colour to use it, hold one to put them
-    /// in order or delete them.
-    private func buildColorPresets(under colorRow: UIView) {
-        var addConfig = UIButton.Configuration.filled()
-        addConfig.image = UIImage(systemName: "plus",
-                                  withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .bold))
-        addConfig.baseBackgroundColor = BarView.fill
-        addConfig.baseForegroundColor = .white
-        addConfig.cornerStyle = .capsule
-        addConfig.contentInsets = .zero
-        addColorButton.configuration = addConfig
-        addColorButton.accessibilityLabel = "Save colour"
-        addColorButton.addAction(UIAction { [weak self] _ in self?.saveColorPreset() }, for: .touchUpInside)
-        addColorButton.widthAnchor.constraint(equalToConstant: Self.colorChip).isActive = true
-        addColorButton.heightAnchor.constraint(equalToConstant: Self.colorChip).isActive = true
-        var groupConfig = addConfig
-        groupConfig.image = UIImage(systemName: "swatchpalette",
-                                    withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .bold))
-        colorGroupButton.configuration = groupConfig
-        colorGroupButton.accessibilityLabel = "Colour groups"
-        colorGroupButton.showsMenuAsPrimaryAction = true
-        colorGroupButton.preferredMenuElementOrder = .fixed
-        // Built as it opens, so it shows the groups saved since.
-        colorGroupButton.menu = UIMenu(children: [
-            UIDeferredMenuElement.uncached { [weak self] done in done(self?.colorGroupItems() ?? []) },
-        ])
-        colorGroupButton.widthAnchor.constraint(equalToConstant: Self.colorChip).isActive = true
-        colorGroupButton.heightAnchor.constraint(equalToConstant: Self.colorChip).isActive = true
-        colorGroups = ColorGroups.load()
-        colorPresetList.stack.spacing = 8
-        colorPresetList.stack.alignment = .bottom
-        colorPresetList.onMove = { [weak self] from, to in
-            guard let self = self, from < self.colorPresets.count, to < self.colorPresets.count else { return }
-            self.colorPresets.insert(self.colorPresets.remove(at: from), at: to)
-            ColorPresets.save(self.colorPresets)
+    /// Under the colour: the colours used last, newest on the left, as
+    /// many as fit across the colour's width, tucked a little under the
+    /// page's top edge (the row is cut off where the page starts). At its
+    /// right end the palette button, whose list (PalettePickerViewController)
+    /// can lay a palette in a tray joined to the button, over the history.
+    /// Tap a colour in either to use it.
+    private func buildColorHistory(under colorRow: UIView) {
+        var paletteConfig = UIButton.Configuration.filled()
+        paletteConfig.image = UIImage(systemName: "swatchpalette",
+                                      withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .bold))
+        paletteConfig.baseBackgroundColor = BarView.fill
+        paletteConfig.baseForegroundColor = .white
+        paletteConfig.cornerStyle = .capsule
+        paletteConfig.contentInsets = .zero
+        paletteButton.configuration = paletteConfig
+        paletteButton.accessibilityLabel = "Palettes"
+        paletteButton.addAction(UIAction { [weak self] _ in self?.palettesTapped() }, for: .touchUpInside)
+        historyRow.onLayout = { [weak self] in self?.fitColorHistory() }
+        historyRow.passesTouches = true
+        paletteStack.axis = .horizontal
+        paletteStack.spacing = Self.colorGap
+        paletteStack.alignment = .center
+        // The tray: the button's own fill, run out to the left round the
+        // palette's chips, so the two read as one piece.
+        paletteTray.backgroundColor = BarView.fill
+        paletteTray.layer.cornerRadius = Self.colorChip / 2 + 4
+        paletteTray.layer.cornerCurve = .continuous
+        paletteTray.isHidden = true
+        let holder = colorHolder
+        for v in [holder, historyRow, paletteTray, paletteStack, paletteButton] as [UIView] {
+            v.translatesAutoresizingMaskIntoConstraints = false
         }
-        colorPresetList.onDelete = { [weak self] i in
-            guard let self = self, i < self.colorPresets.count else { return }
-            self.colorPresets.remove(at: i)
-            ColorPresets.save(self.colorPresets)
-        }
-        colorPresetList.onEditingChanged = { [weak self] on in
-            guard let self = self else { return }
-            self.reorderChanged(self.colorPresetList, editing: on)
-        }
-        let row = UIStackView(arrangedSubviews: [colorPresetList, addColorButton, colorGroupButton])
-        row.axis = .horizontal
-        row.spacing = 8
-        row.alignment = .bottom
-        row.translatesAutoresizingMaskIntoConstraints = false
-        let scroll = colorPresetScroll
-        scroll.translatesAutoresizingMaskIntoConstraints = false
-        scroll.showsHorizontalScrollIndicator = false
-        scroll.showsVerticalScrollIndicator = false
-        scroll.alwaysBounceVertical = false
-        scroll.addSubview(row)
-        // The chips are whole; where the page lies over them they are cut
-        // to its edge (see updateChipMask), so they tuck under it however
-        // it lies, and show in full where it doesn't reach.
-        let holder = colorPresetHolder
-        holder.translatesAutoresizingMaskIntoConstraints = false
-        holder.addSubview(scroll)
+        paletteTray.addSubview(paletteStack)
+        holder.addSubview(historyRow)
+        holder.addSubview(paletteTray)
+        holder.addSubview(paletteButton)
         view.addSubview(holder)
-        let hug = scroll.widthAnchor.constraint(equalTo: row.widthAnchor)
-        hug.priority = .defaultHigh
         NSLayoutConstraint.activate([
-            scroll.topAnchor.constraint(equalTo: holder.topAnchor),
-            scroll.bottomAnchor.constraint(equalTo: holder.bottomAnchor),
-            scroll.leadingAnchor.constraint(equalTo: holder.leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: holder.trailingAnchor),
             holder.topAnchor.constraint(equalTo: colorRow.bottomAnchor, constant: 2),
             holder.heightAnchor.constraint(equalToConstant: Self.colorBadgeRoom + Self.colorChip),
-            holder.trailingAnchor.constraint(equalTo: colorRow.trailingAnchor, constant: -14),
-            holder.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 120),
-            holder.widthAnchor.constraint(lessThanOrEqualToConstant: 440),
-            hug,
-            row.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
-            row.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
-            row.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor),
-            row.heightAnchor.constraint(equalToConstant: Self.colorBadgeRoom + Self.colorChip),
-            scroll.contentLayoutGuide.heightAnchor.constraint(equalTo: scroll.frameLayoutGuide.heightAnchor),
+            holder.leadingAnchor.constraint(equalTo: colorRow.leadingAnchor, constant: 10),
+            holder.trailingAnchor.constraint(equalTo: colorRow.trailingAnchor, constant: -10),
+            // In from the holder's edge by the tray's margin: the page's
+            // mask cuts whatever lies outside the holder.
+            paletteButton.trailingAnchor.constraint(equalTo: holder.trailingAnchor, constant: -4),
+            paletteButton.bottomAnchor.constraint(equalTo: holder.bottomAnchor),
+            paletteButton.widthAnchor.constraint(equalToConstant: Self.colorChip),
+            paletteButton.heightAnchor.constraint(equalToConstant: Self.colorChip),
+            historyRow.leadingAnchor.constraint(equalTo: holder.leadingAnchor, constant: 4),
+            historyRow.trailingAnchor.constraint(equalTo: paletteButton.leadingAnchor, constant: -Self.colorGap),
+            historyRow.bottomAnchor.constraint(equalTo: holder.bottomAnchor),
+            historyRow.heightAnchor.constraint(equalToConstant: Self.colorChip),
+            paletteTray.trailingAnchor.constraint(equalTo: paletteButton.trailingAnchor, constant: 4),
+            paletteTray.topAnchor.constraint(equalTo: paletteButton.topAnchor, constant: -4),
+            paletteTray.bottomAnchor.constraint(equalTo: holder.bottomAnchor),
+            paletteStack.leadingAnchor.constraint(equalTo: paletteTray.leadingAnchor, constant: 4),
+            paletteStack.trailingAnchor.constraint(equalTo: paletteButton.leadingAnchor, constant: -Self.colorGap),
+            paletteStack.centerYAnchor.constraint(equalTo: paletteButton.centerYAnchor),
         ])
-        colorPresets = ColorPresets.load()
-        rebuildColorPresets()
+        recentColors = Recents.loadColors()
+        recentBrushes = Recents.loadBrushes()
+        activePalette = Palettes.loadActive()
+        rebuildColorHistory()
     }
 
-    /// A saved colour's chip, how much of it the page's edge hides, and
-    /// the room above the chips for their delete badges.
+    /// A colour's chip under the colour, the room between chips, how much
+    /// of a chip the page's edge hides, and the room above the chips (the
+    /// palette's tray rises into it).
     private static let colorChip: CGFloat = 24
+    private static let colorGap: CGFloat = 8
     private static let colorTuck: CGFloat = 8
     private static let colorBadgeRoom: CGFloat = 6
 
@@ -1619,7 +1531,7 @@ final class CanvasViewController: UIViewController {
     }
 
     private var allReorderLists: [JiggleList] {
-        [colorPresetList, toolList] + Self.toolOrder.compactMap { presetLists[$0] }
+        [toolList] + Self.toolOrder.compactMap { presetLists[$0] }
     }
 
     /// One section of the left sidebar (no tray: its icons sit on the gutter).
@@ -2050,111 +1962,84 @@ final class CanvasViewController: UIViewController {
         view.setNeedsLayout()
     }
 
-    // MARK: - Saved colours
+    // MARK: - Colour history and palettes
 
-    /// Saves the colour now in the well (the eyedropper's target tool's
-    /// colour while the sponge is selected), once.
-    private func saveColorPreset() {
-        guard let c = prefs[colorTarget]?.color else { return }
-        let rgb = ToolPreset.components(of: c)
-        guard !colorPresets.contains(where: { Self.sameColor($0, rgb) }) else { return }
-        colorPresets.append(rgb)
-        if colorPresets.count > Self.maxColorPresets { colorPresets.removeFirst(colorPresets.count - Self.maxColorPresets) }
-        ColorPresets.save(colorPresets)
-        rebuildColorPresets()
+    /// The palettes' list, from the palette button.
+    private func palettesTapped() {
+        guard presentedViewController == nil else { return }
+        let picker = PalettePickerViewController(yours: Palettes.yours(), active: activePalette)
+        picker.onPickColor = { [weak self] rgb in self?.applyColorPreset(rgb) }
+        picker.onUse = { [weak self] group in self?.showPalette(group) }
+        picker.onPutAway = { [weak self] in self?.showPalette(nil) }
+        picker.onDeleteYours = { i in
+            var groups = ColorGroups.load()
+            guard i < groups.count else { return }
+            groups.remove(at: i)
+            ColorGroups.save(groups)
+        }
+        picker.modalPresentationStyle = .popover
+        if let pop = picker.popoverPresentationController {
+            pop.sourceView = paletteButton
+            pop.sourceRect = paletteButton.bounds
+            pop.permittedArrowDirections = [.up, .down]
+        }
+        present(picker, animated: true)
     }
 
-    /// The groups menu: a row per saved group (choosing one puts its
-    /// colours in place of the saved colours), Delete Group, and Save
-    /// Group at the bottom.
-    private func colorGroupItems() -> [UIMenuElement] {
-        var items: [UIMenuElement] = []
-        let groups = colorGroups.enumerated().map { i, g in
-            UIAction(title: g.name, image: ColorGroups.swatch(g.colors)) { [weak self] _ in
-                self?.useColorGroup(at: i)
+    /// Lays `group` in the tray over the history (nil: takes it away).
+    private func showPalette(_ group: ColorGroup?) {
+        activePalette = group
+        Palettes.saveActive(group)
+        rebuildColorHistory()
+    }
+
+    /// As many chips as fit, once the row's width is known or changes.
+    private func fitColorHistory() {
+        let width = historyRow.bounds.width
+        let fits = max(Int((width + Self.colorGap) / (Self.colorChip + Self.colorGap)), 0)
+        guard fits != historyFits else { return }
+        historyFits = fits
+        // Not while the row is being laid out.
+        DispatchQueue.main.async { [weak self] in self?.rebuildColorHistory() }
+    }
+
+    private func colorChip(_ rgb: [Float]) -> UIButton {
+        let b = UIButton(type: .custom)
+        b.backgroundColor = ColorPresets.uiColor(rgb)
+        b.layer.cornerRadius = Self.colorChip / 2
+        b.layer.borderWidth = 1
+        b.layer.borderColor = UIColor(white: 1, alpha: 0.35).cgColor
+        b.addAction(UIAction { [weak self] _ in self?.applyColorPreset(rgb) }, for: .touchUpInside)
+        return b
+    }
+
+    /// A chip per colour used, newest on the left, as many as fit; or,
+    /// while a palette is chosen, its colours in the tray instead.
+    private func rebuildColorHistory() {
+        for v in historyRow.subviews { v.removeFromSuperview() }
+        for v in paletteStack.arrangedSubviews { v.removeFromSuperview() }
+        if let palette = activePalette {
+            for (i, rgb) in palette.colors.prefix(max(historyFits, 1)).enumerated() {
+                let b = colorChip(rgb)
+                b.accessibilityLabel = "\(palette.name), colour \(i + 1)"
+                b.translatesAutoresizingMaskIntoConstraints = false
+                b.widthAnchor.constraint(equalToConstant: Self.colorChip).isActive = true
+                b.heightAnchor.constraint(equalToConstant: Self.colorChip).isActive = true
+                paletteStack.addArrangedSubview(b)
             }
-        }
-        if !groups.isEmpty {
-            items.append(UIMenu(title: "", options: .displayInline, children: groups))
-            let deletes = colorGroups.enumerated().map { i, g in
-                UIAction(title: g.name, image: ColorGroups.swatch(g.colors), attributes: .destructive) { [weak self] _ in
-                    guard let self = self, i < self.colorGroups.count else { return }
-                    self.colorGroups.remove(at: i)
-                    ColorGroups.save(self.colorGroups)
-                }
+            paletteButton.accessibilityValue = palette.name
+        } else {
+            for (i, rgb) in recentColors.prefix(historyFits).enumerated() {
+                let b = colorChip(rgb)
+                b.accessibilityLabel = i == 0 ? "Last colour used" : "Recent colour \(i + 1)"
+                b.frame = CGRect(x: CGFloat(i) * (Self.colorChip + Self.colorGap), y: 0,
+                                 width: Self.colorChip, height: Self.colorChip)
+                historyRow.addSubview(b)
             }
-            items.append(UIMenu(title: "Delete Group", image: UIImage(systemName: "trash"), children: deletes))
+            paletteButton.accessibilityValue = nil
         }
-        let save = UIAction(title: "Save Group", image: UIImage(systemName: "plus"),
-                            attributes: colorPresets.isEmpty ? .disabled : []) { [weak self] _ in
-            self?.askSaveColorGroup()
-        }
-        let clear = UIAction(title: "Clear Palette", image: UIImage(systemName: "xmark.circle"),
-                             attributes: colorPresets.isEmpty ? [.disabled, .destructive] : .destructive) { [weak self] _ in
-            self?.askClearPalette()
-        }
-        items.append(UIMenu(title: "", options: .displayInline, children: [save, clear]))
-        return items
-    }
-
-    /// Clear Palette: after asking, the saved colours all go (saved groups
-    /// stay, and one can bring them back).
-    private func askClearPalette() {
-        guard !colorPresets.isEmpty, presentedViewController == nil else { return }
-        let n = colorPresets.count
-        let alert = UIAlertController(title: "Clear Palette?",
-                                      message: "Removes the \(n) saved colour\(n == 1 ? "" : "s"). Saved groups are kept.",
-                                      preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
-        alert.addAction(UIAlertAction(title: "Clear", style: .destructive) { [weak self] _ in
-            guard let self = self else { return }
-            self.endReorder()
-            self.colorPresets = []
-            ColorPresets.save(self.colorPresets)
-            self.rebuildColorPresets()
-        })
-        present(alert, animated: true)
-    }
-
-    private func useColorGroup(at i: Int) {
-        guard i < colorGroups.count else { return }
-        endReorder()
-        colorPresets = Array(colorGroups[i].colors.prefix(Self.maxColorPresets))
-        ColorPresets.save(colorPresets)
-        rebuildColorPresets()
-    }
-
-    /// Save Group: names the saved colours as they are now and keeps them
-    /// as a group (a name already in use is replaced).
-    private func askSaveColorGroup() {
-        guard !colorPresets.isEmpty, presentedViewController == nil else { return }
-        let alert = UIAlertController(title: "Save Group", message: "Saves the colours as they are now.",
-                                      preferredStyle: .alert)
-        let fallback = "Group \(colorGroups.count + 1)"
-        alert.addTextField { field in
-            field.placeholder = fallback
-            field.text = fallback
-            field.clearButtonMode = .whileEditing
-            field.autocapitalizationType = .words
-        }
-        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
-        alert.addAction(UIAlertAction(title: "Save", style: .default) { [weak self, weak alert] _ in
-            guard let self = self else { return }
-            let typed = alert?.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let name = typed.isEmpty ? fallback : typed
-            let group = ColorGroup(name: name, colors: self.colorPresets)
-            if let at = self.colorGroups.firstIndex(where: { $0.name == name }) {
-                self.colorGroups[at] = group
-            } else {
-                self.colorGroups.append(group)
-            }
-            ColorGroups.save(self.colorGroups)
-        })
-        present(alert, animated: true)
-    }
-
-    private static func sameColor(_ a: [Float], _ b: [Float]) -> Bool {
-        a.count == b.count && zip(a, b).allSatisfy { abs($0 - $1) < 0.5 / 255 }
+        historyRow.isHidden = activePalette != nil
+        paletteTray.isHidden = activePalette == nil
     }
 
     private func applyColorPreset(_ rgb: [Float]) {
@@ -2162,7 +2047,7 @@ final class CanvasViewController: UIViewController {
     }
 
     /// The colour for the current tool (the last colour tool's, for the
-    /// sponge), as a saved colour gives it.
+    /// sponge), as a chip under the colour or a palette gives it.
     private func applyColor(_ c: UIColor) {
         let target = colorTarget
         guard var p = prefs[target] else { return }
@@ -2170,24 +2055,6 @@ final class CanvasViewController: UIViewController {
         prefs[target] = p
         if target == currentTool { showColor(c) }
         pushTool()
-    }
-
-    /// A chip per saved colour, oldest first.
-    private func rebuildColorPresets() {
-        let chips: [UIView] = colorPresets.enumerated().map { i, rgb in
-            let b = UIButton(type: .custom)
-            b.backgroundColor = ColorPresets.uiColor(rgb)
-            b.layer.cornerRadius = Self.colorChip / 2
-            b.layer.borderWidth = 1
-            b.layer.borderColor = UIColor(white: 1, alpha: 0.35).cgColor
-            b.accessibilityLabel = "Saved colour \(i + 1)"
-            b.accessibilityHint = "Hold to put the colours in order or delete them."
-            b.addAction(UIAction { [weak self] _ in self?.applyColorPreset(rgb) }, for: .touchUpInside)
-            b.widthAnchor.constraint(equalToConstant: Self.colorChip).isActive = true
-            b.heightAnchor.constraint(equalToConstant: Self.colorChip).isActive = true
-            return b
-        }
-        colorPresetList.setItems(chips)
     }
 
     /// Preferred width that may shrink (to `minimum`) when the panel is
@@ -5421,10 +5288,18 @@ final class SidebarButton: UIButton {
 /// A view that says when it has laid out its subviews.
 final class LayoutReportingView: UIView {
     var onLayout: (() -> Void)?
+    /// Touches that land on the view itself (not on one of its subviews)
+    /// go through to what lies under it.
+    var passesTouches = false
 
     override func layoutSubviews() {
         super.layoutSubviews()
         onLayout?()
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        let hit = super.hitTest(point, with: event)
+        return passesTouches && hit === self ? nil : hit
     }
 }
 
