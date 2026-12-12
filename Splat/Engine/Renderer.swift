@@ -1461,6 +1461,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             g.skewX = kept(g.skewX)
             g.skewY = kept(g.skewY)
             g.pins = g.pins.map { PieceGrid.Pin(column: $0.column, row: $0.row, offset: kept($0.offset)) }
+            g.seed %= PieceGrid.seedLimit
             s.grid = g.count > 1 && g.count <= PieceGrid.maxCopies ? g : (g.count > 1 ? p.style.grid : nil)
         }
         p.style = s
@@ -1738,6 +1739,8 @@ final class Renderer: NSObject, MTKViewDelegate {
             viewPoint(fromCanvasPoint: pose.center + SIMD2(c * q.x - s * q.y, s * q.x + c * q.y), scale: scale)
         }
         let h = p.tileSize * 0.5
+        // A copy turned or sized at random keeps its place on the grid
+        // here (the frame, outline and handles go by the grid's boxes).
         return p.copyPositions().map { k in
             let q = k.at + p.boxShift
             return PieceCopyOnScreen(column: k.column, row: k.row, centre: onCanvas(q),
@@ -2076,6 +2079,10 @@ final class Renderer: NSObject, MTKViewDelegate {
                 lo = pointwiseMin(lo, q - h)
                 hi = pointwiseMax(hi, q + h)
             }
+            // Copies turned or sized at random reach past their boxes.
+            let reach = g.jitterReach(size: p.size)
+            lo -= SIMD2<Float>(repeating: reach)
+            hi += SIMD2<Float>(repeating: reach)
         }
         return [SIMD2(lo.x, lo.y), SIMD2(hi.x, lo.y), SIMD2(hi.x, hi.y), SIMD2(lo.x, hi.y)].map { q in
             pose.center + SIMD2(c * q.x - s * q.y, s * q.x + c * q.y)
@@ -2120,6 +2127,8 @@ final class Renderer: NSObject, MTKViewDelegate {
                     let far = w.map { simd_length($0) }.max() ?? 0
                     P.warp = far.isFinite && far > 1e-3 ? far : 0
                 }
+                P.jitter = g.jitterCode
+                P.jitterReach = g.jitterReach(size: p.size)
             }
         }
         return P
@@ -3258,6 +3267,8 @@ final class Renderer: NSObject, MTKViewDelegate {
                     du.pieceStepY = P.stepY
                     du.pieceWarp = P.warp
                     du.pieceGrid = P.grid
+                    du.pieceJitter = P.jitter
+                    du.pieceJitterReach = P.jitterReach
                 }
                 re.setRenderPipelineState(pipe)
                 re.setFragmentBytes(&du, length: MemoryLayout<SplatDisplayUniforms>.stride, index: 0)

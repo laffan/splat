@@ -4,7 +4,8 @@
 // the app). Stampbox is the window where they are made: the stamps down
 // the left (tap one to use it; hold one to edit, duplicate or delete it),
 // and on the right a 400-point square to draw a stamp's face in, with a
-// black pen (the raised rubber) and a white one (cut away), five tips.
+// pen that is black (the raised rubber) or white (cut away), a round or
+// square brush and five tips.
 // StampOverlay is the stamp over the canvas while the tool is selected,
 // in the guides' blue: drag it, turn it (two fingers, or its knob), and
 // tap it to print it in the current colour (see Renderer.printStamp and
@@ -140,6 +141,84 @@ final class StampStore {
         faces[id] = nil
         return true
     }
+
+    /// A face's rubber alone: black where it is raised (as dark as the
+    /// face is), transparent where it is cut away. For a PNG or Photoshop
+    /// export.
+    static func rubber(_ face: CGImage) -> CGImage? {
+        let w = face.width, h = face.height
+        guard w > 0, h > 0, let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+                                                space: CGColorSpaceCreateDeviceGray(),
+                                                bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return nil }
+        ctx.setFillColor(gray: 1, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.draw(face, in: CGRect(x: 0, y: 0, width: w, height: h))
+        guard let data = ctx.data else { return nil }
+        let gray = data.bindMemory(to: UInt8.self, capacity: w * h)
+        // Premultiplied black: the colour is zero, the cover is the ink.
+        var rgba = [UInt8](repeating: 0, count: w * h * 4)
+        for i in 0..<(w * h) { rgba[i * 4 + 3] = 255 - gray[i] }
+        return LayerPictures.image(premultiplied: rgba, width: w, height: h)
+    }
+}
+
+/// The Stampbox's pen colour: one switch, black (the raised rubber) or
+/// white (cutting it away). A capsule, black on the left and white on the
+/// right, with a ring round the side in use; a tap flips it.
+final class PenToggle: UIControl {
+    var white = false {
+        didSet {
+            guard white != oldValue else { return }
+            setNeedsDisplay()
+            accessibilityValue = white ? "White, cuts the rubber away" : "Black, raised rubber"
+        }
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        isAccessibilityElement = true
+        accessibilityLabel = "Pen colour"
+        accessibilityValue = "Black, raised rubber"
+        accessibilityTraits = [.button]
+        accessibilityHint = "Switches between the black and the white pen."
+        addAction(UIAction { [weak self] _ in
+            guard let self = self else { return }
+            self.white.toggle()
+            UISelectionFeedbackGenerator().selectionChanged()
+            self.sendActions(for: .valueChanged)
+        }, for: .touchUpInside)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override var intrinsicContentSize: CGSize { CGSize(width: 64, height: 32) }
+
+    override func draw(_ rect: CGRect) {
+        let box = bounds.insetBy(dx: 2, dy: 2)
+        let r = box.height / 2
+        let capsule = UIBezierPath(roundedRect: box, cornerRadius: r)
+        UIColor.white.setFill()
+        capsule.fill()
+        UIGraphicsGetCurrentContext()?.saveGState()
+        capsule.addClip()
+        UIColor.black.setFill()
+        UIRectFill(CGRect(x: box.minX, y: box.minY, width: box.width / 2, height: box.height))
+        UIGraphicsGetCurrentContext()?.restoreGState()
+        UIColor(white: 0.6, alpha: 1).setStroke()
+        capsule.lineWidth = 1
+        capsule.stroke()
+        // The knob: a disc of the side in use, ringed in the tint.
+        let d = box.height - 6
+        let x = white ? box.maxX - 3 - d : box.minX + 3
+        let knob = UIBezierPath(ovalIn: CGRect(x: x, y: box.minY + 3, width: d, height: d))
+        (white ? UIColor.white : UIColor.black).setFill()
+        knob.fill()
+        UIColor.tintColor.setStroke()
+        knob.lineWidth = 2.5
+        knob.stroke()
+    }
 }
 
 // MARK: - The Stampbox
@@ -154,16 +233,18 @@ final class StampboxViewController: UIViewController {
     private let listStack = UIStackView()
     private let emptyLabel = UILabel()
     private let pad = StampPad()
-    private let addButton = UIButton(type: .system)
     private let useButton = UIButton(type: .system)
-    private let titleLabel = UILabel()
-    private var penButtons: [UIButton] = []
+    /// The pen's colour: black (the rubber) or white (cut away), one switch.
+    private let penToggle = PenToggle()
+    /// The brush's shape: round or square.
+    private var brushButtons: [UIButton] = []
     private var tipButtons: [UIButton] = []
     private var shapeButtons: [UIButton] = []
     /// The stamp being edited (nil: a new one).
     private var editingID: String?
     private static let tips: [CGFloat] = [3, 6, 11, 20, 36]
     private static let tipKey = "stampboxTip"
+    private static let squareKey = "stampboxSquareBrush"
 
     init() {
         super.init(nibName: nil, bundle: nil)
@@ -185,9 +266,6 @@ final class StampboxViewController: UIViewController {
         view.addSubview(card)
 
         // The stamps, down the left.
-        let listTitle = UILabel()
-        listTitle.text = "Stamps"
-        listTitle.font = .preferredFont(forTextStyle: .headline)
         listStack.axis = .vertical
         listStack.spacing = 10
         listStack.alignment = .center
@@ -196,12 +274,12 @@ final class StampboxViewController: UIViewController {
         scroll.translatesAutoresizingMaskIntoConstraints = false
         listStack.translatesAutoresizingMaskIntoConstraints = false
         scroll.addSubview(listStack)
-        emptyLabel.text = "Draw a stamp, then press + or Use."
+        emptyLabel.text = "Draw a stamp, then press Use."
         emptyLabel.font = .preferredFont(forTextStyle: .footnote)
         emptyLabel.textColor = .secondaryLabel
         emptyLabel.numberOfLines = 0
         emptyLabel.textAlignment = .center
-        let left = UIStackView(arrangedSubviews: [listTitle, emptyLabel, scroll])
+        let left = UIStackView(arrangedSubviews: [emptyLabel, scroll])
         left.axis = .vertical
         left.spacing = 10
         left.translatesAutoresizingMaskIntoConstraints = false
@@ -211,16 +289,30 @@ final class StampboxViewController: UIViewController {
         rule.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(rule)
 
-        // The editor: the pens and tips over the square, + and Use under it.
-        titleLabel.font = .preferredFont(forTextStyle: .headline)
-        for (i, white) in [false, true].enumerated() {
-            let b = UIButton(type: .custom)
-            b.setImage(Self.penImage(white: white, on: false), for: .normal)
-            b.setImage(Self.penImage(white: white, on: true), for: .selected)
-            b.accessibilityLabel = white ? "White pen (cuts the rubber away)" : "Black pen (raised rubber)"
-            b.tag = i
-            b.addAction(UIAction { [weak self] _ in self?.choosePen(white: white) }, for: .touchUpInside)
-            penButtons.append(b)
+        // The editor: the pen's colour (one switch, black or white) at the
+        // left, the brush's shape (round or square) in the middle and the
+        // tips at the right over the square; Close and Use under it.
+        penToggle.addAction(UIAction { [weak self] _ in
+            guard let self = self else { return }
+            self.choosePen(white: self.penToggle.white)
+        }, for: .valueChanged)
+        for square in [false, true] {
+            var config = UIButton.Configuration.plain()
+            config.image = UIImage(systemName: square ? "square.fill" : "circle.fill")
+            config.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)
+            config.contentInsets = .zero
+            config.baseForegroundColor = UIColor(white: 0.92, alpha: 1)
+            let b = UIButton(configuration: config)
+            b.configurationUpdateHandler = { button in
+                var c = button.configuration
+                c?.background.backgroundColor = button.isSelected ? UIColor.tintColor.withAlphaComponent(0.45) : .clear
+                c?.background.cornerRadius = 7
+                button.configuration = c
+            }
+            b.accessibilityLabel = square ? "Square brush" : "Round brush"
+            b.tag = square ? 1 : 0
+            b.addAction(UIAction { [weak self] _ in self?.chooseBrush(square: square) }, for: .touchUpInside)
+            brushButtons.append(b)
         }
         for (i, tip) in Self.tips.enumerated() {
             let b = UIButton(type: .custom)
@@ -253,42 +345,60 @@ final class StampboxViewController: UIViewController {
         undo.addAction(UIAction { [weak self] _ in self?.pad.undo() }, for: .touchUpInside)
         let clear = Self.iconButton("trash", label: "Clear")
         clear.addAction(UIAction { [weak self] _ in self?.pad.clear() }, for: .touchUpInside)
-        let close = Self.iconButton("xmark", label: "Close")
-        close.addAction(UIAction { [weak self] _ in self?.dismiss(animated: true) }, for: .touchUpInside)
-        let tools = UIStackView(arrangedSubviews: penButtons + [Self.gap(14)] + tipButtons + [UIView()])
+        // The brushes sit in the middle of the row whatever the pen's and
+        // the tips' widths: the spacers either side of them are equal.
+        let brushes = UIStackView(arrangedSubviews: brushButtons)
+        brushes.axis = .horizontal
+        brushes.spacing = 4
+        let tips = UIStackView(arrangedSubviews: tipButtons)
+        tips.axis = .horizontal
+        tips.spacing = 4
+        tips.alignment = .center
+        let penSide = UIView(), tipSide = UIView()
+        for (side, content, leading) in [(penSide, penToggle as UIView, true), (tipSide, tips as UIView, false)] {
+            content.translatesAutoresizingMaskIntoConstraints = false
+            side.addSubview(content)
+            NSLayoutConstraint.activate([
+                content.topAnchor.constraint(equalTo: side.topAnchor),
+                content.bottomAnchor.constraint(equalTo: side.bottomAnchor),
+                leading ? content.leadingAnchor.constraint(equalTo: side.leadingAnchor)
+                        : content.trailingAnchor.constraint(equalTo: side.trailingAnchor),
+                leading ? content.trailingAnchor.constraint(lessThanOrEqualTo: side.trailingAnchor)
+                        : content.leadingAnchor.constraint(greaterThanOrEqualTo: side.leadingAnchor),
+            ])
+        }
+        let tools = UIStackView(arrangedSubviews: [penSide, brushes, tipSide])
         tools.axis = .horizontal
-        tools.spacing = 4
+        tools.spacing = 8
         tools.alignment = .center
+        penSide.widthAnchor.constraint(equalTo: tipSide.widthAnchor).isActive = true
         let shapes = UIStackView(arrangedSubviews: shapeButtons + [UIView(), undo, clear])
         shapes.axis = .horizontal
         shapes.spacing = 4
         shapes.alignment = .center
-        let header = UIStackView(arrangedSubviews: [titleLabel, UIView(), close])
-        header.axis = .horizontal
-        header.alignment = .center
 
         pad.translatesAutoresizingMaskIntoConstraints = false
         pad.layer.borderColor = UIColor(white: 1, alpha: 0.35).cgColor
         pad.layer.borderWidth = 1
 
-        var addConfig = UIButton.Configuration.gray()
-        addConfig.image = UIImage(systemName: "plus")
-        addConfig.cornerStyle = .capsule
-        addButton.configuration = addConfig
-        addButton.accessibilityLabel = "Add stamp"
-        addButton.addAction(UIAction { [weak self] _ in self?.saveTapped(use: false) }, for: .touchUpInside)
+        var closeConfig = UIButton.Configuration.gray()
+        closeConfig.title = "Close"
+        closeConfig.cornerStyle = .capsule
+        let close = UIButton(configuration: closeConfig)
+        close.accessibilityHint = "Closes without saving the stamp"
+        close.addAction(UIAction { [weak self] _ in self?.dismiss(animated: true) }, for: .touchUpInside)
         var useConfig = UIButton.Configuration.filled()
         useConfig.title = "Use"
         useConfig.cornerStyle = .capsule
         useButton.configuration = useConfig
         useButton.accessibilityHint = "Saves the stamp, selects it and closes"
-        useButton.addAction(UIAction { [weak self] _ in self?.saveTapped(use: true) }, for: .touchUpInside)
-        let buttons = UIStackView(arrangedSubviews: [addButton, useButton])
+        useButton.addAction(UIAction { [weak self] _ in self?.useTapped() }, for: .touchUpInside)
+        let buttons = UIStackView(arrangedSubviews: [close, useButton])
         buttons.axis = .horizontal
         buttons.spacing = 12
         buttons.distribution = .fillEqually
 
-        let right = UIStackView(arrangedSubviews: [header, tools, shapes, pad, buttons])
+        let right = UIStackView(arrangedSubviews: [tools, shapes, pad, buttons])
         right.axis = .vertical
         right.spacing = 12
         right.alignment = .fill
@@ -313,13 +423,13 @@ final class StampboxViewController: UIViewController {
             rule.leadingAnchor.constraint(equalTo: left.trailingAnchor, constant: 16),
             right.leadingAnchor.constraint(equalTo: rule.trailingAnchor, constant: 20),
             right.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -20),
-            right.topAnchor.constraint(equalTo: card.topAnchor, constant: 16),
+            right.topAnchor.constraint(equalTo: card.topAnchor, constant: 20),
             right.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -20),
             pad.widthAnchor.constraint(equalToConstant: StampPad.side),
             pad.heightAnchor.constraint(equalToConstant: StampPad.side),
             buttons.heightAnchor.constraint(equalToConstant: 44),
         ])
-        for b in penButtons + tipButtons + shapeButtons {
+        for b in brushButtons + tipButtons + shapeButtons {
             b.widthAnchor.constraint(equalToConstant: 36).isActive = true
             b.heightAnchor.constraint(equalToConstant: 36).isActive = true
         }
@@ -327,6 +437,7 @@ final class StampboxViewController: UIViewController {
         let tip = UserDefaults.standard.object(forKey: Self.tipKey) as? Int ?? 1
         chooseTip(min(max(tip, 0), Self.tips.count - 1))
         choosePen(white: false)
+        chooseBrush(square: UserDefaults.standard.bool(forKey: Self.squareKey))
         chooseShape(.free)
         startNew()
         rebuildList()
@@ -345,10 +456,6 @@ final class StampboxViewController: UIViewController {
     private func startNew() {
         editingID = nil
         pad.clear(keepingUndo: false)
-        titleLabel.text = "New Stamp"
-        addButton.configuration?.image = UIImage(systemName: "plus")
-        addButton.configuration?.title = nil
-        addButton.accessibilityLabel = "Add stamp"
         rebuildList()
     }
 
@@ -356,19 +463,15 @@ final class StampboxViewController: UIViewController {
         guard let image = store.image(id)?.cgImage else { return }
         editingID = id
         pad.load(image)
-        titleLabel.text = "Edit Stamp"
-        addButton.configuration?.image = UIImage(systemName: "checkmark")
-        addButton.configuration?.title = "Save"
-        addButton.accessibilityLabel = "Save stamp"
         rebuildList()
     }
 
-    /// + (or Save, editing): keeps the stamp, and the square is cleared for
-    /// the next. Use: keeps it, chooses it and closes.
-    private func saveTapped(use: Bool) {
+    /// Use: keeps the stamp (a new one, or the one being edited), chooses
+    /// it and closes. A blank square keeps nothing.
+    private func useTapped() {
         guard let face = pad.face() else { return }
         guard !pad.isBlank else {
-            if use, let id = editingID { finish(with: id) }
+            if let id = editingID { finish(with: id) }
             return
         }
         var id = editingID
@@ -377,12 +480,41 @@ final class StampboxViewController: UIViewController {
         } else {
             id = store.add(face)
         }
-        if use, let id = id {
-            finish(with: id)
-        } else {
-            UINotificationFeedbackGenerator().notificationOccurred(.success)
-            startNew()
+        if let id = id { finish(with: id) }
+    }
+
+    /// Export: the stamp's face as a JPEG (dark rubber on white), a PNG
+    /// (the rubber on transparency) or a Photoshop file (the same, one
+    /// layer), at its full size, offered to share.
+    private func export(_ id: String, format: ExportFormat, from source: UIView) {
+        guard let face = store.image(id)?.cgImage else { return }
+        let data: Data?
+        switch format {
+        case .jpeg:
+            data = LayerPictures.jpeg(face, maxSide: max(face.width, face.height))
+        case .png:
+            data = StampStore.rubber(face).flatMap { LayerPictures.png($0) }
+        case .psd:
+            data = StampStore.rubber(face).flatMap { rubber -> Data? in
+                let w = rubber.width, h = rubber.height
+                let row = PSDFile.OutRow(name: "Stamp", hidden: false, opacity: 1, expanded: true, picture: rubber,
+                                         rows: nil)
+                return PSDFile.write(width: w, height: h, rows: [row],
+                                     composite: LayerPictures.pixels(rubber, width: w, height: h))
+            }
         }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("Stamp.\(format.fileExtension)")
+        guard let d = data, (try? d.write(to: url)) != nil else {
+            let alert = UIAlertController(title: "Export failed", message: "The stamp could not be written.",
+                                          preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "OK", style: .default))
+            present(alert, animated: true)
+            return
+        }
+        let share = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        share.popoverPresentationController?.sourceView = source
+        share.popoverPresentationController?.sourceRect = source.bounds
+        present(share, animated: true)
     }
 
     private func finish(with id: String) {
@@ -405,7 +537,7 @@ final class StampboxViewController: UIViewController {
             b.layer.borderWidth = on ? 3 : 1
             b.layer.borderColor = (on ? UIColor.tintColor : UIColor(white: 1, alpha: 0.25)).cgColor
             b.accessibilityLabel = "Stamp"
-            b.accessibilityHint = "Tap to use it. Hold to edit, duplicate or delete it."
+            b.accessibilityHint = "Tap to use it. Hold to edit, duplicate, export or delete it."
             b.translatesAutoresizingMaskIntoConstraints = false
             b.widthAnchor.constraint(equalToConstant: 96).isActive = true
             b.heightAnchor.constraint(equalToConstant: 96).isActive = true
@@ -416,6 +548,15 @@ final class StampboxViewController: UIViewController {
                 UIAction(title: "Duplicate", image: UIImage(systemName: "plus.square.on.square")) { [weak self] _ in
                     self?.store.duplicate(id)
                 },
+                UIMenu(title: "Export", image: UIImage(systemName: "square.and.arrow.up"), children: [
+                    UIAction(title: "JPEG") { [weak self, weak b] _ in self?.export(id, format: .jpeg, from: b ?? UIView()) },
+                    UIAction(title: "PNG, transparent") { [weak self, weak b] _ in
+                        self?.export(id, format: .png, from: b ?? UIView())
+                    },
+                    UIAction(title: "Photoshop (PSD)") { [weak self, weak b] _ in
+                        self?.export(id, format: .psd, from: b ?? UIView())
+                    },
+                ]),
                 UIAction(title: "Delete", image: UIImage(systemName: "trash"), attributes: .destructive) { [weak self] _ in
                     guard let self = self else { return }
                     self.store.delete(id)
@@ -428,7 +569,13 @@ final class StampboxViewController: UIViewController {
 
     private func choosePen(white: Bool) {
         pad.white = white
-        for b in penButtons { b.isSelected = (b.tag == 1) == white }
+        penToggle.white = white
+    }
+
+    private func chooseBrush(square: Bool) {
+        pad.squareBrush = square
+        UserDefaults.standard.set(square, forKey: Self.squareKey)
+        for b in brushButtons { b.isSelected = (b.tag == 1) == square }
     }
 
     private func chooseTip(_ i: Int) {
@@ -442,12 +589,6 @@ final class StampboxViewController: UIViewController {
         for b in shapeButtons { b.isSelected = b.tag == shape.rawValue }
     }
 
-    private static func gap(_ w: CGFloat) -> UIView {
-        let v = UIView()
-        v.widthAnchor.constraint(equalToConstant: w).isActive = true
-        return v
-    }
-
     private static func iconButton(_ symbol: String, label: String) -> UIButton {
         var config = UIButton.Configuration.plain()
         config.image = UIImage(systemName: symbol)
@@ -455,24 +596,6 @@ final class StampboxViewController: UIViewController {
         let b = UIButton(configuration: config)
         b.accessibilityLabel = label
         return b
-    }
-
-    /// A pen: a disc of its colour, ringed when chosen.
-    private static func penImage(white: Bool, on: Bool) -> UIImage {
-        UIGraphicsImageRenderer(size: CGSize(width: 30, height: 30)).image { _ in
-            let disc = UIBezierPath(ovalIn: CGRect(x: 6, y: 6, width: 18, height: 18))
-            (white ? UIColor.white : UIColor.black).setFill()
-            disc.fill()
-            UIColor(white: 0.6, alpha: 1).setStroke()
-            disc.lineWidth = 1
-            disc.stroke()
-            if on {
-                let ring = UIBezierPath(ovalIn: CGRect(x: 1.5, y: 1.5, width: 27, height: 27))
-                UIColor.tintColor.setStroke()
-                ring.lineWidth = 2
-                ring.stroke()
-            }
-        }.withRenderingMode(.alwaysOriginal)
     }
 
     /// A tip: a dot as wide as it draws (the widest drawn smaller), ringed
@@ -502,6 +625,9 @@ final class StampPad: UIView {
     static let side: CGFloat = 400
     var white = false
     var tip: CGFloat = 6
+    /// The brush: a square (its sides upright) instead of a round tip,
+    /// for freehand and the shapes alike.
+    var squareBrush = false
     var shape = Shape.free {
         didSet { if shape != .cut { placeSelection() } }
     }
@@ -705,7 +831,8 @@ final class StampPad: UIView {
         lastRaw = p
         speed = 0
         context.setFillColor(gray: white ? 1 : 0, alpha: 1)
-        context.fillEllipse(in: CGRect(x: p.x - tip / 2, y: p.y - tip / 2, width: tip, height: tip))
+        let dab = CGRect(x: p.x - tip / 2, y: p.y - tip / 2, width: tip, height: tip)
+        if squareBrush { context.fill(dab) } else { context.fillEllipse(in: dab) }
         show()
     }
 
@@ -810,10 +937,114 @@ final class StampPad: UIView {
     /// The face as it was when the drag began, and the shape on it.
     private func drawShape(from a: CGPoint, to b: CGPoint) {
         if let base = shapeBase { paint(base) }
-        context.setStrokeColor(gray: white ? 1 : 0, alpha: 1)
-        context.setLineWidth(tip)
-        context.addPath(Self.path(shape, from: a, to: b))
-        context.strokePath()
+        let path = Self.path(shape, from: a, to: b)
+        guard squareBrush else {
+            context.setStrokeColor(gray: white ? 1 : 0, alpha: 1)
+            context.setLineWidth(tip)
+            context.addPath(path)
+            context.strokePath()
+            return
+        }
+        // The square swept along the shape's outline, a short straight
+        // stretch at a time.
+        context.setFillColor(gray: white ? 1 : 0, alpha: 1)
+        for run in Self.polylines(path) {
+            guard var prev = run.first else { continue }
+            if run.count == 1 { sweepSquare(from: prev, to: prev) }
+            for p in run.dropFirst() {
+                sweepSquare(from: prev, to: p)
+                prev = p
+            }
+        }
+    }
+
+    /// A path's subpaths as runs of points, its curves cut into short
+    /// straight stretches (each at most about two points long).
+    static func polylines(_ path: CGPath) -> [[CGPoint]] {
+        var runs: [[CGPoint]] = []
+        var run: [CGPoint] = []
+        var start = CGPoint.zero
+        func flush() {
+            if !run.isEmpty { runs.append(run) }
+            run = []
+        }
+        func curve(_ n: Int, _ at: (CGFloat) -> CGPoint) {
+            for i in 1...max(n, 1) { run.append(at(CGFloat(i) / CGFloat(max(n, 1)))) }
+        }
+        path.applyWithBlock { e in
+            let el = e.pointee
+            let pts = el.points
+            let cur = run.last ?? start
+            switch el.type {
+            case .moveToPoint:
+                flush()
+                start = pts[0]
+                run = [pts[0]]
+            case .addLineToPoint:
+                run.append(pts[0])
+            case .addQuadCurveToPoint:
+                let c = pts[0], b = pts[1]
+                let n = Int((hypot(c.x - cur.x, c.y - cur.y) + hypot(b.x - c.x, b.y - c.y)) / 2) + 1
+                curve(n) { t in
+                    let u = 1 - t
+                    return CGPoint(x: u * u * cur.x + 2 * u * t * c.x + t * t * b.x,
+                                   y: u * u * cur.y + 2 * u * t * c.y + t * t * b.y)
+                }
+            case .addCurveToPoint:
+                let c1 = pts[0], c2 = pts[1], b = pts[2]
+                let n = Int((hypot(c1.x - cur.x, c1.y - cur.y) + hypot(c2.x - c1.x, c2.y - c1.y)
+                             + hypot(b.x - c2.x, b.y - c2.y)) / 2) + 1
+                curve(n) { t in
+                    let u = 1 - t
+                    let a = u * u * u, bb = 3 * u * u * t, cc = 3 * u * t * t, d = t * t * t
+                    return CGPoint(x: a * cur.x + bb * c1.x + cc * c2.x + d * b.x,
+                                   y: a * cur.y + bb * c1.y + cc * c2.y + d * b.y)
+                }
+            case .closeSubpath:
+                run.append(start)
+                flush()
+            @unknown default:
+                break
+            }
+        }
+        flush()
+        return runs
+    }
+
+    /// The square brush moved straight from a to b: the shape it covers
+    /// (the outline round the square at both ends), filled in the pen's
+    /// colour. The fill colour is set by the caller.
+    private func sweepSquare(from a: CGPoint, to b: CGPoint) {
+        let h = tip / 2
+        var pts: [CGPoint] = []
+        for c in [a, b] {
+            pts += [CGPoint(x: c.x - h, y: c.y - h), CGPoint(x: c.x + h, y: c.y - h),
+                    CGPoint(x: c.x + h, y: c.y + h), CGPoint(x: c.x - h, y: c.y + h)]
+        }
+        let hull = Self.convexHull(pts)
+        guard hull.count >= 3 else { return }
+        context.addLines(between: hull)
+        context.closePath()
+        context.fillPath()
+    }
+
+    /// The convex hull of a few points, counterclockwise (monotone chain).
+    static func convexHull(_ points: [CGPoint]) -> [CGPoint] {
+        let p = points.sorted { $0.x != $1.x ? $0.x < $1.x : $0.y < $1.y }
+        guard p.count > 2 else { return p }
+        func cross(_ o: CGPoint, _ a: CGPoint, _ b: CGPoint) -> CGFloat {
+            (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+        }
+        var lower: [CGPoint] = [], upper: [CGPoint] = []
+        for q in p {
+            while lower.count >= 2 && cross(lower[lower.count - 2], lower[lower.count - 1], q) <= 0 { lower.removeLast() }
+            lower.append(q)
+        }
+        for q in p.reversed() {
+            while upper.count >= 2 && cross(upper[upper.count - 2], upper[upper.count - 1], q) <= 0 { upper.removeLast() }
+            upper.append(q)
+        }
+        return Array(lower.dropLast() + upper.dropLast())
     }
 
     /// A shape dragged from a to b, in points. A line goes where it is
@@ -871,11 +1102,26 @@ final class StampPad: UIView {
     private func mid(_ a: CGPoint, _ b: CGPoint) -> CGPoint { CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2) }
 
     private func segment(from a: CGPoint, control c: CGPoint, to b: CGPoint) {
-        context.setStrokeColor(gray: white ? 1 : 0, alpha: 1)
-        context.setLineWidth(tip)
-        context.move(to: a)
-        context.addQuadCurve(to: b, control: c)
-        context.strokePath()
+        guard squareBrush else {
+            context.setStrokeColor(gray: white ? 1 : 0, alpha: 1)
+            context.setLineWidth(tip)
+            context.move(to: a)
+            context.addQuadCurve(to: b, control: c)
+            context.strokePath()
+            return
+        }
+        let path = CGMutablePath()
+        path.move(to: a)
+        path.addQuadCurve(to: b, control: c)
+        context.setFillColor(gray: white ? 1 : 0, alpha: 1)
+        for run in Self.polylines(path) {
+            guard var prev = run.first else { continue }
+            if run.count == 1 { sweepSquare(from: prev, to: prev) }
+            for p in run.dropFirst() {
+                sweepSquare(from: prev, to: p)
+                prev = p
+            }
+        }
     }
 
     // MARK: The knife

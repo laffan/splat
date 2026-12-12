@@ -165,6 +165,12 @@ public struct PieceGrid: Equatable {
     public var mode = Mode.transform
     /// Copies dragged in Distort, first dragged first.
     public var pins: [Pin] = []
+    /// Each copy turned at random (Rotate), and sized at random a little
+    /// larger or smaller (Scale), about its middle; `seed` picks the turns
+    /// and sizes, so they stay as they are while the grid changes.
+    public var rotates = false
+    public var scales = false
+    public var seed: UInt32 = 0
 
     public enum Mode: UInt8 {
         /// The whole grid leans from one dragged copy.
@@ -207,6 +213,55 @@ public struct PieceGrid: Equatable {
 
     /// Reshaped by dragging: skewed, or with copies pinned.
     public var isShaped: Bool { skewX != .zero || skewY != .zero || !pins.isEmpty }
+
+    /// Copies turned or sized at random.
+    public var isJittered: Bool { rotates || scales }
+
+    /// The seeds a grid's turns and sizes may use (they travel to the GPU
+    /// in a float, with the flags, exactly).
+    public static let seedLimit: UInt32 = 1 << 20
+
+    /// The copies' turns and sizes as the shaders read them: seed * 4 +
+    /// flags (1 turned, 2 sized), 0 for neither (splat::pieceCopyJitter).
+    public var jitterCode: Float {
+        guard isJittered else { return 0 }
+        return Float((seed % Self.seedLimit) * 4 + (rotates ? 1 : 0) + (scales ? 2 : 0))
+    }
+
+    /// How far a copy turned and sized at random can reach past its box
+    /// (piece pixels), for a piece `size` piece pixels.
+    public func jitterReach(size: SIMD2<Float>) -> Float {
+        let grow = scales ? 1 + Self.jitterScale : 1
+        if rotates { return max((size * size).sum().squareRoot() * 0.5 * grow - min(size.x, size.y) * 0.5, 0) }
+        return scales ? max(size.x, size.y) * 0.5 * Self.jitterScale : 0
+    }
+
+    /// The most a copy is made larger or smaller (Scale): a share of its
+    /// size (splat::PIECE_JITTER_SCALE).
+    public static let jitterScale: Float = 0.02
+
+    /// Copy (column, row)'s turn (radians, clockwise on screen) and size,
+    /// as splat::pieceCopyJitter picks them.
+    public func copyJitter(column: Int, row: Int) -> (angle: Float, scale: Float) {
+        guard isJittered else { return (0, 1) }
+        func mix(_ h0: UInt32) -> UInt32 {
+            var h = h0
+            h ^= h >> 16
+            h = h &* 0x7feb_352d
+            h ^= h >> 15
+            h = h &* 0x846c_a68b
+            h ^= h >> 16
+            return h
+        }
+        let s = seed % Self.seedLimit
+        let kx = UInt32(bitPattern: Int32(truncatingIfNeeded: column))
+        let ky = UInt32(bitPattern: Int32(truncatingIfNeeded: row))
+        let h = mix((kx &* 0x8da6_b343) ^ (ky &* 0xd816_3841) ^ (s &* 0xcb1a_b31f))
+        let angle = rotates ? Float(h & 0xFFFF) * (6.2831853 / 65536) : 0
+        let h2 = mix(h ^ 0x9e37_79b9)
+        let scale = scales ? 1 + Self.jitterScale * (Float(h2 & 0xFFFF) * (2 / 65535) - 1) : 1
+        return (angle, scale)
+    }
 
     /// The same copies, in the same places, for a piece whose tile is
     /// `to` where it was `from` (piece pixels): the spacing, lean and pins
@@ -908,9 +963,11 @@ extension StrokeDocument {
     // 12: pencil grades (flag 4 of a stroke's tool).
     // 13: stamps (event 14: a stamp with its face; event 15: a stamp whose
     // face is an earlier stamp's, by that event's number).
+    // 14: copies turned or sized at random (a style's grid kind 3, see
+    // write(_ style:)).
     // A document with no tears is still written as version 5, so the
     // versions before tearing still open it.
-    private static let fileVersion: UInt32 = 13
+    private static let fileVersion: UInt32 = 14
 
     public enum FileError: Error { case notADocument, newerVersion, damaged }
 
@@ -963,7 +1020,13 @@ extension StrokeDocument {
             if case .stamp = e { return true }
             return false
         }
-        let version: UInt32 = stamped ? 13 : graded ? 12 : faded ? 11 : shaped ? 10 : wet || overlapping ? 9 : styled ? 8 : torn ? 7 : 5
+        let jittered = events.contains { e in
+            switch e {
+            case .image(_, let at, _, _), .lift(_, let at, _, _, _): return at.style.grid?.isJittered == true
+            default: return false
+            }
+        }
+        let version: UInt32 = jittered ? 14 : stamped ? 13 : graded ? 12 : faded ? 11 : shaped ? 10 : wet || overlapping ? 9 : styled ? 8 : torn ? 7 : 5
         func writeSurface(_ k: Int) {
             w.i32(Int32(truncatingIfNeeded: k))
             if version >= 11 { w.u8(UInt8(truncatingIfNeeded: (k >> 32) & 0xFF)) }
@@ -1195,17 +1258,19 @@ extension StrokeDocument {
     /// (its first and last column and row, 4 i32, and its gap, 2 f32), 2
     /// when a reshaped grid follows (the same, then its skew, 4 f32, its
     /// mode, a u8, and its pins: a u32 count, then each pin's column and
-    /// row, 2 i32, and offset, 2 f32).
+    /// row, 2 i32, and offset, 2 f32), 3 when a grid with copies turned or
+    /// sized at random follows (as 2, then a u8, 1 turned and 2 sized, and
+    /// the seed, a u32).
     fileprivate static func write(_ style: PieceStyle, to w: inout ByteWriter) {
         w.f32(style.hue)
         for i in 0..<4 { w.f32(style.tint[i]) }
         if let g = style.grid {
-            w.u8(g.isShaped ? 2 : 1)
+            w.u8(g.isJittered ? 3 : g.isShaped ? 2 : 1)
             for v in [g.columns.lowerBound, g.columns.upperBound, g.rows.lowerBound, g.rows.upperBound] {
                 w.i32(Int32(v))
             }
             w.f32(g.gap.x); w.f32(g.gap.y)
-            if g.isShaped {
+            if g.isShaped || g.isJittered {
                 w.f32(g.skewX.x); w.f32(g.skewX.y); w.f32(g.skewY.x); w.f32(g.skewY.y)
                 w.u8(g.mode.rawValue)
                 w.u32(UInt32(g.pins.count))
@@ -1213,6 +1278,10 @@ extension StrokeDocument {
                     w.i32(Int32(p.column)); w.i32(Int32(p.row))
                     w.f32(p.offset.x); w.f32(p.offset.y)
                 }
+            }
+            if g.isJittered {
+                w.u8((g.rotates ? 1 : 0) | (g.scales ? 2 : 0))
+                w.u32(g.seed % PieceGrid.seedLimit)
             }
         } else {
             w.u8(0)
@@ -1227,14 +1296,14 @@ extension StrokeDocument {
               style.tint.w.isFinite else { throw FileError.damaged }
         let kind = try r.u8()
         if kind != 0 {
-            guard kind <= 2 else { throw FileError.damaged }
+            guard kind <= 3 else { throw FileError.damaged }
             let c0 = Int(try r.i32()), c1 = Int(try r.i32()), r0 = Int(try r.i32()), r1 = Int(try r.i32())
             let gap = SIMD2<Float>(try r.f32(), try r.f32())
             guard c0 <= 0, c1 >= 0, r0 <= 0, r1 >= 0, c1 - c0 < PieceGrid.maxCopies, r1 - r0 < PieceGrid.maxCopies,
                   (c1 - c0 + 1) * (r1 - r0 + 1) <= PieceGrid.maxCopies,
                   gap.x.isFinite, gap.y.isFinite, gap.x >= PieceGrid.minGap, gap.y >= PieceGrid.minGap else { throw FileError.damaged }
             var g = PieceGrid(columns: c0...c1, rows: r0...r1, gap: gap)
-            if kind == 2 {
+            if kind >= 2 {
                 let k = try [r.f32(), r.f32(), r.f32(), r.f32()]
                 guard k.allSatisfy({ $0.isFinite && abs($0) < 1000 }),
                       let mode = PieceGrid.Mode(rawValue: try r.u8()) else { throw FileError.damaged }
@@ -1249,6 +1318,12 @@ extension StrokeDocument {
                     guard o.x.isFinite, o.y.isFinite, abs(o.x) < 1000, abs(o.y) < 1000 else { throw FileError.damaged }
                     g.pins.append(PieceGrid.Pin(column: i, row: j, offset: o))
                 }
+            }
+            if kind == 3 {
+                let flags = try r.u8()
+                g.rotates = flags & 1 != 0
+                g.scales = flags & 2 != 0
+                g.seed = try r.u32() % PieceGrid.seedLimit
             }
             style.grid = g
         }

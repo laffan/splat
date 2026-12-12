@@ -1081,21 +1081,25 @@ void Engine::placePiece(const PieceTex& piece, bool wetPaint)
             float2 cp = f2(float(x), float(y)) + 0.5f;
             float2 dc = cp - P.center;
             float2 qc = f2(splat::dot(P.axisX, dc), splat::dot(P.axisY, dc)) + P.size * 0.5f;
-            splat::PieceCopies copies = splat::pieceCopiesAt(qc, P.size, P.stepX, P.stepY, P.grid, margin + P.warp);
+            splat::PieceCopies copies = splat::pieceCopiesAt(qc, P.size, P.stepX, P.stepY, P.grid,
+                                                             margin + P.warp + P.jitterReach);
             bool read = false;
             splat::PieceCanvas o{};
             for (int ky = copies.lo.y; ky <= copies.hi.y; ++ky)
                 for (int kx = copies.lo.x; kx <= copies.hi.x; ++kx) {
                     float2 woff = P.warp > 0.0f ? piece.W.offset[splat::pieceCopyIndex(kx, ky, P.grid)] : f2(0.0f, 0.0f);
                     float2 shift = splat::pieceCopyShift(kx, ky, P.stepX, P.stepY, woff);
-                    float2 qk = qc - shift;
-                    if (qk.x < -margin || qk.y < -margin || qk.x > P.size.x + margin || qk.y > P.size.y + margin) continue;
+                    float3 jit = splat::pieceCopyJitter(kx, ky, P.jitter);
+                    float2 qk = splat::pieceCopyLocal(qc - shift, P.size, jit);
+                    float reach = margin / jit.z;
+                    if (qk.x < -reach || qk.y < -reach || qk.x > P.size.x + reach || qk.y > P.size.y + reach) continue;
                     splat::Piece acc{};
                     for (int j = 0; j < n; ++j)
                         for (int i = 0; i < n; ++i) {
                             float2 off = (f2(float(i), float(j)) + 0.5f) / float(n) - 0.5f;
                             float2 d = cp + off - P.center;
                             float2 q = f2(splat::dot(P.axisX, d), splat::dot(P.axisY, d)) + P.size * 0.5f - shift;
+                            q = splat::pieceCopyLocal(q, P.size, jit);
                             float2 uv = q / P.size;
                             acc.base += sampleZero(piece.base, uv);
                             if (P.image == 0) {

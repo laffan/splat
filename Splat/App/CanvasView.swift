@@ -360,7 +360,7 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
     /// (their row of controls is wider).
     private var panelWidth: NSLayoutConstraint?
     private static let pagePanelWidth: CGFloat = 470
-    private static let gridPanelWidth: CGFloat = 640
+    private static let gridPanelWidth: CGFloat = 820
     private var panelPages: [Panel: UIView] = [:]
     private let sizeSlider = UISlider()
     private let scaleSlider = UISlider()
@@ -377,6 +377,10 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
     private static let modes: [PieceGrid.Mode] = [.transform, .skew, .distort]
     private let copiesLabel = UILabel()
     private let straightenButton = PieceOverlay.resetButton("Straighten") {}
+    /// Each copy turned at random, and sized at random up or down a little
+    /// (PieceGrid.jitterScale): toggles beside Transform, Skew and Distort.
+    private let rotateToggle = PieceOverlay.toggleButton("Rotate", symbol: "arrow.triangle.2.circlepath")
+    private let scaleToggle = PieceOverlay.toggleButton("Scale", symbol: "arrow.up.left.and.arrow.down.right")
 
     /// The tear tool is on: touches tear the piece instead of moving it.
     private(set) var tearing = false
@@ -784,9 +788,14 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         modeControl.accessibilityLabel = "Reshape copies"
         modeControl.addAction(UIAction { [weak self] _ in self?.modeChosen() }, for: .valueChanged)
         straightenButton.addAction(UIAction { [weak self] _ in self?.straighten() }, for: .touchUpInside)
+        rotateToggle.accessibilityHint = "Turns each copy at random."
+        scaleToggle.accessibilityHint = "Makes each copy a little larger or smaller at random."
+        rotateToggle.addAction(UIAction { [weak self] _ in self?.jitterToggled() }, for: .primaryActionTriggered)
+        scaleToggle.addAction(UIAction { [weak self] _ in self?.jitterToggled() }, for: .primaryActionTriggered)
         copiesLabel.font = .preferredFont(forTextStyle: .footnote)
         copiesLabel.textColor = .secondaryLabel
-        let copiesRow = UIStackView(arrangedSubviews: [modeControl, copiesLabel, UIView(), straightenButton,
+        let copiesRow = UIStackView(arrangedSubviews: [modeControl, rotateToggle, scaleToggle, copiesLabel, UIView(),
+                                                       straightenButton,
                                                        Self.resetButton("No Copies") { [weak self] in
                                                            self?.reset(.grid)
                                                        }])
@@ -881,6 +890,28 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         c.axis = .vertical
         c.spacing = 6
         return c
+    }
+
+    /// A button that stays on or off: tinted while on.
+    private static func toggleButton(_ title: String, symbol: String) -> UIButton {
+        var c = UIButton.Configuration.gray()
+        c.title = title
+        c.image = UIImage(systemName: symbol)
+        c.imagePadding = 4
+        c.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+        c.cornerStyle = .capsule
+        c.buttonSize = .small
+        c.titleLineBreakMode = .byClipping
+        let b = UIButton(configuration: c)
+        b.changesSelectionAsPrimaryAction = true
+        b.configurationUpdateHandler = { button in
+            var c = button.configuration
+            c?.baseBackgroundColor = button.isSelected ? .tintColor : nil
+            c?.baseForegroundColor = button.isSelected ? .white : nil
+            button.configuration = c
+        }
+        b.titleLabel?.numberOfLines = 1
+        return b
     }
 
     private static func resetButton(_ title: String, action: @escaping () -> Void) -> UIButton {
@@ -1005,6 +1036,21 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
         refresh()
     }
 
+    /// Rotate or Scale turned on or off: the copies turned, or sized, at
+    /// random (each keeps its turn and size while the grid changes). The
+    /// first time either goes on, the grid gets its seed.
+    private func jitterToggled() {
+        guard let r = renderer, var style = r.pieceStyle, var g = style.grid else { return }
+        r.notePieceEdit()
+        g.rotates = rotateToggle.isSelected
+        g.scales = scaleToggle.isSelected
+        if g.isJittered && g.seed == 0 { g.seed = UInt32.random(in: 1..<PieceGrid.seedLimit) }
+        style.grid = g
+        r.setPieceStyle(style)
+        showPanel()
+        refresh()
+    }
+
     /// Straighten: the copies back on a square grid, as first laid.
     private func straighten() {
         guard let r = renderer, var style = r.pieceStyle, var g = style.grid, g.isShaped else { return }
@@ -1035,6 +1081,8 @@ final class PieceOverlay: UIView, UIGestureRecognizerDelegate {
             modeControl.selectedSegmentIndex = Self.modes.firstIndex(of: g.mode) ?? 0
             copiesLabel.text = "\(g.columns.count) × \(g.rows.count)"
             straightenButton.isEnabled = g.isShaped
+            rotateToggle.isSelected = g.rotates
+            scaleToggle.isSelected = g.scales
         }
         hueButton.accessibilityValue = style.hue == 0 ? nil : hueValue.text
         tintButton.accessibilityValue = style.tint.w == 0 ? nil : tintValue.text

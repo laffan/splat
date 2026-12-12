@@ -1112,8 +1112,9 @@ kernel void k_tear(constant SplatTearUniforms& T                    [[buffer(BUF
 
 // The piece at canvas pixel p: n x n bilinear taps over the pixel when
 // the piece is shrunk (so it does not alias). Zero past its edges.
-// `shift`: one of its copies (see splat::pieceCopyShift, piece pixels).
-static inline splat::Piece samplePiece(float2 cp, float2 shift, constant SplatPieceUniforms& P,
+// `shift`: one of its copies (see splat::pieceCopyShift, piece pixels),
+// turned and sized by `jit` (splat::pieceCopyJitter) about its middle.
+static inline splat::Piece samplePiece(float2 cp, float2 shift, float3 jit, constant SplatPieceUniforms& P,
                                        texture2d<float, access::sample> pBase,
                                        texture2d<float, access::sample> pSurf,
                                        texture2d<float, access::sample> pStain,
@@ -1134,6 +1135,7 @@ static inline splat::Piece samplePiece(float2 cp, float2 shift, constant SplatPi
             float2 o = (splat::f2(float(i), float(j)) + 0.5f) / float(n) - 0.5f;
             float2 d = cp + o - P.center;
             float2 q = splat::f2(dot(P.axisX, d), dot(P.axisY, d)) + P.size * 0.5f - shift;
+            q = splat::pieceCopyLocal(q, P.size, jit);
             float2 uv = q / P.size;
             float left = pTear.sample(e, uv).x;
             acc.base += pBase.sample(s, uv) * left;
@@ -1178,7 +1180,8 @@ kernel void k_placePiece(constant SplatUniforms& U                   [[buffer(BU
     float2 q = splat::f2(dot(P.axisX, d), dot(P.axisY, d)) + P.size * 0.5f;
     // The taps reach half a canvas pixel each way, and bilinear one more.
     float margin = 0.5f * length(P.axisX) + 1.5f;
-    splat::PieceCopies copies = splat::pieceCopiesAt(q, P.size, P.stepX, P.stepY, P.grid, margin + P.warp);
+    splat::PieceCopies copies = splat::pieceCopiesAt(q, P.size, P.stepX, P.stepY, P.grid,
+                                                     margin + P.warp + P.jitterReach);
     uint2 c = splat::toU2(p);
     splat::PieceCanvas o;
     bool read = false;
@@ -1186,9 +1189,11 @@ kernel void k_placePiece(constant SplatUniforms& U                   [[buffer(BU
         for (int kx = copies.lo.x; kx <= copies.hi.x; ++kx) {
             float2 off = P.warp > 0.0f ? W.offset[splat::pieceCopyIndex(kx, ky, P.grid)] : float2(0.0f);
             float2 shift = splat::pieceCopyShift(kx, ky, P.stepX, P.stepY, off);
-            float2 qk = q - shift;
-            if (qk.x < -margin || qk.y < -margin || qk.x > P.size.x + margin || qk.y > P.size.y + margin) continue;
-            splat::Piece piece = samplePiece(cp, shift, P, pBase, pSurf, pStain, pLead, pOil, pTear);
+            float3 jit = splat::pieceCopyJitter(kx, ky, P.jitter);
+            float2 qk = splat::pieceCopyLocal(q - shift, P.size, jit);
+            float reach = margin / jit.z;
+            if (qk.x < -reach || qk.y < -reach || qk.x > P.size.x + reach || qk.y > P.size.y + reach) continue;
+            splat::Piece piece = samplePiece(cp, shift, jit, P, pBase, pSurf, pStain, pLead, pOil, pTear);
             if (splat::pieceIsEmpty(piece)) continue;
             if (!read) {
                 o.base = base.read(c);
@@ -1531,11 +1536,12 @@ fragment float4 f_display(DisplayVertexOut in                     [[stage_in]],
         float2 q0 = splat::f2(dot(D.pieceAxisX, d), dot(D.pieceAxisY, d)) + D.pieceSize * 0.5f;
         // Each copy that may be here, in the order they are placed.
         splat::PieceCopies copies = splat::pieceCopiesAt(q0, D.pieceSize, D.pieceStepX, D.pieceStepY, D.pieceGrid,
-                                                         2.0f + D.pieceWarp);
+                                                         2.0f + D.pieceWarp + D.pieceJitterReach);
         for (int ky = copies.lo.y; ky <= copies.hi.y; ++ky)
         for (int kx = copies.lo.x; kx <= copies.hi.x; ++kx) {
             float2 off = D.pieceWarp > 0.0f ? W.offset[splat::pieceCopyIndex(kx, ky, D.pieceGrid)] : float2(0.0f);
             float2 q = q0 - splat::pieceCopyShift(kx, ky, D.pieceStepX, D.pieceStepY, off);
+            q = splat::pieceCopyLocal(q, D.pieceSize, splat::pieceCopyJitter(kx, ky, D.pieceJitter));
             if (q.x > -2.0f && q.y > -2.0f && q.x < D.pieceSize.x + 2.0f && q.y < D.pieceSize.y + 2.0f) {
                 float2 uv = q / D.pieceSize;
                 // What tearing has left of it (see samplePiece).

@@ -299,8 +299,8 @@ typedef struct {
     float pieceWarp;
     simd_int4 pieceGrid;
     simd_float2 pieceStepY;
-    float pieceGridPad0;
-    float pieceGridPad1;
+    float pieceJitter;       // the copies' random turns and sizes, as SplatPieceUniforms' jitter
+    float pieceJitterReach;
 } SplatDisplayUniforms;      // 256 bytes
 
 // ---------------------------------------------------------------------------
@@ -322,15 +322,19 @@ typedef struct {
     // columns grid.x...grid.z and rows grid.y...grid.w, copy (i, j) laid
     // i * stepX + j * stepY piece pixels from the piece, plus its offset
     // in SplatPieceWarp when `warp` > 0 (the longest offset, piece pixels;
-    // see splat::pieceCopiesAt; grid all zero: the piece alone).
+    // see splat::pieceCopiesAt; grid all zero: the piece alone). Each
+    // copy may also be turned and sized at random about its middle:
+    // `jitter` is seed * 4 + flags (1 turned, 2 sized; 0: neither, see
+    // splat::pieceCopyJitter), and `jitterReach` how far past its box a
+    // copy so turned and sized can reach (piece pixels).
     simd_float4 tint;
     simd_float2 stepX;
     float hue;
     float warp;
     simd_int4 grid;
     simd_float2 stepY;
-    float piecePad0;
-    float piecePad1;
+    float jitter;
+    float jitterReach;
 } SplatPieceUniforms;        // 112 bytes
 
 // Each copy's offset from its place on the grid (piece pixels), row by
