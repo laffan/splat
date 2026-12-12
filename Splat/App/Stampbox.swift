@@ -332,9 +332,15 @@ final class StampboxViewController: UIViewController {
         rebuildList()
         NotificationCenter.default.addObserver(self, selector: #selector(storeChanged),
                                                name: StampStore.didChange, object: nil)
+        // A two-finger tap undoes, as on the canvas.
+        let undoTap = UITapGestureRecognizer(target: self, action: #selector(undoTapped))
+        undoTap.numberOfTouchesRequired = 2
+        view.addGestureRecognizer(undoTap)
     }
 
     @objc private func storeChanged() { rebuildList() }
+
+    @objc private func undoTapped() { pad.undo() }
 
     private func startNew() {
         editingID = nil
@@ -488,16 +494,20 @@ final class StampboxViewController: UIViewController {
 
 /// The Stampbox's drawing square: a white face, a black pen for the
 /// rubber and a white one to cut it away, drawn freehand or as a line,
-/// square, circle or triangle (dragged out, at the tip's width). Drawn at
-/// two pixels a point.
+/// square, circle or triangle (dragged out, at the tip's width). The knife
+/// cuts a piece out (drawn round): drag it to move it, its knob to turn
+/// it, the bin to remove it; a tap off it puts it down. Drawn at two
+/// pixels a point.
 final class StampPad: UIView {
     static let side: CGFloat = 400
     var white = false
     var tip: CGFloat = 6
-    var shape = Shape.free
+    var shape = Shape.free {
+        didSet { if shape != .cut { placeSelection() } }
+    }
 
     enum Shape: Int, CaseIterable {
-        case free, line, square, circle, triangle
+        case free, line, square, circle, triangle, cut
 
         var name: String {
             switch self {
@@ -506,6 +516,7 @@ final class StampPad: UIView {
             case .square: return "Square"
             case .circle: return "Circle"
             case .triangle: return "Triangle"
+            case .cut: return "Cut (draw round a part to move, turn or remove it)"
             }
         }
 
@@ -516,20 +527,53 @@ final class StampPad: UIView {
             case .square: return "square"
             case .circle: return "circle"
             case .triangle: return "triangle"
+            case .cut: return "scissors"
             }
         }
     }
 
-    /// The freehand pen's place, eased toward the touch (see smoothed).
+    /// The freehand pen's place, eased toward the touch (see smoothed),
+    /// and how fast the touch is going (points a second, smoothed).
     private var eased: CGPoint?
     private var easedTime: TimeInterval = 0
-    /// How quickly the pen catches up with the touch (seconds): enough to
-    /// even out a shaky hand, too little to feel behind.
-    private static let easing: TimeInterval = 0.016
+    private var lastRaw = CGPoint.zero
+    private var speed: CGFloat = 0
+    /// How quickly the pen catches up with a slow touch (seconds): a slow
+    /// line is where a shaky hand shows. Faster, it catches up sooner, so
+    /// it never feels behind.
+    private static let easing: TimeInterval = 0.04
+    private static let easingSpeed: CGFloat = 350
 
     /// A shape being dragged out: where it started, and the face before it.
     private var shapeStart: CGPoint?
     private var shapeBase: CGImage?
+
+    /// A piece cut out with the knife, floating: its pixels (white off
+    /// the cut), size and place (points), turn, the cut's outline about
+    /// its middle, and the face with it taken out.
+    private struct Floating {
+        var image: CGImage
+        var size: CGSize
+        var center: CGPoint
+        var angle: CGFloat
+        var outline: [CGPoint]
+        var hole: CGImage
+    }
+    private var floating: Floating?
+    private var lasso: [CGPoint] = []
+    private enum Drag {
+        case lasso
+        case move(start: CGPoint, from: CGPoint)
+        case turn(start: CGFloat, from: CGFloat)
+    }
+    private var drag: Drag?
+    private var dragStart = CGPoint.zero
+    private var dragMoved = false
+    private var poseBefore: (center: CGPoint, angle: CGFloat)?
+    private let selectionLayer = CAShapeLayer()
+    private let knobLayer = CAShapeLayer()
+    private let removeButton = UIButton(type: .system)
+    private static let knobGap: CGFloat = 26
 
     private let context: CGContext
     private var undoStack: [CGImage] = []
@@ -543,7 +587,9 @@ final class StampPad: UIView {
                             space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)!
         super.init(frame: frame)
         backgroundColor = .white
-        isMultipleTouchEnabled = false
+        // A second finger reaches the Stampbox's two-finger tap (Undo);
+        // the drawing takes only the first.
+        isMultipleTouchEnabled = true
         layer.magnificationFilter = .linear
         // Top down, in points.
         context.translateBy(x: 0, y: CGFloat(n))
@@ -551,6 +597,25 @@ final class StampPad: UIView {
         context.setLineCap(.round)
         context.setLineJoin(.round)
         context.interpolationQuality = .high
+        for l in [selectionLayer, knobLayer] {
+            l.strokeColor = UIColor.systemBlue.cgColor
+            l.lineWidth = 1.5
+            l.isHidden = true
+            layer.addSublayer(l)
+        }
+        selectionLayer.fillColor = UIColor.systemBlue.withAlphaComponent(0.06).cgColor
+        selectionLayer.lineDashPattern = [6, 4]
+        knobLayer.fillColor = UIColor.white.cgColor
+        var config = UIButton.Configuration.filled()
+        config.image = UIImage(systemName: "trash")
+        config.cornerStyle = .capsule
+        config.baseBackgroundColor = .systemRed
+        config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 6, bottom: 6, trailing: 6)
+        removeButton.configuration = config
+        removeButton.accessibilityLabel = "Remove the cut piece"
+        removeButton.isHidden = true
+        removeButton.addAction(UIAction { [weak self] _ in self?.removeSelection() }, for: .touchUpInside)
+        addSubview(removeButton)
         clear(keepingUndo: false)
     }
 
@@ -565,9 +630,14 @@ final class StampPad: UIView {
         return true
     }
 
-    func face() -> CGImage? { context.makeImage() }
+    /// The face as drawn (a piece still floating is put down first).
+    func face() -> CGImage? {
+        placeSelection()
+        return context.makeImage()
+    }
 
     func clear(keepingUndo: Bool = true) {
+        placeSelection()
         if keepingUndo { pushUndo() } else { undoStack.removeAll() }
         context.setFillColor(gray: 1, alpha: 1)
         context.fill(CGRect(x: 0, y: 0, width: Self.side, height: Self.side))
@@ -575,6 +645,7 @@ final class StampPad: UIView {
     }
 
     func load(_ image: CGImage) {
+        dropSelection()
         undoStack.removeAll()
         context.setFillColor(gray: 1, alpha: 1)
         context.fill(CGRect(x: 0, y: 0, width: Self.side, height: Self.side))
@@ -582,7 +653,9 @@ final class StampPad: UIView {
         show()
     }
 
+    /// Back a step (a piece floating goes back where it was cut from).
     func undo() {
+        dropSelection()
         guard let image = undoStack.popLast() else { return }
         paint(image)
         show()
@@ -609,20 +682,28 @@ final class StampPad: UIView {
         layer.contents = context.makeImage()
     }
 
-    // Smoothed through the midpoints of the touch's samples.
+    // MARK: Touches
+
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard touch == nil, let t = touches.first else { return }
         touch = t
-        pushUndo()
         let p = t.location(in: self)
+        if shape == .cut {
+            beginCut(at: p)
+            return
+        }
+        pushUndo()
         if shape != .free {
             shapeStart = p
             shapeBase = undoStack.last
             return
         }
+        // Smoothed through the midpoints of the eased samples.
         last = [p]
         eased = p
         easedTime = t.timestamp
+        lastRaw = p
+        speed = 0
         context.setFillColor(gray: white ? 1 : 0, alpha: 1)
         context.fillEllipse(in: CGRect(x: p.x - tip / 2, y: p.y - tip / 2, width: tip, height: tip))
         show()
@@ -630,6 +711,10 @@ final class StampPad: UIView {
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let t = touch, touches.contains(t) else { return }
+        if shape == .cut {
+            for c in event?.coalescedTouches(for: t) ?? [t] { moveCut(to: c.location(in: self)) }
+            return
+        }
         if let a = shapeStart {
             drawShape(from: a, to: t.location(in: self))
             show()
@@ -640,18 +725,26 @@ final class StampPad: UIView {
     }
 
     /// The touch's place, eased: each sample moves the pen part of the way
-    /// to it, more the longer since the last, so a tremor's quick wobbles
-    /// mostly cancel while the stroke's own course comes through.
+    /// to it, more the longer since the last and the faster the touch, so
+    /// a tremor's quick wobbles mostly cancel while the stroke's own course
+    /// comes through.
     private func smoothed(_ touch: UITouch) -> CGPoint {
         let p = touch.location(in: self)
         guard let e = eased else {
             eased = p
             easedTime = touch.timestamp
+            lastRaw = p
             return p
         }
         let dt = max(touch.timestamp - easedTime, 0)
         easedTime = touch.timestamp
-        let k = CGFloat(1 - exp(-dt / Self.easing))
+        if dt > 0 {
+            let v = hypot(p.x - lastRaw.x, p.y - lastRaw.y) / CGFloat(dt)
+            speed += (v - speed) * CGFloat(min(1, dt / 0.05))
+        }
+        lastRaw = p
+        let tau = Self.easing / Double(1 + speed / Self.easingSpeed)
+        let k = CGFloat(1 - exp(-dt / tau))
         let next = CGPoint(x: e.x + (p.x - e.x) * k, y: e.y + (p.y - e.y) * k)
         eased = next
         return next
@@ -659,6 +752,11 @@ final class StampPad: UIView {
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let t = touch, touches.contains(t) else { return }
+        if shape == .cut {
+            endCut(at: t.location(in: self), cancelled: false)
+            touch = nil
+            return
+        }
         if let a = shapeStart {
             let p = t.location(in: self)
             if hypot(p.x - a.x, p.y - a.y) >= 2 {
@@ -680,15 +778,26 @@ final class StampPad: UIView {
         show()
     }
 
+    /// Cancelled (a second finger made the two-finger tap, say): the
+    /// stroke or shape is taken back, as if it had not begun.
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let t = touch, touches.contains(t) else { return }
+        if shape == .cut {
+            endCut(at: t.location(in: self), cancelled: true)
+            touch = nil
+            return
+        }
         if shapeStart != nil {
             if let base = shapeBase { paint(base) }
             _ = undoStack.popLast()
             endShape()
             return
         }
-        touchesEnded(touches, with: event)
+        if let before = undoStack.popLast() { paint(before) }
+        touch = nil
+        last = []
+        eased = nil
+        show()
     }
 
     private func endShape() {
@@ -707,26 +816,18 @@ final class StampPad: UIView {
         context.strokePath()
     }
 
-    /// A shape dragged from a to b, in points. A line holds at each 15°;
-    /// the others fill the box dragged out, which turns square (a triangle
-    /// equilateral) when it is nearly so.
+    /// A shape dragged from a to b, in points. A line goes where it is
+    /// drawn; the others fill the box dragged out, which turns square (a
+    /// triangle equilateral) when it is nearly so.
     static func path(_ shape: Shape, from a: CGPoint, to b: CGPoint) -> CGPath {
         let path = CGMutablePath()
         var dx = b.x - a.x, dy = b.y - a.y
         switch shape {
-        case .free:
+        case .free, .cut:
             break
         case .line:
-            let length = hypot(dx, dy)
-            let angle = atan2(dy, dx)
-            let step = CGFloat.pi / 12
-            let held = (angle / step).rounded() * step
-            if abs(angle - held) < 3 * .pi / 180 {
-                dx = cos(held) * length
-                dy = sin(held) * length
-            }
             path.move(to: a)
-            path.addLine(to: CGPoint(x: a.x + dx, y: a.y + dy))
+            path.addLine(to: b)
         case .square, .circle, .triangle:
             // Height over width when even: 1, or an equilateral triangle's.
             let even: CGFloat = shape == .triangle ? sqrt(3) / 2 : 1
@@ -775,6 +876,227 @@ final class StampPad: UIView {
         context.move(to: a)
         context.addQuadCurve(to: b, control: c)
         context.strokePath()
+    }
+
+    // MARK: The knife
+
+    /// With a piece floating: its knob turns it, anywhere else moves it (a
+    /// tap off it puts it down). Without: drawing round a part cuts it out.
+    private func beginCut(at p: CGPoint) {
+        dragStart = p
+        dragMoved = false
+        if let f = floating {
+            poseBefore = (f.center, f.angle)
+            if let k = knobPoint(f), hypot(p.x - k.x, p.y - k.y) <= 24 {
+                drag = .turn(start: f.angle, from: atan2(p.y - f.center.y, p.x - f.center.x))
+            } else {
+                drag = .move(start: f.center, from: p)
+            }
+        } else {
+            drag = .lasso
+            lasso = [p]
+            showLasso()
+        }
+    }
+
+    private func moveCut(to p: CGPoint) {
+        if hypot(p.x - dragStart.x, p.y - dragStart.y) > 4 { dragMoved = true }
+        switch drag {
+        case .lasso?:
+            guard let a = lasso.last, hypot(p.x - a.x, p.y - a.y) >= 1.5 else { return }
+            lasso.append(CGPoint(x: min(max(p.x, 0), Self.side), y: min(max(p.y, 0), Self.side)))
+            showLasso()
+        case .move(let start, let from)?:
+            guard var f = floating, dragMoved else { return }
+            f.center = CGPoint(x: min(max(start.x + p.x - from.x, 0), Self.side),
+                               y: min(max(start.y + p.y - from.y, 0), Self.side))
+            floating = f
+            drawFloating()
+        case .turn(let start, let from)?:
+            guard var f = floating else { return }
+            f.angle = Self.held(start + atan2(p.y - f.center.y, p.x - f.center.x) - from)
+            floating = f
+            drawFloating()
+        case nil:
+            break
+        }
+    }
+
+    private func endCut(at p: CGPoint, cancelled: Bool) {
+        defer { drag = nil }
+        switch drag {
+        case .lasso?:
+            let path = lasso
+            lasso = []
+            selectionLayer.isHidden = true
+            if !cancelled { lift(path) }
+        case .move?, .turn?:
+            if cancelled, var f = floating, let before = poseBefore {
+                f.center = before.center
+                f.angle = before.angle
+                floating = f
+                drawFloating()
+            } else if !dragMoved, let f = floating, !outlinePath(f).contains(p) {
+                // A tap off it: it is put down.
+                placeSelection()
+            }
+        case nil:
+            break
+        }
+    }
+
+    /// Holds at each 45° within 3°.
+    private static func held(_ a: CGFloat) -> CGFloat {
+        let step = CGFloat.pi / 4
+        let near = (a / step).rounded() * step
+        return abs(a - near) < 3 * .pi / 180 ? near : a
+    }
+
+    /// The part inside `polygon` (points) comes off the face and floats.
+    private func lift(_ polygon: [CGPoint]) {
+        guard polygon.count >= 3 else { return }
+        let bounds = polygon.reduce(CGRect.null) { $0.union(CGRect(origin: $1, size: .zero)) }
+        // Whole pixels, inside the face.
+        let px = CGRect(x: bounds.minX * scale, y: bounds.minY * scale,
+                        width: bounds.width * scale, height: bounds.height * scale)
+            .integral.intersection(CGRect(x: 0, y: 0, width: StampStore.faceSide, height: StampStore.faceSide))
+        guard px.width >= 4, px.height >= 4, let base = context.makeImage(), let cut = base.cropping(to: px) else { return }
+        let rect = CGRect(x: px.minX / scale, y: px.minY / scale, width: px.width / scale, height: px.height / scale)
+        let w = Int(px.width), h = Int(px.height)
+        guard let piece = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+                                    space: CGColorSpaceCreateDeviceGray(),
+                                    bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return }
+        piece.draw(cut, in: CGRect(x: 0, y: 0, width: w, height: h))
+        // White off the cut (top down, in points from the piece's corner).
+        piece.saveGState()
+        piece.translateBy(x: 0, y: CGFloat(h))
+        piece.scaleBy(x: scale, y: -scale)
+        piece.translateBy(x: -rect.minX, y: -rect.minY)
+        let outside = CGMutablePath()
+        outside.addRect(rect.insetBy(dx: -1, dy: -1))
+        outside.addLines(between: polygon)
+        outside.closeSubpath()
+        piece.addPath(outside)
+        piece.setFillColor(gray: 1, alpha: 1)
+        piece.fillPath(using: .evenOdd)
+        piece.restoreGState()
+        guard let image = piece.makeImage() else { return }
+        // The face before the cut, for Undo.
+        pushUndo()
+        let hole = CGMutablePath()
+        hole.addLines(between: polygon)
+        hole.closeSubpath()
+        context.addPath(hole)
+        context.setFillColor(gray: 1, alpha: 1)
+        context.fillPath()
+        guard let rest = context.makeImage() else { return }
+        let c = CGPoint(x: rect.midX, y: rect.midY)
+        floating = Floating(image: image, size: rect.size, center: c, angle: 0,
+                            outline: polygon.map { CGPoint(x: $0.x - c.x, y: $0.y - c.y) }, hole: rest)
+        drawFloating()
+    }
+
+    /// The face with the piece taken out, and the piece where it floats
+    /// (its white leaves what is under it).
+    private func drawFloating() {
+        guard let f = floating else { return }
+        paint(f.hole)
+        context.saveGState()
+        context.setBlendMode(.darken)
+        context.translateBy(x: f.center.x, y: f.center.y)
+        context.rotate(by: f.angle)
+        context.scaleBy(x: 1, y: -1)
+        context.draw(f.image, in: CGRect(x: -f.size.width / 2, y: -f.size.height / 2,
+                                         width: f.size.width, height: f.size.height))
+        context.restoreGState()
+        show()
+        showSelection()
+    }
+
+    /// The floating piece is put down where it is (one Undo takes back
+    /// the cut and the move together).
+    func placeSelection() {
+        guard floating != nil else { return }
+        floating = nil
+        hideSelection()
+    }
+
+    /// The floating piece is let go without putting it down: Undo, which
+    /// calls this first, then brings back the face from before the cut.
+    private func dropSelection() {
+        floating = nil
+        drag = nil
+        lasso = []
+        hideSelection()
+    }
+
+    /// The bin: the piece goes, its place left white.
+    private func removeSelection() {
+        guard let f = floating else { return }
+        paint(f.hole)
+        floating = nil
+        hideSelection()
+        show()
+    }
+
+    private func outlinePath(_ f: Floating) -> CGPath {
+        let t = CGAffineTransform(translationX: f.center.x, y: f.center.y).rotated(by: f.angle)
+        let path = CGMutablePath()
+        path.addLines(between: f.outline, transform: t)
+        path.closeSubpath()
+        return path
+    }
+
+    /// The knob above the piece (below, when above is off the square).
+    private func knobPoint(_ f: Floating) -> CGPoint? {
+        let t = CGAffineTransform(translationX: f.center.x, y: f.center.y).rotated(by: f.angle)
+        let up = CGPoint(x: 0, y: -f.size.height / 2 - Self.knobGap).applying(t)
+        if bounds.insetBy(dx: 8, dy: 8).contains(up) { return up }
+        return CGPoint(x: 0, y: f.size.height / 2 + Self.knobGap).applying(t)
+    }
+
+    private func showLasso() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let path = CGMutablePath()
+        path.addLines(between: lasso)
+        selectionLayer.path = path
+        selectionLayer.isHidden = false
+        knobLayer.isHidden = true
+        CATransaction.commit()
+    }
+
+    private func showSelection() {
+        guard let f = floating else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let outline = outlinePath(f)
+        selectionLayer.path = outline
+        selectionLayer.isHidden = false
+        let t = CGAffineTransform(translationX: f.center.x, y: f.center.y).rotated(by: f.angle)
+        let knob = CGMutablePath()
+        if let k = knobPoint(f) {
+            let edge = CGPoint(x: 0, y: (k.applying(t.inverted()).y < 0 ? -1 : 1) * f.size.height / 2).applying(t)
+            knob.move(to: edge)
+            knob.addLine(to: k)
+            knob.addEllipse(in: CGRect(x: k.x - 7, y: k.y - 7, width: 14, height: 14))
+        }
+        knobLayer.path = knob
+        knobLayer.isHidden = false
+        CATransaction.commit()
+        // The bin by the piece's top right, inside the square.
+        let box = outline.boundingBox
+        removeButton.sizeToFit()
+        let size = removeButton.bounds.size
+        removeButton.center = CGPoint(x: min(max(box.maxX + 4, size.width / 2 + 4), bounds.width - size.width / 2 - 4),
+                                      y: min(max(box.minY - 4, size.height / 2 + 4), bounds.height - size.height / 2 - 4))
+        removeButton.isHidden = false
+    }
+
+    private func hideSelection() {
+        selectionLayer.isHidden = true
+        knobLayer.isHidden = true
+        removeButton.isHidden = true
     }
 }
 
